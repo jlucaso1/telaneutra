@@ -8,11 +8,12 @@
 //! API allows, and exposes the zone ranges for telemetry/UI.
 //!
 //! Adapter honesty note: librqbit's public API has no per-piece deadline
-//! hook (sequential download + internal stream prioritisation only), so
-//! the librqbit adapter maps the head of this list onto its streaming
-//! seek positions and relies on sequential order for the rest. The list
-//! is still the contract: a future engine with deadlines (or an upstream
-//! hook) consumes it unchanged.
+//! hook (internal stream prioritisation only), so the librqbit adapter
+//! maps this list onto at most two anchor streams (earliest critical +
+//! tail) with the file selection narrowed to stream-only, so nothing
+//! downloads outside those windows. The list is still the contract: a
+//! future engine with deadlines (or an upstream hook) consumes it
+//! unchanged.
 
 use std::ops::Range;
 

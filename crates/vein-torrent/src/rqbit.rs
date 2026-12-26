@@ -6,20 +6,30 @@
 //!    `metadata_timeout`;
 //! 2. file selection over that metadata (pure, see [`crate::select`]);
 //! 3. real add from the fetched torrent bytes with
-//!    `only_files = [selected]`, `output_folder = <cache>/<info-hash>`,
-//!    `overwrite` (resume), and the metadata peers as `initial_peers`
-//!    so discovery is not repeated.
+//!    `only_files = [selected]` (so the file is created/resumed),
+//!    `output_folder = <cache>/<info-hash>`, `overwrite` (resume),
+//!    and the metadata peers as `initial_peers` so discovery is not
+//!    repeated;
+//! 4. on the first piece request, the selection is narrowed to
+//!    `only_files = []`: librqbit then queues *no* pieces by itself
+//!    (its selected set is empty) and only stream windows download.
+//!    Without this, the sequential queue downloads the whole selected
+//!    file and every peer slot not serving a deadline piece dilutes
+//!    bandwidth into pieces playback may never reach.
 //!
 //! Priorities: librqbit's public API has no per-piece deadline hook —
-//! download is sequential and *stream positions* are prioritised
-//! internally (each stream queues a sequential window from its position,
-//! interleaved across streams). The adapter therefore translates the
-//! picker's zones into anchor streams positioned at the first head,
-//! tail, critical and lookahead pieces. That yields exactly the
-//! head/tail-first + sequential-from-playhead behaviour streaming
-//! needs; rarest-first background and critical duplication from the
-//! picker are *not* honourable through this API and are dropped, not
-//! faked (see docs/ttff-benchmark.md §4.2).
+//! *stream positions* are prioritised internally: each `FileStream`
+//! queues a 32 MiB sequential window from its position and the piece
+//! tracker interleaves those windows round-robin (shuffled) across
+//! streams. Every extra anchor stream therefore takes an equal share
+//! of peer slots. The adapter keeps at most two anchors: the earliest
+//! critical piece (head at cold start, lookahead only when nothing
+//! closer is missing) and, while it is still missing, the tail piece
+//! demux probing needs. Lookahead/background get no anchor — the
+//! primary stream's window already covers lookahead, and background
+//! is gated in the picker until the window is have. Critical
+//! duplication is *not* honourable through this API and is dropped,
+//! not faked (see docs/ttff-benchmark.md §4.2).
 //!
 //! Verified pieces: a `FileStream` read only completes for pieces the
 //! chunk tracker has hash-verified, so `wait_piece` reads the piece
@@ -193,17 +203,15 @@ impl RqbitSession {
                     .with_metadata(|m| convert_metadata(&m.info))
                     .map_err(TorrentError::engine)?;
                 let selected = select_file(&metadata.files, selection, input.file_index_hint)?;
-                // Re-adding an existing torrent with a new selection:
-                // narrow the download set to the newly selected file.
-                let only: HashSet<usize> = [selected].into_iter().collect();
-                self.runtime
-                    .block_on(self.session.update_only_files(&managed, &only))
-                    .map_err(TorrentError::engine)?;
+                // No re-selection here: the engine narrows the
+                // download set to stream-only on first request,
+                // whatever file was selected before.
                 (metadata, selected)
             }
         };
         let engine = Arc::new(RqbitEngine::new(
             self.runtime.clone(),
+            self.session.clone(),
             managed.clone(),
             metadata.clone(),
             selected,
@@ -288,7 +296,10 @@ impl TorrentHandle for RqbitHandle {
         let state = match stats.state {
             TorrentStatsState::Initializing { .. } => TorrentState::Initializing,
             TorrentStatsState::Live => {
-                if stats.finished {
+                // Stream-only selection (only_files = []) is
+                // "finished" to librqbit even mid-playback; only a
+                // complete selected file is seeding.
+                if stats.finished && progress_bytes >= file_len {
                     TorrentState::Seeding
                 } else {
                     TorrentState::Downloading
@@ -321,26 +332,42 @@ impl TorrentHandle for RqbitHandle {
     }
 }
 
-/// Anchor-stream positions (file byte offsets) for one request batch:
-/// earliest piece of each zone, in zone order, deduplicated.
+/// Anchor-stream positions (file byte offsets) for one desired set:
+/// at most two. Primary is the earliest critical piece (head at cold
+/// start when no critical piece is missing, lookahead only as a last
+/// resort); secondary is the tail while it is still missing and ahead
+/// of the primary. Each librqbit stream queues a 32 MiB window and
+/// windows interleave round-robin, so a third anchor would take a
+/// third of peer slots away from the deadline window.
 fn anchor_positions(
     requests: &[PieceRequest],
     metadata: &SourceMetadata,
     file: &TorrentFile,
 ) -> Vec<u64> {
-    let mut anchors = Vec::new();
-    for zone in [Zone::Head, Zone::Tail, Zone::Critical, Zone::Lookahead] {
-        let earliest = requests
+    let pos_of = |piece: u32| {
+        let piece_start = piece as u64 * metadata.piece_len as u64;
+        piece_start.saturating_sub(file.offset).min(file.len)
+    };
+    let earliest = |zone: Zone| {
+        requests
             .iter()
             .filter(|r| r.zone == zone)
+            .min_by_key(|r| (r.deadline_ms, r.piece))
             .map(|r| r.piece)
-            .min();
-        if let Some(piece) = earliest {
-            let piece_start = piece as u64 * metadata.piece_len as u64;
-            let pos = piece_start.saturating_sub(file.offset).min(file.len);
-            if !anchors.contains(&pos) {
-                anchors.push(pos);
-            }
+    };
+    let primary = earliest(Zone::Critical)
+        .or_else(|| earliest(Zone::Head))
+        .or_else(|| earliest(Zone::Lookahead));
+    let mut anchors = Vec::new();
+    if let Some(piece) = primary {
+        anchors.push(pos_of(piece));
+    }
+    if let Some(tail) = earliest(Zone::Tail)
+        && primary.is_none_or(|piece| tail > piece)
+    {
+        let pos = pos_of(tail);
+        if !anchors.contains(&pos) {
+            anchors.push(pos);
         }
     }
     anchors
@@ -357,6 +384,9 @@ struct EngineInner {
 
 pub struct RqbitEngine {
     runtime: Arc<Runtime>,
+    session: Arc<Session>,
+    /// Selection narrowed to stream-only (`only_files = []`).
+    narrowed: std::sync::atomic::AtomicBool,
     managed: Arc<ManagedTorrent>,
     metadata: SourceMetadata,
     file_index: usize,
@@ -368,6 +398,7 @@ pub struct RqbitEngine {
 impl RqbitEngine {
     fn new(
         runtime: Arc<Runtime>,
+        session: Arc<Session>,
         managed: Arc<ManagedTorrent>,
         metadata: SourceMetadata,
         file_index: usize,
@@ -401,6 +432,8 @@ impl RqbitEngine {
         });
         Self {
             runtime,
+            session,
+            narrowed: std::sync::atomic::AtomicBool::new(false),
             managed,
             metadata,
             file_index,
@@ -418,6 +451,33 @@ impl RqbitEngine {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, EngineInner> {
         self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Narrow librqbit's selection to nothing, once, so its
+    /// sequential queue stops downloading the whole selected file
+    /// and only anchor/wait stream windows fetch pieces. Runs on the
+    /// first request (the torrent must be initialized before
+    /// `update_only_files` is accepted); failure is reported, never
+    /// silently left downloading everything.
+    fn ensure_stream_only(&self) -> vein_source::Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.narrowed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let session = self.session.clone();
+        let managed = self.managed.clone();
+        self.runtime
+            .block_on(async move {
+                managed.wait_until_initialized().await?;
+                session.update_only_files(&managed, &HashSet::new()).await
+            })
+            .map_err(|err| {
+                vein_source::SourceError::Transport(format!(
+                    "narrowing torrent to stream-only: {err:#}"
+                ))
+            })?;
+        self.narrowed.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn file(&self) -> Option<&TorrentFile> {
@@ -477,6 +537,7 @@ impl TorrentEngine for RqbitEngine {
     // falls back to piece order). Not fabricated.
 
     fn request(&self, requests: &[PieceRequest], generation: u64) -> vein_source::Result<()> {
+        self.ensure_stream_only()?;
         let Some(file) = self.file() else {
             return Ok(());
         };
@@ -508,6 +569,9 @@ impl TorrentEngine for RqbitEngine {
     }
 
     fn wait_piece(&self, piece: u32, timeout: Duration) -> bool {
+        if self.ensure_stream_only().is_err() {
+            return false;
+        }
         if self.lock().ready.contains_key(&piece) {
             return true;
         }
@@ -556,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn anchors_are_earliest_piece_per_zone_in_order() {
+    fn anchors_are_primary_plus_tail_never_lookahead_or_background() {
         let (metadata, file) = metadata();
         let requests = vec![
             request(21, Zone::Lookahead),
@@ -567,23 +631,39 @@ mod tests {
             request(22, Zone::Critical),
             request(60, Zone::Background),
         ];
-        // Head piece 0 starts before the file: clamped to file start.
-        // Background gets no anchor (not honourable via stream priority).
+        // Two anchors only: earliest critical, then tail. Head gets
+        // none while critical is missing (a wait read streams it if
+        // actually read); lookahead is inside the primary stream's
+        // 32 MiB window; background never anchors.
         assert_eq!(
             anchor_positions(&requests, &metadata, &file),
             vec![
-                0,
-                40 * 1024 * 1024 - 512 * 1024,
                 20 * 1024 * 1024 - 512 * 1024,
-                21 * 1024 * 1024 - 512 * 1024,
+                40 * 1024 * 1024 - 512 * 1024,
             ]
         );
     }
 
     #[test]
-    fn anchors_deduplicate_overlapping_zones() {
+    fn anchors_cold_start_head_plus_tail_then_tail_drops() {
         let (metadata, file) = metadata();
-        let requests = vec![request(0, Zone::Head), request(0, Zone::Critical)];
-        assert_eq!(anchor_positions(&requests, &metadata, &file), vec![0]);
+        // Cold start: head missing, no critical yet in the set.
+        let cold = vec![request(0, Zone::Head), request(40, Zone::Tail)];
+        assert_eq!(
+            anchor_positions(&cold, &metadata, &file),
+            vec![0, 40 * 1024 * 1024 - 512 * 1024]
+        );
+        // Tail have (absent from the desired set): single anchor.
+        let warm = vec![request(20, Zone::Critical), request(21, Zone::Lookahead)];
+        assert_eq!(
+            anchor_positions(&warm, &metadata, &file),
+            vec![20 * 1024 * 1024 - 512 * 1024]
+        );
+        // Background-only and empty sets withdraw all anchors.
+        assert!(anchor_positions(&[request(60, Zone::Background)], &metadata, &file).is_empty());
+        assert!(anchor_positions(&[], &metadata, &file).is_empty());
+        // Playhead inside the tail: primary covers it, no duplicate.
+        let at_tail = vec![request(40, Zone::Critical), request(40, Zone::Tail)];
+        assert_eq!(anchor_positions(&at_tail, &metadata, &file).len(), 1);
     }
 }
