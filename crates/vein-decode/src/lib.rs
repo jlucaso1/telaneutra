@@ -23,13 +23,18 @@
 //!   else is [`DecodeError::UnsupportedPixelFormat`] naming the
 //!   format. Planes are copied into one owned, 64-byte-aligned
 //!   [`vein_video::FrameLayout`] allocation.
-//! * **Hwaccel is probed, declared, not faked.** Per-decoder
-//!   `AVCodecHWConfig` enumeration (VAAPI/Vulkan/D3D11VA/...) plus
-//!   optional device-context creation say what the build and machine
-//!   can do. Hardware decode itself is not wired up yet;
-//!   [`HwPreference::Prefer`] falls back to software explicitly and
-//!   [`HwPreference::Require`] fails typed, so no caller silently
-//!   believes it got GPU frames.
+//! * **Hwaccel is real, and fallback is explicit.** VAAPI/Vulkan
+//!   Video (any accel the decoder declares with a device-context
+//!   config) decode on the GPU: device context installed,
+//!   `get_format` choosing the surface format, each surface
+//!   downloaded explicitly to NV12/P010 (vein-video has no GPU lease
+//!   type). The `AVCodecContext` hw slots are discovered at runtime
+//!   and fail closed (see `sys` docs), so no header offsets are
+//!   hard-coded. [`HwPreference::Prefer`] falls back to software
+//!   with the reason and per-frame counters in
+//!   [`Decoder::hw_stats`]; [`HwPreference::Require`] succeeds only
+//!   with real hw frames and fails typed otherwise, so no caller
+//!   silently believes it got GPU frames.
 //! * **ABI-gated struct prefixes.** Only the stable heads of
 //!   `AVFrame`/`AVPacket`/`AVCodecParameters` are read directly, and
 //!   only for known avcodec/avutil major pairs (FFmpeg 4.4–9.x);
@@ -61,8 +66,8 @@ mod probe;
 mod sys;
 
 pub use decoder::{
-    DecodedFrame, Decoder, DecoderConfig, Ffmpeg, HwPreference, Packet, ReceiveOutcome,
-    SendOutcome, probe_from, probe_system,
+    DecodedFrame, Decoder, DecoderConfig, Ffmpeg, HwFallback, HwPreference, HwStats, Packet,
+    ReceiveOutcome, SendOutcome, probe_from, probe_system,
 };
 pub use error::{DecodeError, LicenseRejection};
 pub use probe::{

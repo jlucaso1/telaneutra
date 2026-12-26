@@ -90,12 +90,37 @@ pub enum DecodeError {
         /// `av_strerror` text, when available.
         message: String,
     },
-    /// Hardware decode was required but is not wired up: this crate
-    /// probes hwaccels (declared configs + device creation) and decodes
-    /// in software; see `HwPreference`.
+    /// Hardware decode was required but cannot be wired up for this
+    /// decoder/build: the decoder does not declare the accel with a
+    /// device-context config, the runtime ABI discovery (see
+    /// `sys` module docs) failed closed, or a symbol the hw path
+    /// needs is absent. Never a silent software decode.
     HwDecodeUnsupported {
         /// The hwaccel that was required.
         accel: crate::HwAccel,
+    },
+    /// Hardware decode was required and opened, but decoding fell
+    /// back to a software frame (hw format not offered for this
+    /// stream profile, or hwaccel initialisation failed and FFmpeg
+    /// retried without it). The software frame is not delivered.
+    HwDecodeFailed {
+        /// The hwaccel that was required.
+        accel: crate::HwAccel,
+        /// Detail (which fallback was observed).
+        message: String,
+    },
+    /// A GPU surface was decoded but downloading it to a CPU
+    /// NV12/P010 frame (`av_hwframe_transfer_data`) failed, or the
+    /// only downloadable format would lose bit depth. The frame is
+    /// not delivered; reopening in software is the caller's call.
+    HwDownloadFailed {
+        /// The hwaccel that produced the surface.
+        accel: crate::HwAccel,
+        /// FFmpeg error code (negative AVERROR), 0 for a format
+        /// refusal after a successful transfer.
+        code: i32,
+        /// `av_strerror` text or format detail.
+        message: String,
     },
     /// Creating a hardware device context failed (no GPU/driver, headless
     /// session, hwaccel not compiled in, ...).
@@ -185,8 +210,19 @@ impl fmt::Display for DecodeError {
             ),
             Self::HwDecodeUnsupported { accel } => write!(
                 f,
-                "hardware decode via {accel:?} is probed but not wired up yet; \
-                 use HwPreference::Prefer for software fallback"
+                "hardware decode via {accel:?} is not available for this \
+                 decoder/build; use HwPreference::Prefer for software fallback"
+            ),
+            Self::HwDecodeFailed { accel, message } => {
+                write!(f, "hardware decode via {accel:?} failed: {message}")
+            }
+            Self::HwDownloadFailed {
+                accel,
+                code,
+                message,
+            } => write!(
+                f,
+                "downloading {accel:?} surface failed ({code}): {message}"
             ),
             Self::HwDeviceFailed {
                 accel,

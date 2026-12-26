@@ -115,19 +115,43 @@ fn accepted_build_opens_and_rejects_typed() {
         Err(DecodeError::UnsupportedCodec(Codec::Vp8))
     ));
 
-    // Required hwaccel is declared-but-unwired: typed, not silent.
+    // Required hwaccel: opens only with a real hw session, otherwise
+    // typed (undeclared, no device, discovery refused) — never a
+    // silent software decoder.
     let mut config = DecoderConfig::new(Codec::H264);
     config.hw = HwPreference::Require(vein_decode::HwAccel::Vaapi);
-    assert!(matches!(
-        ffmpeg.open(config),
-        Err(DecodeError::HwDecodeUnsupported { .. })
-    ));
+    match ffmpeg.open(config) {
+        Ok(decoder) => {
+            assert_eq!(decoder.hw_active(), Some(vein_decode::HwAccel::Vaapi));
+            assert_eq!(decoder.hw_fallback(), None);
+        }
+        Err(
+            DecodeError::HwDecodeUnsupported { .. }
+            | DecodeError::HwDeviceFailed { .. }
+            | DecodeError::OpenFailed { .. }
+            | DecodeError::DecoderNotFound { .. },
+        ) => {}
+        Err(other) => panic!("require hwaccel: {other}"),
+    }
 
-    // Preferred hwaccel falls back explicitly.
+    // Preferred hwaccel: either active hw or explicit fallback with
+    // a recorded reason; never both, never neither.
     let mut config = DecoderConfig::new(Codec::H264);
     config.hw = HwPreference::Prefer(vein_decode::HwAccel::Vaapi);
     if let Ok(decoder) = ffmpeg.open(config) {
-        assert_eq!(decoder.hw_fallback(), Some(vein_decode::HwAccel::Vaapi));
+        let stats = decoder.hw_stats();
+        assert_eq!(stats.accel, Some(vein_decode::HwAccel::Vaapi));
+        match (decoder.hw_active(), decoder.hw_fallback()) {
+            (Some(accel), None) => {
+                assert_eq!(accel, vein_decode::HwAccel::Vaapi);
+                assert!(stats.active && stats.fallback.is_none());
+            }
+            (None, Some(accel)) => {
+                assert_eq!(accel, vein_decode::HwAccel::Vaapi);
+                assert!(!stats.active && stats.fallback.is_some());
+            }
+            other => panic!("prefer hwaccel state: {other:?}"),
+        }
     }
 
     // Every decoder the probe says is present must open; absent ones
