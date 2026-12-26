@@ -142,6 +142,24 @@ fn parse_content_range(value: &str) -> Option<ContentRange> {
     })
 }
 
+/// TLS config with the ring crypto provider. ureq's bundled `rustls`
+/// feature would pull aws-lc-rs (aws-lc-sys: the slowest, largest C
+/// build in the tree); the workspace enables `rustls-no-provider`
+/// instead and every transport supplies ring explicitly. Root certs
+/// stay the bundled WebPKI set (`rustls-webpki-roots`).
+// ring has no post-quantum key exchange (rustls deprecates the
+// provider for that reason); classical X25519 is what addon, account
+// and debrid servers negotiate today.
+#[allow(deprecated)]
+fn tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .build()
+}
+
 struct State {
     url: String,
     len: Option<u64>,
@@ -181,6 +199,7 @@ impl HttpRangeReader {
         let url = url.into();
         validate_http_url(&url)?;
         let agent_config = ureq::Agent::config_builder()
+            .tls_config(tls_config())
             .http_status_as_error(false)
             .max_redirects(config.max_redirects)
             .user_agent(&config.user_agent)

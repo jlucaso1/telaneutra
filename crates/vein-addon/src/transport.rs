@@ -93,6 +93,7 @@ pub struct UreqTransport {
 impl UreqTransport {
     pub fn new(user_agent: &str, connect_timeout: Duration) -> Self {
         let config = ureq::Agent::config_builder()
+            .tls_config(tls_config())
             .proxy(None)
             .max_redirects(0)
             .http_status_as_error(false)
@@ -159,6 +160,24 @@ impl Transport for UreqTransport {
     }
 }
 
+/// TLS config with the ring crypto provider. ureq's bundled `rustls`
+/// feature would pull aws-lc-rs (aws-lc-sys: the slowest, largest C
+/// build in the tree); the workspace enables `rustls-no-provider`
+/// instead and every transport supplies ring explicitly. Root certs
+/// stay the bundled WebPKI set (`rustls-webpki-roots`).
+// ring has no post-quantum key exchange (rustls deprecates the
+// provider for that reason); classical X25519 is what addon, account
+// and debrid servers negotiate today.
+#[allow(deprecated)]
+fn tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .build()
+}
+
 fn map_ureq_error(err: ureq::Error) -> TransportError {
     use TransportErrorKind as Kind;
     // Matched by variant only: several ureq error payloads embed the request
@@ -168,8 +187,6 @@ fn map_ureq_error(err: ureq::Error) -> TransportError {
         ureq::Error::Timeout(_) => Kind::Timeout,
         ureq::Error::HostNotFound => Kind::Dns,
         ureq::Error::Tls(_) => Kind::Tls,
-        // Present with ureq's default rustls feature, as configured in the
-        // workspace Cargo.toml.
         ureq::Error::Rustls(_) | ureq::Error::Pem(_) => Kind::Tls,
         ureq::Error::BodyExceedsLimit(_) => Kind::TooLarge,
         ureq::Error::Io(io) => match io.kind() {
