@@ -96,6 +96,14 @@ pub enum Input {
     Text(char),
     /// Delete the last typed scalar.
     Backspace,
+    /// Pointer press (or wheel column change) on a target: focus
+    /// it without confirming. Nav targets switch screen at once,
+    /// exactly like D-pad movement in the nav column.
+    FocusOn(Focus),
+    /// Pointer click on a target: focus it, then confirm it when
+    /// it is actionable. Text fields and info rows only take
+    /// focus — clicking a field must never submit it.
+    Activate(Focus),
     /// Playback: pause/resume toggle (Space/P in the shell).
     TogglePause,
     /// Playback: seek back 10 s (Left in the shell).
@@ -971,6 +979,11 @@ impl App {
             }
             Input::Back => self.back(),
             Input::Confirm => self.confirm(),
+            Input::FocusOn(target) => {
+                self.focus_on(target);
+                Vec::new()
+            }
+            Input::Activate(target) => self.activate(target),
             // Playback-only inputs are inert elsewhere.
             Input::TogglePause
             | Input::SeekBack
@@ -998,7 +1011,52 @@ impl App {
                 vec![Command::Playback(PlaybackCommand::CycleSubtitle)]
             }
             Input::StopPlayback | Input::Back => self.leave_playback(),
+            // Chips are content rows; nav targets do not exist on
+            // the playback surface and are ignored.
+            Input::FocusOn(target @ Focus::Content(_)) => {
+                self.focus_on(target);
+                Vec::new()
+            }
+            Input::Activate(target @ Focus::Content(_)) => self.activate(target),
+            Input::FocusOn(Focus::Nav(_)) | Input::Activate(Focus::Nav(_)) => Vec::new(),
             Input::Text(_) | Input::Backspace => Vec::new(),
+        }
+    }
+
+    /// Move focus to a pointer target. Out-of-range targets (a
+    /// list that shrank between press and release) are ignored
+    /// rather than clamped onto a row the user did not point at.
+    fn focus_on(&mut self, target: Focus) {
+        match target {
+            Focus::Nav(index) => {
+                if let Some(screen) = Screen::ALL.get(index) {
+                    self.screen = *screen;
+                    self.focus = Focus::Nav(index);
+                }
+            }
+            Focus::Content(index) => {
+                if index < self.content_rows().len() {
+                    self.focus = Focus::Content(index);
+                }
+            }
+        }
+    }
+
+    /// Click semantics: focus, then confirm actionable rows.
+    /// Nav clicks only switch screen (entering content stays a
+    /// deliberate Right/Confirm or a click on a row); fields and
+    /// info rows only take focus.
+    fn activate(&mut self, target: Focus) -> Vec<Command> {
+        self.focus_on(target);
+        if self.focus != target {
+            return Vec::new();
+        }
+        match self.focused_row().map(|row| row.kind) {
+            None
+            | Some(
+                RowKind::Info | RowKind::UrlField | RowKind::EmailField | RowKind::PasswordField,
+            ) => Vec::new(),
+            Some(_) => self.confirm(),
         }
     }
 

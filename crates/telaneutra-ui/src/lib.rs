@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod layout;
 pub mod playback;
 pub mod worker;
 

@@ -12,10 +12,12 @@ mod glyphs;
 use std::path::PathBuf;
 
 use risco::{
-    BitmapFont, Camera, Color, Composition, DrawResult, Event as WindowEvent, INPUT_QUEUE_CAPACITY,
-    Image, InputEvent, Key, Layer, Rect, Scene, Texture, TexturedBatch, with_window,
+    BitmapFont, Camera, Color, Composition, CursorShape, DrawResult, Event as WindowEvent,
+    INPUT_QUEUE_CAPACITY, Image, InputEvent, Key, Layer, PointerAxis, PointerButton, Rect, Scene,
+    Texture, TexturedBatch, with_window,
 };
 use telaneutra_ui::app::{Focus, RowKind, Screen};
+use telaneutra_ui::layout::{Button, Layout, Pointer};
 use telaneutra_ui::playback::{PlaybackCommand, PlaybackConfig, PlaybackEvent};
 use telaneutra_ui::worker::WorkerConfig;
 use telaneutra_ui::{App, Command, Event, Input};
@@ -84,6 +86,8 @@ fn main() -> DrawResult {
         let mut video: Option<(Texture, Image)> = None;
         let mut pending_ack: Option<u64> = None;
         let mut input = [InputEvent::PointerLeave; INPUT_QUEUE_CAPACITY];
+        let mut pointer = Pointer::new();
+        let mut cursor = CursorShape::Default;
         loop {
             match window.wait()? {
                 WindowEvent::Close => break,
@@ -117,21 +121,41 @@ fn main() -> DrawResult {
                             }
                         }
                     }
+                    // Drain until the queue is empty: one batch is
+                    // capped at INPUT_QUEUE_CAPACITY and risco
+                    // consumes the dirty flag on delivery, so a
+                    // remainder left queued would strand until the
+                    // next platform event instead of acting now.
                     let mut exit = false;
-                    for event in window.drain_input(&mut input) {
-                        let Some(action) = translate(*event, &app) else {
-                            continue;
-                        };
-                        if action == Input::Back && matches!(app.focus(), Focus::Nav(_)) {
-                            exit = true;
-                            break;
+                    'drain: loop {
+                        let count = window.drain_input(&mut input).len();
+                        let full = count == INPUT_QUEUE_CAPACITY;
+                        // Stack copy: routing below borrows `app`
+                        // mutably while events are still being read.
+                        let events = input;
+                        for event in &events[..count] {
+                            let event = *event;
+                            for action in translate(event, &app, &mut pointer, window.size()) {
+                                if action == Input::Back && matches!(app.focus(), Focus::Nav(_)) {
+                                    exit = true;
+                                    break 'drain;
+                                }
+                                for command in app.handle_input(action) {
+                                    route(command);
+                                }
+                            }
                         }
-                        for command in app.handle_input(action) {
-                            route(command);
+                        if !full {
+                            break;
                         }
                     }
                     if exit {
                         break;
+                    }
+                    let shape = cursor_shape(&app, &pointer);
+                    if shape != cursor {
+                        cursor = shape;
+                        window.set_cursor(shape);
                     }
                     // Leaving playback drops the video texture so a
                     // later stream never flashes the previous frame.
@@ -153,9 +177,9 @@ fn main() -> DrawResult {
                                 [255, 255, 255, 255],
                             )?;
                         }
-                        draw_playback(&mut scene, size, font, &app)?;
+                        draw_playback(&mut scene, size, font, &app, &pointer)?;
                     } else {
-                        draw(&mut scene, size, font, &app)?;
+                        draw(&mut scene, size, font, &app, &pointer)?;
                     }
                     let presented = renderer.present(&Composition {
                         clear: scene.clear,
@@ -215,41 +239,110 @@ fn fit_rect([w, h]: [f32; 2], dims: [u32; 2]) -> Rect {
     Rect::new((w - width) / 2., (h - height) / 2., width, height)
 }
 
-/// Platform event -> app input. Text scalars type into fields; Space
-/// confirms outside fields and types inside them (the state decides
-/// what Confirm/Text mean per row, the shell only routes).
-fn translate(event: InputEvent, app: &App) -> Option<Input> {
-    if app.screen() == Screen::Playback {
-        return match event {
-            InputEvent::Key { key, pressed: true } => match key {
-                Key::SPACE | Key::P => Some(Input::TogglePause),
-                Key::LEFT => Some(Input::SeekBack),
-                Key::RIGHT => Some(Input::SeekForward),
-                Key::UP => Some(Input::Up),
-                Key::DOWN => Some(Input::Down),
-                Key::C => Some(Input::CycleSubtitle),
-                Key::S => Some(Input::StopPlayback),
-                Key::ENTER => Some(Input::Confirm),
-                Key::ESCAPE => Some(Input::Back),
-                _ => None,
-            },
-            _ => None,
-        };
-    }
+/// Platform event -> app inputs, in order. Keyboard/text map
+/// one-to-one; pointer events go through the [`Pointer`] state
+/// machine against a layout built from the current frame state,
+/// so a click hit-tests exactly what was last drawn. Text
+/// scalars type into fields; Space confirms outside fields and
+/// types inside them (the state decides what Confirm/Text mean
+/// per row, the shell only routes).
+fn translate(event: InputEvent, app: &App, pointer: &mut Pointer, size: [i32; 2]) -> Vec<Input> {
+    let layout = |app: &App| {
+        let size = size.map(|n| n as f32);
+        if app.screen() == Screen::Playback {
+            Layout::playback(size, app.content_rows().len())
+        } else {
+            Layout::shell(size, app.focus(), app.content_rows().len())
+        }
+    };
     match event {
-        InputEvent::Key { key, pressed: true } => match key {
-            Key::UP => Some(Input::Up),
-            Key::DOWN => Some(Input::Down),
-            Key::LEFT => Some(Input::Left),
-            Key::RIGHT | Key::TAB => Some(Input::Right),
-            Key::ENTER => Some(Input::Confirm),
-            Key::SPACE if !app.is_editing() => Some(Input::Confirm),
-            Key::ESCAPE => Some(Input::Back),
-            Key::BACKSPACE => Some(Input::Backspace),
-            _ => None,
+        InputEvent::PointerEnter { position } | InputEvent::PointerMotion { position } => {
+            pointer.motion(layout(app), position);
+            Vec::new()
+        }
+        InputEvent::PointerLeave | InputEvent::Reset => {
+            pointer.leave();
+            Vec::new()
+        }
+        InputEvent::PointerButton { button, pressed } => {
+            let button = match button {
+                PointerButton::LEFT => Button::Primary,
+                PointerButton::RIGHT => Button::Secondary,
+                _ => Button::Other,
+            };
+            // risco button events carry no position; the last
+            // motion position is the press point. A press with no
+            // prior motion (touch-style) still records the press
+            // against the current hover (none) and activates
+            // nothing rather than guessing a target.
+            if pressed {
+                pointer.press(layout(app), button, None)
+            } else {
+                pointer.release(layout(app), button, None)
+            }
+        }
+        InputEvent::PointerAxis { axis, value } => {
+            if axis == PointerAxis::VERTICAL {
+                pointer.wheel(value, app.focus())
+            } else {
+                Vec::new()
+            }
+        }
+        InputEvent::Key { key, pressed: true } => {
+            let action = if app.screen() == Screen::Playback {
+                match key {
+                    Key::SPACE | Key::P => Some(Input::TogglePause),
+                    Key::LEFT => Some(Input::SeekBack),
+                    Key::RIGHT => Some(Input::SeekForward),
+                    Key::UP => Some(Input::Up),
+                    Key::DOWN => Some(Input::Down),
+                    Key::C => Some(Input::CycleSubtitle),
+                    Key::S => Some(Input::StopPlayback),
+                    Key::ENTER => Some(Input::Confirm),
+                    Key::ESCAPE => Some(Input::Back),
+                    _ => None,
+                }
+            } else {
+                match key {
+                    Key::UP => Some(Input::Up),
+                    Key::DOWN => Some(Input::Down),
+                    Key::LEFT => Some(Input::Left),
+                    Key::RIGHT | Key::TAB => Some(Input::Right),
+                    Key::ENTER => Some(Input::Confirm),
+                    Key::SPACE if !app.is_editing() => Some(Input::Confirm),
+                    Key::ESCAPE => Some(Input::Back),
+                    // No caret: Delete removes the last scalar,
+                    // same as Backspace.
+                    Key::BACKSPACE | Key::DELETE => Some(Input::Backspace),
+                    _ => None,
+                }
+            };
+            action.into_iter().collect()
+        }
+        InputEvent::Text(ch) if !ch.is_control() && app.screen() != Screen::Playback => {
+            vec![Input::Text(ch)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Cursor for the current hover: text caret over fields, hand
+/// over anything clickable (including the playback video area,
+/// where a click toggles pause), arrow elsewhere.
+fn cursor_shape(app: &App, pointer: &Pointer) -> CursorShape {
+    match pointer.hover() {
+        Some(Focus::Content(index)) => match app.content_rows().get(index).map(|row| &row.kind) {
+            Some(RowKind::UrlField | RowKind::EmailField | RowKind::PasswordField) => {
+                CursorShape::Text
+            }
+            Some(_) => CursorShape::Pointer,
+            None => CursorShape::Default,
         },
-        InputEvent::Text(ch) if !ch.is_control() => Some(Input::Text(ch)),
-        _ => None,
+        Some(Focus::Nav(_)) => CursorShape::Pointer,
+        None if app.screen() == Screen::Playback && pointer.position().is_some() => {
+            CursorShape::Pointer
+        }
+        None => CursorShape::Default,
     }
 }
 
@@ -268,28 +361,46 @@ fn truncate(font: BitmapFont<'_>, text: &str, scale: f32, max_width: f32) -> Str
     format!("{out}...")
 }
 
-fn draw(scene: &mut Scene, [w, h]: [f32; 2], font: BitmapFont<'_>, app: &App) -> DrawResult {
+/// Accent outline around a hovered target.
+fn outline(batch: &mut risco::Batch, rect: telaneutra_ui::layout::Rect) -> DrawResult {
+    batch.rect(rect.x, rect.y, rect.w, 2., ACCENT)?;
+    batch.rect(rect.x, rect.y + rect.h - 2., rect.w, 2., ACCENT)?;
+    batch.rect(rect.x, rect.y, 2., rect.h, ACCENT)?;
+    batch.rect(rect.x + rect.w - 2., rect.y, 2., rect.h, ACCENT)
+}
+
+fn draw(
+    scene: &mut Scene,
+    [w, h]: [f32; 2],
+    font: BitmapFont<'_>,
+    app: &App,
+    pointer: &Pointer,
+) -> DrawResult {
     scene.clear = BG;
     let batch = &mut scene.overlay;
-    let sidebar_w = 220.;
-    batch.rect(0., 0., sidebar_w, h, SIDEBAR)?;
+    let rows = app.content_rows();
+    let layout = Layout::shell([w, h], app.focus(), rows.len());
+    batch.rect(0., 0., telaneutra_ui::layout::SIDEBAR_W, h, SIDEBAR)?;
     font.draw(batch, "telaneutra", 24., 28., 3., ACCENT)?;
 
     // Nav column.
     for (index, screen) in Screen::ALL.iter().enumerate() {
-        let y = 96. + index as f32 * 64.;
+        let rect = layout.nav_rect(index);
         let focused = app.focus() == Focus::Nav(index);
         let current = *screen == app.screen();
-        let color = if focused {
+        let color = if focused || pointer.pressed() == Some(Focus::Nav(index)) {
             ACCENT
-        } else if current {
+        } else if current || pointer.hover() == Some(Focus::Nav(index)) {
             PANEL_FOCUSED
         } else {
             PANEL
         };
-        batch.rect(24., y, sidebar_w - 48., 44., color)?;
-        let text_color = if focused { BG } else { TEXT };
-        font.draw(batch, screen.label(), 40., y + 10., 3., text_color)?;
+        batch.rect(rect.x, rect.y, rect.w, rect.h, color)?;
+        if pointer.hover() == Some(Focus::Nav(index)) && !focused {
+            outline(batch, rect)?;
+        }
+        let text_color = if color == ACCENT { BG } else { TEXT };
+        font.draw(batch, screen.label(), 40., rect.y + 10., 3., text_color)?;
     }
     let account = match app.login_phase() {
         telaneutra_ui::app::LoginPhase::SignedIn { email } => {
@@ -297,48 +408,54 @@ fn draw(scene: &mut Scene, [w, h]: [f32; 2], font: BitmapFont<'_>, app: &App) ->
         }
         _ => "local only".to_owned(),
     };
-    let account = truncate(font, &account, 2., sidebar_w - 48.);
+    let account = truncate(font, &account, 2., telaneutra_ui::layout::SIDEBAR_W - 48.);
     font.draw(batch, &account, 24., h - 40., 2., MUTED)?;
 
-    // Content column.
-    let x = sidebar_w + 32.;
-    let width = (w - x - 32.).max(0.);
+    // Content column. Geometry and paging come from the same
+    // Layout the pointer hit-tests against.
+    let (x, width) = layout.content();
     let title = match (app.screen(), app.streams()) {
         (Screen::Streams, Some(streams)) => streams.title.clone(),
         _ => app.screen().label().to_owned(),
     };
     let title = truncate(font, &title, 4., width);
     font.draw(batch, &title, x, 28., 4., TEXT)?;
-    let rows = app.content_rows();
-    let row_h = 64.;
-    let top = 96.;
-    let visible = (((h - top - 56.) / row_h).floor() as usize).max(1);
     let focused = match app.focus() {
         Focus::Content(index) => Some(index),
         Focus::Nav(_) => None,
     };
-    // Deterministic paging: the page containing the focus.
-    let start = focused.map_or(0, |index| (index / visible) * visible);
-    for (offset, row) in rows.iter().enumerate().skip(start).take(visible) {
-        let y = top + (offset - start) as f32 * row_h;
+    for (offset, row) in rows
+        .iter()
+        .enumerate()
+        .skip(layout.page_start())
+        .take(layout.visible())
+    {
+        let rect = layout.row_rect(offset).expect("visible row has a rect");
+        let y = rect.y;
         let is_focused = focused == Some(offset);
         let is_field = matches!(
             row.kind,
             RowKind::UrlField | RowKind::EmailField | RowKind::PasswordField
         );
-        let color = if is_focused {
+        let color = if pointer.pressed() == Some(Focus::Content(offset)) {
+            ACCENT
+        } else if is_focused || pointer.hover() == Some(Focus::Content(offset)) {
             PANEL_FOCUSED
         } else if is_field {
             FIELD
         } else {
             PANEL
         };
-        batch.rect(x, y, width, row_h - 10., color)?;
+        batch.rect(rect.x, rect.y, rect.w, rect.h, color)?;
+        if pointer.hover() == Some(Focus::Content(offset)) && !is_focused {
+            outline(batch, rect)?;
+        }
         if is_focused {
-            batch.rect(x, y, 5., row_h - 10., ACCENT)?;
+            batch.rect(rect.x, rect.y, 5., rect.h, ACCENT)?;
         }
         let label = truncate(font, &row.label, 3., width - 40.);
-        font.draw(batch, &label, x + 20., y + 8., 3., TEXT)?;
+        let label_color = if color == ACCENT { BG } else { TEXT };
+        font.draw(batch, &label, x + 20., y + 8., 3., label_color)?;
         if is_focused && is_field {
             let label_w = font.measure(&label, 3.).map_or(0., |s| s.width);
             batch.rect(x + 24. + label_w, y + 10., 3., 20., ACCENT)?;
@@ -365,6 +482,7 @@ fn draw_playback(
     [w, h]: [f32; 2],
     font: BitmapFont<'_>,
     app: &App,
+    pointer: &Pointer,
 ) -> DrawResult {
     let batch = &mut scene.overlay;
     let snapshot = app.playback().and_then(|p| p.snapshot.as_ref());
@@ -493,29 +611,36 @@ fn draw_playback(
         batch.rect(24., bar_y, (w - 48.) * position.clamp(0., 1.), 6., ACCENT)?;
     }
 
-    // Action rows as bottom chips, focus highlighted.
+    // Action rows as bottom chips, focus highlighted. Geometry
+    // from the same Layout the pointer hit-tests against.
     let rows = app.content_rows();
+    let layout = Layout::playback([w, h], rows.len());
     let focused = match app.focus() {
         Focus::Content(index) => Some(index),
         Focus::Nav(_) => None,
     };
-    let chip_w = (w - 48.) / rows.len().max(1) as f32;
     for (index, row) in rows.iter().enumerate() {
-        let x = 24. + index as f32 * chip_w;
-        let color = if focused == Some(index) {
+        let rect = layout.chip_rect(index);
+        let color = if pointer.pressed() == Some(Focus::Content(index)) {
+            ACCENT
+        } else if focused == Some(index) || pointer.hover() == Some(Focus::Content(index)) {
             PANEL_FOCUSED
         } else {
             PANEL
         };
-        batch.rect(x + 4., h - 112., chip_w - 8., 88., color)?;
-        if focused == Some(index) {
-            batch.rect(x + 4., h - 112., chip_w - 8., 5., ACCENT)?;
+        batch.rect(rect.x, rect.y, rect.w, rect.h, color)?;
+        if pointer.hover() == Some(Focus::Content(index)) && focused != Some(index) {
+            outline(batch, rect)?;
         }
-        let label = truncate(font, &row.label, 3., chip_w - 28.);
-        font.draw(batch, &label, x + 16., h - 96., 3., TEXT)?;
+        if focused == Some(index) {
+            batch.rect(rect.x, rect.y, rect.w, 5., ACCENT)?;
+        }
+        let label = truncate(font, &row.label, 3., rect.w - 20.);
+        let label_color = if color == ACCENT { BG } else { TEXT };
+        font.draw(batch, &label, rect.x + 12., rect.y + 16., 3., label_color)?;
         if !row.detail.is_empty() {
-            let detail = truncate(font, &row.detail, 2., chip_w - 28.);
-            font.draw(batch, &detail, x + 16., h - 64., 2., MUTED)?;
+            let detail = truncate(font, &row.detail, 2., rect.w - 20.);
+            font.draw(batch, &detail, rect.x + 12., rect.y + 48., 2., MUTED)?;
         }
     }
     let hint = "Space play/pause  Left/Right seek  C subtitles  S stop  Esc back";
@@ -537,6 +662,64 @@ fn clock(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_click_through_translate_switches_screen_and_redraws() {
+        // The exact risco events a click produces, routed the way
+        // the loop routes them. Regression: translate used to
+        // drop every pointer event, so the UI never reacted.
+        let font = BitmapFont::new(&glyphs::GLYPHS, Some('?')).unwrap();
+        let mut app = App::new();
+        let mut pointer = Pointer::new();
+        let size = [1280, 720];
+
+        let mut before = Scene::default();
+        draw(&mut before, [1280., 720.], font, &app, &pointer).unwrap();
+
+        // Settings nav item centre, from the drawn layout.
+        let position = Layout::shell([1280., 720.], app.focus(), app.content_rows().len())
+            .nav_rect(3)
+            .center();
+        for event in [
+            InputEvent::PointerMotion { position },
+            InputEvent::PointerButton {
+                button: PointerButton::LEFT,
+                pressed: true,
+            },
+            InputEvent::PointerButton {
+                button: PointerButton::LEFT,
+                pressed: false,
+            },
+        ] {
+            for action in translate(event, &app, &mut pointer, size) {
+                app.handle_input(action);
+            }
+        }
+        assert_eq!(app.screen(), Screen::Settings);
+        assert_eq!(app.focus(), Focus::Nav(3));
+
+        let mut after = Scene::default();
+        draw(&mut after, [1280., 720.], font, &app, &pointer).unwrap();
+        assert_ne!(before.overlay.vertices(), after.overlay.vertices());
+
+        // Hover alone redraws differently (outline) without
+        // touching focus.
+        let mut hovered = Scene::default();
+        let position = Layout::shell([1280., 720.], app.focus(), app.content_rows().len())
+            .row_rect(0)
+            .unwrap()
+            .center();
+        translate(
+            InputEvent::PointerMotion { position },
+            &app,
+            &mut pointer,
+            size,
+        );
+        assert_eq!(app.focus(), Focus::Nav(3));
+        draw(&mut hovered, [1280., 720.], font, &app, &pointer).unwrap();
+        assert_ne!(after.overlay.vertices(), hovered.overlay.vertices());
+        assert_eq!(cursor_shape(&app, &pointer), CursorShape::Pointer);
+    }
 
     #[test]
     fn glyph_table_is_valid_and_covers_typed_urls_and_email() {
