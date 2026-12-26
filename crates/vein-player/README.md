@@ -1,0 +1,18 @@
+# vein-player
+
+Playback pipeline glue for veinstream: source range reader
+(`vein-source`) -> Matroska demux (`vein-video`) -> decoder trait
+(`vein-decode` FFmpeg adapter or fakes) -> vsync scheduler and
+audio-master clock (`vein-video`) -> present ticket/feedback.
+
+Typestate playback (`Idle`/`Buffering`/`Playing`/`Paused`/`Seeking`)
+with generations invalidating stale present feedback, buffer
+thresholds in seconds (startup/resume/seek/target), explicit
+hardware-to-software fallback (event + metric, including mid-stream
+recovery), and subtitle track selection.
+
+Standalone workspace for now (not a root workspace member):
+
+```sh
+forge test --manifest-path crates/vein-player/Cargo.toml
+```

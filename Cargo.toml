@@ -9,6 +9,7 @@ members = [
   "crates/vein-account",
   "crates/vein-decode",
   "crates/vein-torrent",
+  "crates/vein-player",
 ]
 
 [workspace.package]

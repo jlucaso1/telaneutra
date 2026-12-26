@@ -23,6 +23,6 @@ librqbit = { version = "9.1", default-features = false, features = ["rust-tls"],
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "io-util"], optional = true }
 
 [lints.clippy]
-unwrap_used = "warn"
-expect_used = "warn"
-panic = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

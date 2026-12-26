@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! End-to-end over the fake session: magnet in, streaming reads out.
 //! No network, no disk cache, deterministic piece arrival.
 
