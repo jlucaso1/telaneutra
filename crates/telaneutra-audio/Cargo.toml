@@ -9,4 +9,4 @@ description = "Audio decode (dynamic LGPL FFmpeg), resample, ring buffer, ALSA/P
 
 [dependencies]
 libloading = { workspace = true }
-telaneutra-video = { path = "../telaneutra-video" }
+telaneutra-video = { path = "../telaneutra-video", default-features = false }
