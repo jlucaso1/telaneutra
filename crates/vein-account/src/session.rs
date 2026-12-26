@@ -176,6 +176,9 @@ impl AccountSession {
             email: outcome.user.email().map(str::to_owned),
             auth_key: outcome.auth_key,
         };
+        // Clear first: if saving the new key fails, a previous account's
+        // key must not resurrect on the next restore.
+        self.storage.clear()?;
         self.storage.save(&stored)?;
         self.auth = Some(stored);
         self.user = Some(outcome.user.clone());
@@ -197,7 +200,13 @@ impl AccountSession {
     // -- pulls --------------------------------------------------------------
 
     pub fn pull_addons(&mut self) -> Result<&AddonCollection> {
-        let collection = self.client.addon_collection_get(self.auth_key()?)?;
+        let collection = match self.client.addon_collection_get(self.auth_key()?) {
+            Ok(collection) => collection,
+            Err(error) => {
+                self.note_error(&error);
+                return Err(error);
+            }
+        };
         self.addons = Some(collection);
         self.addons.as_ref().ok_or(Error::Locked { what: "addon" })
     }
@@ -205,7 +214,13 @@ impl AccountSession {
     /// Initial library pull: replace the local set with the account's
     /// items (a guest library never silently merges into an account).
     pub fn pull_library(&mut self) -> Result<usize> {
-        let items = self.client.datastore_get(self.auth_key()?, &[], true)?;
+        let items = match self.client.datastore_get(self.auth_key()?, &[], true) {
+            Ok(items) => items,
+            Err(error) => {
+                self.note_error(&error);
+                return Err(error);
+            }
+        };
         let count = items.len();
         self.library = items;
         self.library_pulled = true;
@@ -213,9 +228,23 @@ impl AccountSession {
     }
 
     fn pull_all(&mut self) -> Result<()> {
-        self.pull_addons()?;
-        self.pull_library()?;
-        Ok(())
+        // Attempt both pulls even when the first fails, so one broken
+        // endpoint does not leave the other half unattempted; report the
+        // first error.
+        let addons = self.pull_addons().map(|_| ());
+        let library = self.pull_library().map(|_| ());
+        addons.and(library)
+    }
+
+    /// A session the server no longer accepts is dead everywhere: drop
+    /// the stored key and the signed-in state so no further write is
+    /// attempted with it, but keep the pulled cache readable until the
+    /// user signs in again (research §7).
+    fn note_error(&mut self, error: &Error) {
+        if matches!(error, Error::SessionInvalid) && self.auth.is_some() {
+            self.auth = None;
+            let _ = self.storage.clear();
+        }
     }
 
     // -- addon writes (guarded) ----------------------------------------------
@@ -273,7 +302,13 @@ impl AccountSession {
             return Err(Error::Locked { what: "addon" });
         }
         // Guard 2: re-pull and re-apply onto the fresh list.
-        let mut fresh = self.client.addon_collection_get(self.auth_key()?)?;
+        let mut fresh = match self.client.addon_collection_get(self.auth_key()?) {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                self.note_error(&error);
+                return Err(error);
+            }
+        };
         let pulled = fresh.clone();
         if !mutate(&mut fresh) {
             self.addons = Some(fresh);
@@ -293,6 +328,7 @@ impl AccountSession {
                 // Ambiguous: the server may have applied it. Re-lock until
                 // a fresh pull proves the actual state.
                 self.addons = None;
+                self.note_error(&err);
                 Err(err)
             }
         }
@@ -309,14 +345,24 @@ impl AccountSession {
             return Err(Error::Locked { what: "library" });
         }
         let auth_key = self.auth_key()?.clone();
-        let remote_meta = self.client.datastore_meta(&auth_key)?;
+        let remote_meta = match self.client.datastore_meta(&auth_key) {
+            Ok(meta) => meta,
+            Err(error) => {
+                self.note_error(&error);
+                return Err(error);
+            }
+        };
         let plan = plan_sync(&self.library, &remote_meta, now_ms);
 
         let mut pulled = 0;
         if !plan.pull_ids.is_empty() {
-            let items = self
-                .client
-                .datastore_get(&auth_key, &plan.pull_ids, false)?;
+            let items = match self.client.datastore_get(&auth_key, &plan.pull_ids, false) {
+                Ok(items) => items,
+                Err(error) => {
+                    self.note_error(&error);
+                    return Err(error);
+                }
+            };
             pulled = merge_pulled(&mut self.library, items);
         }
 
@@ -337,6 +383,7 @@ impl AccountSession {
                 Ok(()) => pushed = changes.len(),
                 Err(err) => {
                     self.library_pulled = false;
+                    self.note_error(&err);
                     return Err(err);
                 }
             }

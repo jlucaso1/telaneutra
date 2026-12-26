@@ -126,20 +126,34 @@ pub trait Transport: Send + Sync {
 pub struct UreqTransport {
     agent: ureq::Agent,
     connect_timeout: Duration,
+    https_only: bool,
 }
 
 impl UreqTransport {
     pub fn new(user_agent: &str, connect_timeout: Duration) -> Self {
+        Self::with_https_only(user_agent, connect_timeout, true)
+    }
+
+    /// Plain-HTTP variant for the in-crate fake-server tests only. It does
+    /// not exist in release builds, and even in tests `send` refuses any
+    /// non-loopback URL, so a test can never send credentials off-box.
+    #[cfg(test)]
+    pub(crate) fn new_loopback_test(user_agent: &str, connect_timeout: Duration) -> Self {
+        Self::with_https_only(user_agent, connect_timeout, false)
+    }
+
+    fn with_https_only(user_agent: &str, connect_timeout: Duration, https_only: bool) -> Self {
         let config = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
             .http_status_as_error(false)
-            .https_only(true)
+            .https_only(https_only)
             .user_agent(user_agent)
             .build();
         UreqTransport {
             agent: ureq::Agent::new_with_config(config),
             connect_timeout,
+            https_only,
         }
     }
 }
@@ -151,6 +165,9 @@ impl Transport for UreqTransport {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<Response, TransportError> {
+        if !self.https_only && !is_loopback_http(&request.url) {
+            return Err(TransportError::new(TransportErrorKind::Protocol));
+        }
         let connect = self.connect_timeout.min(timeout);
         let mut response = match (request.method, &request.body) {
             (Method::Get, _) => self
@@ -162,15 +179,25 @@ impl Transport for UreqTransport {
                 .timeout_connect(Some(connect))
                 .build()
                 .call(),
-            (Method::Post, Some(body)) => self
-                .agent
-                .post(&request.url)
-                .header("Accept", "application/json")
-                .config()
-                .timeout_global(Some(timeout))
-                .timeout_connect(Some(connect))
-                .build()
-                .send_json(body),
+            (Method::Post, Some(body)) => {
+                // Serialized here instead of ureq's `json` feature (one
+                // less dependency); the byte copy carries the password /
+                // authKey, so it is zeroed as soon as the send returns.
+                let mut bytes = serde_json::to_vec(body)
+                    .map_err(|_| TransportError::new(TransportErrorKind::Protocol))?;
+                let sent = self
+                    .agent
+                    .post(&request.url)
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/json")
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .timeout_connect(Some(connect))
+                    .build()
+                    .send(&bytes);
+                bytes.fill(0);
+                sent
+            }
             (Method::Post, None) => self
                 .agent
                 .post(&request.url)
@@ -224,4 +251,8 @@ fn map_ureq_error(err: ureq::Error) -> TransportError {
         _ => Kind::Other,
     };
     TransportError::new(kind)
+}
+
+fn is_loopback_http(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1:") || url.starts_with("http://[::1]:")
 }

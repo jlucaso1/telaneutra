@@ -7,10 +7,16 @@ repository.workspace = true
 description = "Unofficial Stremio-account compatibility: link/password login, addon collection and library sync"
 
 
+# Minimal deps: no serde derive (only serde_json::Value is used), no ureq
+# default features (gzip/flate2 and the json/serde feature are unused;
+# the body is serialized with serde_json directly). rustls stays: account
+# traffic is TLS-only and there is no smaller vetted TLS stack to swap in
+# without a new dependency. Note feature unification: sibling crates using
+# the workspace ureq (defaults+json) still pull gzip into the final binary
+# until the workspace line is trimmed the same way.
 [dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-ureq = { workspace = true }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [lints.clippy]
 unwrap_used = "deny"

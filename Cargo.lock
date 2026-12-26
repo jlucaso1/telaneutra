@@ -3159,7 +3159,6 @@ dependencies = [
 name = "vein-account"
 version = "0.1.0"
 dependencies = [
- "serde",
  "serde_json",
  "ureq",
 ]
@@ -3186,6 +3185,15 @@ name = "vein-decode"
 version = "0.1.0"
 dependencies = [
  "libloading",
+ "vein-video",
+]
+
+[[package]]
+name = "vein-player"
+version = "0.1.0"
+dependencies = [
+ "vein-decode",
+ "vein-source",
  "vein-video",
 ]
 

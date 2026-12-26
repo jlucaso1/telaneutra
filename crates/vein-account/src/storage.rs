@@ -119,6 +119,16 @@ fn restrict(_path: &std::path::Path, _mode: u32) -> Result<()> {
 
 impl Storage for FileStorage {
     fn load(&self) -> Result<Option<StoredAuth>> {
+        // Refuse a symlinked credential file: following it would read (and
+        // chmod) whatever it points at.
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(Error::StorageCorrupt);
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(io_error(err)),
+        }
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -174,6 +184,13 @@ impl Storage for FileStorage {
             let _ = std::fs::remove_file(&tmp);
             io_error(err)
         })?;
+        // Best-effort durability of the rename itself.
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
         restrict(&self.path, 0o600)
     }
 
@@ -190,13 +207,15 @@ impl Storage for FileStorage {
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(io_error)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true).mode(0o600);
+    // O_NOFOLLOW: a pre-planted symlink at the predictable temp path must
+    // fail the save, not redirect the key into its target.
+    #[cfg(target_os = "linux")]
+    options.custom_flags(0o400000);
+    #[cfg(target_os = "macos")]
+    options.custom_flags(0x0100);
+    let mut file = options.open(path).map_err(io_error)?;
     // A leftover temp file may carry broader permissions; mode() only
     // applies at creation, so tighten explicitly before writing the key.
     restrict(path, 0o600)?;

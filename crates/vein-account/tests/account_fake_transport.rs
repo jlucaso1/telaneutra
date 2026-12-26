@@ -402,8 +402,10 @@ fn link_login_validates_key_then_pulls() {
 #[test]
 fn no_pull_no_addon_write_and_no_network() {
     let fake = FakeTransport::new();
-    // Login succeeds, addon pull fails: signed in but locked.
+    // Login succeeds, addon pull fails: signed in but locked. The library
+    // pull is still attempted (and also fails here).
     fake.push_result(json!({ "authKey": "k", "user": user_json() }));
+    fake.push_transport_error(TransportErrorKind::Connect);
     fake.push_transport_error(TransportErrorKind::Connect);
     let (mut session, _) = make_session(&fake);
     let outcome = session
@@ -898,6 +900,8 @@ fn account_switch_does_not_leak_previous_library() {
     // Second login whose pull fails: previous account data must be gone,
     // not presented as the new account's.
     fake.push_result(json!({ "authKey": "k2", "user": user_json() }));
+    // Both pulls are attempted even when the first fails.
+    fake.push_transport_error(TransportErrorKind::Connect);
     fake.push_transport_error(TransportErrorKind::Connect);
     let outcome = session
         .login_password("other@example.invalid", Password::new("pw".into()))
@@ -937,4 +941,90 @@ fn rfc3339_parse_format_round_trip() {
     // Round-trip across a leap day.
     let ms = parse_rfc3339_ms("2028-02-29T23:59:59.999Z").unwrap();
     assert_eq!(format_rfc3339_ms(ms), "2028-02-29T23:59:59.999Z");
+}
+
+#[cfg(unix)]
+#[test]
+fn file_storage_refuses_symlinks() {
+    let dir = std::env::temp_dir().join(format!("vein-account-symlink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("target.json");
+    std::fs::write(&target, b"{}").unwrap();
+    let path = dir.join("auth.json");
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let storage = FileStorage::new(&path);
+    // Load refuses to follow (and chmod) the symlink target.
+    assert_eq!(storage.load().unwrap_err(), Error::StorageCorrupt);
+    assert_eq!(std::fs::read(&target).unwrap(), b"{}");
+
+    // A pre-planted symlink at the temp path fails the save instead of
+    // redirecting the key into its target.
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&target, path.with_extension("tmp")).unwrap();
+    let fake = FakeTransport::new();
+    fake.push_result(json!({ "authKey": "SECRET-key", "user": user_json() }));
+    let client = AccountClient::with_transport(ClientConfig::default(), fake);
+    let mut session = AccountSession::new(client, Arc::new(FileStorage::new(&path)));
+    assert!(
+        session
+            .login_password("person@example.invalid", Password::new("pw".into()))
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"{}",
+        "key written through symlink"
+    );
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn login_save_failure_does_not_resurrect_previous_account() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct FlakyStorage {
+        inner: MemoryStorage,
+        fail_save: AtomicBool,
+    }
+    impl Storage for FlakyStorage {
+        fn load(&self) -> vein_account::Result<Option<vein_account::StoredAuth>> {
+            self.inner.load()
+        }
+        fn save(&self, auth: &vein_account::StoredAuth) -> vein_account::Result<()> {
+            if self.fail_save.load(Ordering::Relaxed) {
+                return Err(Error::Storage {
+                    kind: std::io::ErrorKind::PermissionDenied,
+                });
+            }
+            self.inner.save(auth)
+        }
+        fn clear(&self) -> vein_account::Result<()> {
+            self.inner.clear()
+        }
+    }
+
+    let fake = FakeTransport::new();
+    let storage = Arc::new(FlakyStorage {
+        inner: MemoryStorage::new(),
+        fail_save: AtomicBool::new(false),
+    });
+    script_login(&fake, vec![], vec![]);
+    let client = AccountClient::with_transport(ClientConfig::default(), fake.clone());
+    let mut session = AccountSession::new(client, storage.clone());
+    session
+        .login_password("person@example.invalid", Password::new("pw".into()))
+        .unwrap();
+    assert!(storage.load().unwrap().is_some());
+
+    // Account switch whose save fails: the previous key is already gone,
+    // so a later restore cannot silently resurrect the old account.
+    storage.fail_save.store(true, Ordering::Relaxed);
+    fake.push_result(json!({ "authKey": "k2", "user": user_json() }));
+    assert!(matches!(
+        session.login_password("other@example.invalid", Password::new("pw".into())),
+        Err(Error::Storage { .. })
+    ));
+    assert!(storage.load().unwrap().is_none());
+    assert!(!session.is_signed_in());
 }
