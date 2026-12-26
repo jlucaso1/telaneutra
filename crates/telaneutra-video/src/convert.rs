@@ -1,11 +1,11 @@
-//! Reference YUV -> RGB conversion.
+//! YUV -> RGB conversion.
 //!
-//! This is the correctness reference, not the fast path: float math,
-//! nearest-neighbour chroma upsampling, explicit matrix/range handling
-//! from the frame's CICP tuple. GPU/shader paths must match these
-//! vectors within rounding. Matrices without known `(Kr, Kb)`
-//! (identity, constant-luminance, ICTCP, unknown) are refused rather
-//! than approximated.
+//! [`yuv_to_rgb8`] is the float correctness reference;
+//! [`planes_to_rgba_into`] is the fixed-point production path and
+//! matches it within 1 LSB. Nearest-neighbour chroma upsampling,
+//! explicit matrix/range handling from the frame's CICP tuple.
+//! Matrices without known `(Kr, Kb)` (identity, constant-luminance,
+//! ICTCP, unknown) are refused rather than approximated.
 
 use crate::color::{Cicp, ColorRange};
 use crate::format::{FrameLayout, PixelFormat};
@@ -79,9 +79,29 @@ pub fn planes_to_rgba(
     data: &[u8],
     cicp: Cicp,
 ) -> Result<RgbaImage, ConvertError> {
-    if cicp.matrix.kr_kb().is_none() {
+    let mut out = Vec::new();
+    let (width, height) = planes_to_rgba_into(layout, data, cicp, &mut out)?;
+    Ok(RgbaImage {
+        width,
+        height,
+        data: out,
+    })
+}
+
+/// Convert into a caller-owned buffer, reusing its capacity: the
+/// per-frame path recycles one buffer instead of allocating (and
+/// zeroing) `width * height * 4` bytes per frame. Returns
+/// `(width, height)`; `out` holds exactly `width * height * 4`
+/// bytes on success and is untouched on error.
+pub fn planes_to_rgba_into(
+    layout: FrameLayout,
+    data: &[u8],
+    cicp: Cicp,
+    out_buf: &mut Vec<u8>,
+) -> Result<(u32, u32), ConvertError> {
+    let Some(coeff) = Coeff::new(cicp, layout.format().bit_depth()) else {
         return Err(ConvertError::UnsupportedMatrix(cicp.matrix));
-    }
+    };
     if data.len() < layout.total_len() {
         return Err(ConvertError::ShortBuffer {
             needed: layout.total_len(),
@@ -89,54 +109,180 @@ pub fn planes_to_rgba(
         });
     }
     let dims = layout.dimensions();
-    let (w, h) = (dims.width(), dims.height());
-    let format = layout.format();
-    let bit_depth = format.bit_depth();
-    let mut out = vec![0u8; w as usize * h as usize * 4];
-
-    let sample = |plane: usize, x: u32, y: u32| -> u16 {
-        // Bounds are guaranteed by the layout check above; indexing is
-        // still done through `get` so this can never panic.
-        let Some(p) = layout.plane(plane) else {
-            return 0;
-        };
-        let bps = format.bytes_per_sample();
-        let offset = p.offset + y as usize * p.stride + x as usize * bps;
-        match bps {
-            1 => data.get(offset).copied().unwrap_or(0) as u16,
-            _ => {
-                let lo = data.get(offset).copied().unwrap_or(0) as u16;
-                let hi = data.get(offset + 1).copied().unwrap_or(0) as u16;
-                // P010: 10 bits in the high bits of the u16.
-                ((hi << 8) | lo) >> 6
+    let (w, h) = (dims.width() as usize, dims.height() as usize);
+    // Resize only on geometry change: a recycled same-size buffer
+    // is fully overwritten below, so zeroing it would be pure waste.
+    if out_buf.len() != w * h * 4 {
+        out_buf.resize(w * h * 4, 0);
+    }
+    let out: &mut [u8] = out_buf;
+    let plane = |index: usize| layout.plane(index).expect("format plane");
+    let (yp, cp) = (plane(0), plane(1));
+    let chroma_row = |y: usize| {
+        let cy = (y / 2).min(dims.chroma_height() as usize - 1);
+        cp.offset + cy * cp.stride
+    };
+    match layout.format() {
+        PixelFormat::Nv12 => {
+            for y in 0..h {
+                let y_row = &data[yp.offset + y * yp.stride..][..w];
+                let uv_row = &data[chroma_row(y)..][..dims.chroma_width() as usize * 2];
+                let out_row = &mut out[y * w * 4..(y + 1) * w * 4];
+                write_pairs8(&coeff, y_row, uv_row.as_chunks::<2>().0.iter(), out_row);
             }
         }
-    };
-
-    for y in 0..h {
-        let cy = (y / 2).min(dims.chroma_height() - 1);
-        for x in 0..w {
-            let cx = (x / 2).min(dims.chroma_width() - 1);
-            let luma = sample(0, x, y);
-            let (u, v) = match format {
-                PixelFormat::Nv12 | PixelFormat::P010 => {
-                    (sample(1, cx * 2, cy), sample(1, cx * 2 + 1, cy))
-                }
-                PixelFormat::I420 => (sample(1, cx, cy), sample(2, cx, cy)),
-            };
-            let rgb = yuv_to_rgb8(luma, u, v, bit_depth, cicp).unwrap_or([0, 0, 0]);
-            let i = (y as usize * w as usize + x as usize) * 4;
-            out[i] = rgb[0];
-            out[i + 1] = rgb[1];
-            out[i + 2] = rgb[2];
-            out[i + 3] = 255;
+        PixelFormat::I420 => {
+            let vp = plane(2);
+            for y in 0..h {
+                let cy = (y / 2).min(dims.chroma_height() as usize - 1);
+                let y_row = &data[yp.offset + y * yp.stride..][..w];
+                let cw = dims.chroma_width() as usize;
+                let u_row = &data[cp.offset + cy * cp.stride..][..cw];
+                let v_row = &data[vp.offset + cy * vp.stride..][..cw];
+                let out_row = &mut out[y * w * 4..(y + 1) * w * 4];
+                write_pairs8(
+                    &coeff,
+                    y_row,
+                    u_row.iter().zip(v_row).map(|(&u, &v)| [u, v]),
+                    out_row,
+                );
+            }
+        }
+        PixelFormat::P010 => {
+            for y in 0..h {
+                let y_row = &data[yp.offset + y * yp.stride..][..w * 2];
+                let uv_row = &data[chroma_row(y)..][..dims.chroma_width() as usize * 4];
+                let out_row = &mut out[y * w * 4..(y + 1) * w * 4];
+                write_pairs10(&coeff, y_row, uv_row, out_row);
+            }
         }
     }
-    Ok(RgbaImage {
-        width: w,
-        height: h,
-        data: out,
-    })
+    Ok((dims.width(), dims.height()))
+}
+
+/// Fixed-point (16 fractional bits) form of [`yuv_to_rgb8`]'s affine
+/// map, derived once per frame instead of per pixel: the reference
+/// recomputes matrix coefficients and three float divisions per
+/// pixel, which capped conversion near 3 fps at 1080p. Results match
+/// the reference within 1 LSB (pinned by test).
+struct Coeff {
+    cy: i32,
+    crv: i32,
+    cgu: i32,
+    cgv: i32,
+    cbu: i32,
+    dr: i32,
+    dg: i32,
+    db: i32,
+}
+
+impl Coeff {
+    fn new(cicp: Cicp, bit_depth: u8) -> Option<Self> {
+        let (kr, kb) = cicp.matrix.kr_kb()?;
+        let kg = 1.0 - kr - kb;
+        let shift = bit_depth.saturating_sub(8) as u32;
+        let (y_off, y_den, c_off, c_den) = match cicp.range {
+            ColorRange::Limited => (
+                (16u32 << shift) as f32,
+                (219u32 << shift) as f32,
+                (128u32 << shift) as f32,
+                (224u32 << shift) as f32,
+            ),
+            ColorRange::Full => {
+                let max = ((1u32 << bit_depth) - 1) as f32;
+                (0.0, max, (1u32 << (bit_depth - 1)) as f32, max)
+            }
+        };
+        let ay = 255.0 / y_den;
+        let ac = 255.0 / c_den;
+        let (rv, gu, gv, bu) = (
+            2.0 * (1.0 - kr) * ac,
+            -2.0 * (1.0 - kb) * kb / kg * ac,
+            -2.0 * (1.0 - kr) * kr / kg * ac,
+            2.0 * (1.0 - kb) * ac,
+        );
+        let fix = |c: f32| (c * 65536.0).round() as i32;
+        // Constant term plus the 0.5 rounding the reference applies.
+        let konst = |c: f32| ((-ay * y_off + c) * 65536.0).round() as i32 + 32768;
+        Some(Self {
+            cy: fix(ay),
+            crv: fix(rv),
+            cgu: fix(gu),
+            cgv: fix(gv),
+            cbu: fix(bu),
+            dr: konst(-rv * c_off),
+            dg: konst(-(gu + gv) * c_off),
+            db: konst(-bu * c_off),
+        })
+    }
+
+    /// Chroma contributions shared by a horizontal pixel pair.
+    fn chroma(&self, u: i32, v: i32) -> (i32, i32, i32) {
+        (
+            self.crv * v + self.dr,
+            self.cgu * u + self.cgv * v + self.dg,
+            self.cbu * u + self.db,
+        )
+    }
+
+    fn pixel(&self, out: &mut [u8], y: i32, chroma: (i32, i32, i32)) {
+        let base = self.cy * y;
+        out[0] = ((base + chroma.0) >> 16).clamp(0, 255) as u8;
+        out[1] = ((base + chroma.1) >> 16).clamp(0, 255) as u8;
+        out[2] = ((base + chroma.2) >> 16).clamp(0, 255) as u8;
+        out[3] = 255;
+    }
+}
+
+/// One 8-bit row: luma pairs share one chroma sample (4:2:0).
+fn write_pairs8(
+    coeff: &Coeff,
+    y_row: &[u8],
+    uv_pairs: impl Iterator<Item = impl AsRef<[u8]>>,
+    out_row: &mut [u8],
+) {
+    let (out_px, _) = out_row.as_chunks_mut::<4>();
+    let mut out_px = out_px.iter_mut();
+    let (y_pairs, y_rest) = y_row.as_chunks::<2>();
+    let mut uv_pairs = uv_pairs;
+    for pair in y_pairs {
+        let uv = uv_pairs.next().expect("chroma pair");
+        let uv = uv.as_ref();
+        let chroma = coeff.chroma(i32::from(uv[0]), i32::from(uv[1]));
+        coeff.pixel(out_px.next().expect("out row"), i32::from(pair[0]), chroma);
+        coeff.pixel(out_px.next().expect("out row"), i32::from(pair[1]), chroma);
+    }
+    // Odd width: the last pixel takes the last chroma.
+    if let Some(&last) = y_rest.first() {
+        let uv = uv_pairs.next().expect("chroma pair");
+        let uv = uv.as_ref();
+        let chroma = coeff.chroma(i32::from(uv[0]), i32::from(uv[1]));
+        coeff.pixel(out_px.next().expect("out row"), i32::from(last), chroma);
+    }
+}
+
+/// One P010 row: samples are 10 bits in the high bits of LE u16s.
+fn write_pairs10(coeff: &Coeff, y_row: &[u8], uv_row: &[u8], out_row: &mut [u8]) {
+    let sample = |bytes: &[u8]| i32::from(u16::from_le_bytes([bytes[0], bytes[1]]) >> 6);
+    let (out_px, _) = out_row.as_chunks_mut::<4>();
+    let mut out_px = out_px.iter_mut();
+    let (y_pairs, y_rest) = y_row.as_chunks::<4>();
+    let mut uv_pairs = uv_row.as_chunks::<4>().0.iter();
+    for pair in y_pairs {
+        let uv = uv_pairs.next().expect("chroma pair");
+        let chroma = coeff.chroma(sample(&uv[0..2]), sample(&uv[2..4]));
+        coeff.pixel(out_px.next().expect("out row"), sample(&pair[0..2]), chroma);
+        coeff.pixel(out_px.next().expect("out row"), sample(&pair[2..4]), chroma);
+    }
+    if y_rest.len() >= 2 {
+        let uv = uv_pairs.next().expect("chroma pair");
+        let chroma = coeff.chroma(sample(&uv[0..2]), sample(&uv[2..4]));
+        coeff.pixel(
+            out_px.next().expect("out row"),
+            sample(&y_rest[0..2]),
+            chroma,
+        );
+    }
 }
 
 /// Conversion failures.
@@ -295,6 +441,99 @@ mod tests {
                 .iter()
                 .all(|px| px == &[255, 255, 255, 255])
         );
+    }
+
+    #[test]
+    fn fast_path_matches_reference_within_one_lsb_and_reuses_buffer() {
+        // Odd width/height exercise the chroma tail in every format.
+        for format in [PixelFormat::Nv12, PixelFormat::I420, PixelFormat::P010] {
+            let layout = FrameLayout::compute(format, Dimensions::new(65, 33).expect("dims"), 1)
+                .expect("layout");
+            let mut data = vec![0u8; layout.total_len()];
+            for (i, byte) in data.iter_mut().enumerate() {
+                *byte = ((i * 37 + 11) % 251) as u8;
+            }
+            let mut out = Vec::with_capacity(1 << 20);
+            let capacity = out.capacity();
+            for cicp in [
+                Cicp::BT709_LIMITED,
+                Cicp::BT601_LIMITED,
+                Cicp::BT2020_PQ_LIMITED,
+                Cicp {
+                    range: ColorRange::Full,
+                    ..Cicp::BT709_LIMITED
+                },
+            ] {
+                let (w, h) = planes_to_rgba_into(layout, &data, cicp, &mut out).expect("convert");
+                assert_eq!((w, h), (65, 33));
+                assert_eq!(out.len(), 65 * 33 * 4);
+                assert_eq!(out.capacity(), capacity, "buffer must be reused");
+                // Compare against the float reference per pixel.
+                let sample = |plane: usize, x: usize, y: usize| -> u16 {
+                    let p = layout.plane(plane).expect("plane");
+                    let bps = format.bytes_per_sample();
+                    let offset = p.offset + y * p.stride + x * bps;
+                    match bps {
+                        1 => u16::from(data[offset]),
+                        _ => u16::from_le_bytes([data[offset], data[offset + 1]]) >> 6,
+                    }
+                };
+                for y in 0..33usize {
+                    for x in 0..65usize {
+                        let (cx, cy) = ((x / 2).min(32), (y / 2).min(16));
+                        let (u, v) = match format {
+                            PixelFormat::Nv12 | PixelFormat::P010 => {
+                                (sample(1, cx * 2, cy), sample(1, cx * 2 + 1, cy))
+                            }
+                            PixelFormat::I420 => (sample(1, cx, cy), sample(2, cx, cy)),
+                        };
+                        let want = yuv_to_rgb8(sample(0, x, y), u, v, format.bit_depth(), cicp)
+                            .expect("matrix");
+                        let got = &out[(y * 65 + x) * 4..][..4];
+                        for channel in 0..3 {
+                            assert!(
+                                got[channel].abs_diff(want[channel]) <= 1,
+                                "{format:?} ({x},{y}) ch{channel}: {} vs {}",
+                                got[channel],
+                                want[channel]
+                            );
+                        }
+                        assert_eq!(got[3], 255);
+                    }
+                }
+            }
+            // Error leaves the recycled buffer untouched.
+            let before = out.clone();
+            assert!(planes_to_rgba_into(layout, &[0u8; 4], Cicp::BT709_LIMITED, &mut out).is_err());
+            assert_eq!(out, before);
+        }
+    }
+
+    /// Manual bench: `forge test --release -p telaneutra-video
+    /// bench_convert -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual bench"]
+    fn bench_convert_1080p() {
+        let layout = FrameLayout::compute(
+            PixelFormat::Nv12,
+            Dimensions::new(1920, 1080).expect("dims"),
+            1,
+        )
+        .expect("layout");
+        let mut data = vec![0u8; layout.total_len()];
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let mut out = Vec::new();
+        let start = std::time::Instant::now();
+        let frames = 30;
+        let mut checksum = 0u64;
+        for _ in 0..frames {
+            planes_to_rgba_into(layout, &data, Cicp::BT709_LIMITED, &mut out).expect("convert");
+            checksum = checksum.wrapping_add(u64::from(out[12345]));
+        }
+        let per_frame = start.elapsed() / frames;
+        println!("convert 1080p NV12: {per_frame:?}/frame checksum={checksum}");
     }
 
     #[test]

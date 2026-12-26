@@ -216,6 +216,9 @@ struct FrameInner {
     slot_held: bool,
 }
 
+/// Released buffers retained for reuse (see `PoolState::recycle`).
+const FREE_BUFFER_CAP: usize = 4;
+
 #[derive(Clone)]
 struct PoolState {
     capacity: usize,
@@ -245,7 +248,11 @@ impl PoolState {
             .free_buffers
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        if free.len() < self.capacity {
+        // Retain only a pipeline's worth: the free list exists so
+        // the next decode/convert reuses a buffer, not to keep a
+        // whole queue of decoded frames resident after a flush
+        // (36 x 1080p NV12 is ~112 MB of idle retention).
+        if free.len() < self.capacity.min(FREE_BUFFER_CAP) {
             free.push(buffer);
         }
     }
@@ -403,6 +410,22 @@ impl FramePool {
             }),
             _state: PhantomData,
         }
+    }
+
+    /// Take a released buffer for reuse as a decode target, if the
+    /// pool has one. Contents are stale; the caller overwrites.
+    /// This is how the production decode path recycles: buffers
+    /// adopted from the decoder return here on release and are
+    /// handed back for the next frame instead of allocating anew.
+    pub fn take_buffer(&self) -> Option<Vec<u8>> {
+        let buffer = self
+            .state
+            .free_buffers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .pop()?;
+        self.state.reuses.fetch_add(1, Ordering::AcqRel);
+        Some(buffer)
     }
 
     /// Acquire a lease. Clear frames get a zeroed contiguous buffer
@@ -950,6 +973,26 @@ mod tests {
             .expect_err("length mismatch");
         assert_eq!(back.len(), 3);
         assert!(matches!(err, FrameError::AdoptLength { got: 3, .. }));
+    }
+
+    #[test]
+    fn free_list_is_capped_and_take_buffer_recycles() {
+        let pool = FramePool::new(36);
+        let len = descriptor(0).layout.total_len();
+        for i in 0..36 {
+            let lease = pool
+                .adopt(descriptor(i * 40), vec![7u8; len])
+                .expect("adopt");
+            let _ = lease.discard();
+        }
+        assert_eq!(
+            pool.stats().free_buffers,
+            FREE_BUFFER_CAP,
+            "a flushed queue must not stay resident"
+        );
+        let buffer = pool.take_buffer().expect("recycled buffer");
+        assert_eq!(buffer.len(), len);
+        assert_eq!(pool.stats().reuses, 1);
     }
 
     #[test]

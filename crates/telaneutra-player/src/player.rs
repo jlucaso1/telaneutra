@@ -384,6 +384,9 @@ struct Session<R: SourceRangeReader, D> {
     decoder_eos: bool,
     pending_input: Option<PendingInput>,
     pending_frame: Option<PendingFrame>,
+    /// Recycled frame buffer handed to the decoder on receive;
+    /// refilled from the pool's free list (released leases).
+    spare_frame: Vec<u8>,
     sent_meta: VecDeque<SentMeta>,
     buffered_until: Option<Timestamp>,
     last_queued_pts: Option<Timestamp>,
@@ -696,6 +699,7 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
             decoder_eos: false,
             pending_input: None,
             pending_frame: None,
+            spare_frame: Vec::new(),
             sent_meta: VecDeque::new(),
             buffered_until: None,
             last_queued_pts: None,
@@ -1045,6 +1049,7 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                 }
             }
         }
+        self.prune_cues(now);
         outcome.buffered = self.buffered_at(now);
         if let Some(session) = &self.session {
             outcome.queued_frames = session.scheduler.queued();
@@ -1059,7 +1064,17 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         now: MonotonicInstant,
     ) -> Result<(), PlayerError> {
         let result = match &mut self.session {
-            Some(session) => session.decoder.receive(),
+            Some(session) => {
+                if session.spare_frame.capacity() == 0
+                    && let Some(buffer) = session.pool.take_buffer()
+                {
+                    session.spare_frame = buffer;
+                }
+                let mut spare = std::mem::take(&mut session.spare_frame);
+                let result = session.decoder.receive_into(&mut spare);
+                session.spare_frame = spare;
+                result
+            }
             None => return Ok(()),
         };
         match result {
@@ -1140,23 +1155,32 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                 session.current_cluster = None;
                 continue;
             }
-            let block = cluster.blocks[session.block_index].clone();
+            // Copy the block's scalar fields and frame range out:
+            // cloning the Block would allocate its frames vec on
+            // every packet, audio skips included.
+            let block = &cluster.blocks[session.block_index];
             if session.frame_index >= block.frames.len() {
                 session.block_index += 1;
                 session.frame_index = 0;
                 continue;
             }
             let frame_index = session.frame_index;
+            let (block_track, block_keyframe, block_frames, frame_range) = (
+                block.track,
+                block.keyframe,
+                block.frames.len(),
+                block.frames[frame_index],
+            );
             let frame_duration = block
                 .duration
-                .map(|d| TimeDelta::from_nanos(d.as_nanos() / block.frames.len().max(1) as i64))
+                .map(|d| TimeDelta::from_nanos(d.as_nanos() / block_frames.max(1) as i64))
                 .or(session.frame_duration);
             let pts = block.pts
                 + TimeDelta::from_nanos(
                     frame_duration.map(|d| d.as_nanos()).unwrap_or(0) * frame_index as i64,
                 );
 
-            if block.track != session.video_track {
+            if block_track != session.video_track {
                 // Non-video: audio is counted and skipped without
                 // reading payloads; the selected subtitle track is
                 // read into cues; everything else is skipped.
@@ -1164,8 +1188,8 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                     .media
                     .audio_tracks
                     .iter()
-                    .any(|t| t.number == block.track);
-                let is_selected_subtitle = session.selected_subtitle == Some(block.track);
+                    .any(|t| t.number == block_track);
+                let is_selected_subtitle = session.selected_subtitle == Some(block_track);
                 if is_audio {
                     if frame_index == 0 {
                         self.metrics.audio_packets_skipped += 1;
@@ -1177,14 +1201,14 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                     session.frame_index += 1;
                     continue;
                 }
-                match session.demuxer.read_frame(&block, frame_index) {
+                match session.demuxer.read_frame_range(frame_range) {
                     Ok(payload) => {
                         session.frame_index += 1;
                         match String::from_utf8(payload) {
                             Ok(text) => {
                                 self.metrics.subtitle_cues_received += 1;
                                 session.cues.push_back(SubtitleCue {
-                                    track: block.track,
+                                    track: block_track,
                                     pts,
                                     end: frame_duration.map(|d| pts + d),
                                     text,
@@ -1207,10 +1231,10 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                 }
             }
 
-            match session.demuxer.read_frame(&block, frame_index) {
+            match session.demuxer.read_frame_range(frame_range) {
                 Ok(data) => {
                     session.frame_index += 1;
-                    if session.frame_index >= block.frames.len() {
+                    if session.frame_index >= block_frames {
                         session.block_index += 1;
                         session.frame_index = 0;
                     }
@@ -1218,7 +1242,7 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                     return Ok(NextPacket::Packet(EncodedPacket {
                         pts,
                         duration: frame_duration,
-                        keyframe: block.keyframe,
+                        keyframe: block_keyframe,
                         generation: self.generation,
                         data,
                     }));
@@ -1489,17 +1513,43 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         Ok(())
     }
 
+    /// Drop cues that can never be active again. Without this the
+    /// queue retained every cue of the stream and `active_cue`
+    /// scanned all of them per snapshot. Position only moves
+    /// forward between seeks, and a seek clears the queue, so a
+    /// cue whose end (or successor's start) has passed is dead.
+    fn prune_cues(&mut self, now: MonotonicInstant) {
+        let position = self.position_at(now);
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        while let Some(front) = session.cues.front() {
+            let end = front
+                .end
+                .or_else(|| session.cues.get(1).map(|next| next.pts));
+            match end {
+                Some(end) if end <= position => {
+                    session.cues.pop_front();
+                }
+                _ => break,
+            }
+        }
+    }
+
     fn active_cue(&self, now: MonotonicInstant) -> Option<SubtitleCue> {
         let session = self.session.as_ref()?;
         let position = self.position_at(now);
+        // Dead cues are pruned in `pump`, so this scans only the
+        // buffered window, not every cue of the stream. Clone once,
+        // for the winner only.
         let mut active = None;
         for (index, cue) in session.cues.iter().enumerate() {
             let next_pts = session.cues.get(index + 1).map(|next| next.pts);
             if cue.is_active_at(position, next_pts) {
-                active = Some(cue.clone());
+                active = Some(cue);
             }
         }
-        active
+        active.cloned()
     }
 
     fn observe_audio(

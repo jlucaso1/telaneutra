@@ -227,6 +227,7 @@ impl Harness {
                         .send(PlaybackCommand::PresentAck {
                             seq: frame.seq,
                             presented: true,
+                            recycle: frame.image.data,
                         })
                         .unwrap();
                 }

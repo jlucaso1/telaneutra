@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use telaneutra_core::HardwareDecoding;
 use telaneutra_player::{
     AnyPlayer, BufferPolicy, DecoderFactory, FfmpegDecoderFactory, HwPolicy, Metrics, PlayerConfig,
-    PlayerEvent, PresentTicket, StateKind, SubtitlePolicy, TrackSummary, VsyncOutcome,
+    PlayerEvent, PresentTicket, PumpOutcome, StateKind, SubtitlePolicy, TrackSummary, VsyncOutcome,
 };
 use telaneutra_source::{HttpConfig, HttpRangeReader, InfoHash, RangeReader};
 use telaneutra_torrent::{
@@ -44,7 +44,7 @@ use telaneutra_torrent::{
 };
 use telaneutra_video::Submitted;
 use telaneutra_video::color::{Cicp, MatrixCoefficients};
-use telaneutra_video::convert::{ConvertError, RgbaImage, planes_to_rgba};
+use telaneutra_video::convert::{ConvertError, RgbaImage, planes_to_rgba_into};
 use telaneutra_video::frame::FrameLease;
 use telaneutra_video::present::PresentFeedback;
 use telaneutra_video::time::{MonotonicInstant, TimeDelta, Timestamp};
@@ -57,9 +57,18 @@ const ACK_TIMEOUT: Duration = Duration::from_millis(750);
 /// Snapshot cadence while a session is open. Frames wake the shell
 /// individually; snapshots only refresh the HUD numbers.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(200);
-/// Tick while playing: pump + vsync decisions. 4 ms keeps present
-/// latency well under a 60 Hz frame without busy-spinning.
+/// Re-pump delay while work remains but nothing is due yet (filling
+/// the buffer): 4 ms keeps present latency well under a 60 Hz frame
+/// without busy-spinning. Idle states do not tick at all; the engine
+/// sleeps until the next deadline (see `next_wait`).
 const ACTIVE_TICK: Duration = Duration::from_millis(4);
+/// Retry delay when the source would block (piece not arrived). The
+/// sparse/HTTP read inside `pump` already waited for the data, so
+/// this only paces re-checks; 4 ms polling bought nothing.
+const SOURCE_RETRY: Duration = Duration::from_millis(50);
+/// Snapshot cadence while paused: position/cue are frozen, only
+/// torrent stats move, and identical snapshots are not emitted.
+const PAUSED_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 /// Sparse-reader piece wait inside one pump (see module docs).
 #[cfg(feature = "torrent-engine")]
 const PIECE_WAIT_MS: u64 = 1_500;
@@ -310,7 +319,6 @@ impl Default for OpenOptions {
 /// Commands for the engine thread. The shell routes
 /// [`crate::app::Command::Playback`] here; everything else goes to the
 /// worker.
-#[derive(Debug)]
 pub enum PlaybackCommand {
     /// Open a stream (stops any current session first).
     Open {
@@ -346,7 +354,42 @@ pub enum PlaybackCommand {
         seq: u64,
         /// True when the frame reached the display.
         presented: bool,
+        /// The frame's RGBA buffer, returned for reuse as the next
+        /// conversion target (empty when the shell dropped it).
+        recycle: Vec<u8>,
     },
+}
+
+impl fmt::Debug for PlaybackCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open { choice, options } => f
+                .debug_struct("Open")
+                .field("choice", choice)
+                .field("options", options)
+                .finish(),
+            Self::TogglePause => f.write_str("TogglePause"),
+            Self::Pause => f.write_str("Pause"),
+            Self::Play => f.write_str("Play"),
+            Self::SeekBy { delta } => f.debug_struct("SeekBy").field("delta", delta).finish(),
+            Self::SeekTo { position } => f
+                .debug_struct("SeekTo")
+                .field("position", position)
+                .finish(),
+            Self::CycleSubtitle => f.write_str("CycleSubtitle"),
+            Self::Stop => f.write_str("Stop"),
+            Self::PresentAck {
+                seq,
+                presented,
+                recycle,
+            } => f
+                .debug_struct("PresentAck")
+                .field("seq", seq)
+                .field("presented", presented)
+                .field("recycle_bytes", &recycle.len())
+                .finish(),
+        }
+    }
 }
 
 /// One converted frame for the shell to upload and draw.
@@ -362,7 +405,9 @@ pub struct FrameMsg {
 }
 
 /// HUD state, refreshed on [`SNAPSHOT_INTERVAL`] and on transitions.
-#[derive(Debug, Clone)]
+/// Equality is the wake gate: an unchanged snapshot is never
+/// re-emitted, so a paused/starved session cannot redraw the shell.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     /// Stream title.
     pub title: String,
@@ -380,8 +425,9 @@ pub struct Snapshot {
     pub cue: Option<String>,
     /// Selected subtitle track number, when any.
     pub subtitle_track: Option<u64>,
-    /// Subtitle tracks the container offers.
-    pub subtitle_tracks: Vec<TrackSummary>,
+    /// Subtitle tracks the container offers. Shared, not cloned per
+    /// snapshot: the list never changes within a session.
+    pub subtitle_tracks: Arc<[TrackSummary]>,
     /// Torrent swarm stats, for torrent sources.
     pub torrent: Option<TorrentStats>,
     /// Last notable player event, human-readable (hw fallback, stall
@@ -477,6 +523,8 @@ where
                 seq: 0,
                 events: event_tx,
                 wake: Arc::new(wake),
+                wait: None,
+                spare_rgba: Vec::new(),
             };
             engine.run(&command_rx);
         })
@@ -493,12 +541,15 @@ struct Session<F: DecoderFactory> {
     handle: Option<Arc<dyn TorrentHandle>>,
     title: String,
     duration: Option<Timestamp>,
-    subtitle_tracks: Vec<TrackSummary>,
+    subtitle_tracks: Arc<[TrackSummary]>,
     pending: Option<Pending>,
     notice: Option<String>,
     convert_errors: u64,
     last_snapshot: Instant,
     last_state: StateKind,
+    /// Last snapshot actually emitted, for dirty-checking paused
+    /// refreshes (identical HUD state must not wake the shell).
+    last_sent: Option<Snapshot>,
 }
 
 struct Pending {
@@ -516,6 +567,11 @@ struct Engine<F: DecoderFactory> {
     seq: u64,
     events: Sender<PlaybackEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// How long the command wait may block, from the last tick's
+    /// deadlines. `None` blocks until a command arrives.
+    wait: Option<Duration>,
+    /// Recycled RGBA conversion buffer (see `PresentAck::recycle`).
+    spare_rgba: Vec<u8>,
 }
 
 impl<F: DecoderFactory> Engine<F> {
@@ -533,14 +589,16 @@ impl<F: DecoderFactory> Engine<F> {
 
     fn run(&mut self, commands: &Receiver<PlaybackCommand>) {
         loop {
-            // Block when idle: no session means no tick work, so
-            // there is nothing to wake for (zero idle CPU).
-            let received = if self.session.is_some() {
-                commands.recv_timeout(ACTIVE_TICK)
-            } else {
-                commands
+            // Sleep until the next deadline the last tick computed
+            // (frame pts, ack timeout, snapshot, source retry), or
+            // block outright when nothing is due: paused with a full
+            // buffer and no torrent stats to refresh wakes zero
+            // times per second, not 250.
+            let received = match self.wait {
+                Some(wait) => commands.recv_timeout(wait),
+                None => commands
                     .recv()
-                    .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+                    .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
             };
             match received {
                 Ok(command) => {
@@ -627,16 +685,15 @@ impl<F: DecoderFactory> Engine<F> {
                 }
                 self.snapshot(true);
             }
-            PlaybackCommand::Stop => {
-                self.close_session();
-                // Release the torrent engine (runtime, DHT, peer
-                // tasks) with the stream: idle must not keep
-                // dozens of threads and their stacks resident.
-                // The next open recreates it; fastresume on disk
-                // keeps that cheap.
-                self.torrent_session = None;
-            }
-            PlaybackCommand::PresentAck { seq, presented } => {
+            PlaybackCommand::Stop => self.end_session(),
+            PlaybackCommand::PresentAck {
+                seq,
+                presented,
+                recycle,
+            } => {
+                if recycle.capacity() > self.spare_rgba.capacity() {
+                    self.spare_rgba = recycle;
+                }
                 let now = self.now();
                 if let Some(session) = &mut self.session
                     && session.pending.as_ref().is_some_and(|p| p.seq == seq)
@@ -674,28 +731,82 @@ impl<F: DecoderFactory> Engine<F> {
         }
     }
 
-    fn close_session(&mut self) {
-        if let Some(mut session) = self.session.take() {
-            if let Some(pending) = session.pending.take() {
-                let now = self.now();
-                let _ = session.player.complete_present(
-                    pending.ticket,
-                    PresentFeedback::dropped(),
-                    now,
-                );
-            }
-            session.player.stop();
+    /// Close the live session, returning its torrent hash (if any)
+    /// so the caller decides whether the swarm stays warm for a
+    /// stream switch or is torn down terminally.
+    fn close_session(&mut self) -> Option<InfoHash> {
+        let mut session = self.session.take()?;
+        if let Some(pending) = session.pending.take() {
+            let now = self.now();
+            let _ =
+                session
+                    .player
+                    .complete_present(pending.ticket, PresentFeedback::dropped(), now);
+        }
+        session.player.stop();
+        let hash = session.handle.as_ref().map(|handle| handle.info_hash());
+        // Player (reader/engine) and handle drop with `session`
+        // here, before any remove: no anchor stream may keep the
+        // torrent live across its own deletion.
+        drop(session);
+        hash
+    }
+
+    /// The session the engine would open torrents through, without
+    /// creating one: injected (tests) or already-running real.
+    fn torrent_session_ref(&self) -> Option<Arc<dyn TorrentSession>> {
+        self.deps
+            .torrent
+            .clone()
+            .or_else(|| self.torrent_session.clone())
+    }
+
+    /// Best-effort swarm stop. A remove failure has no useful
+    /// surface left (the terminal event is already decided) and
+    /// dropping the real session right after is the backstop that
+    /// ends its runtime regardless.
+    fn remove_torrent(&self, info_hash: InfoHash) {
+        if let Some(session) = self.torrent_session_ref() {
+            let _ = session.remove(info_hash);
         }
     }
 
+    /// Terminal teardown, shared by Stop, Ended, playback failure
+    /// and failed open: close the player, remove the torrent from
+    /// its session (dropping the handle alone leaves the swarm
+    /// downloading — the session owns it), and release the torrent
+    /// engine itself (runtime, DHT, peer tasks) so idle keeps no
+    /// threads resident. The next open recreates it; fastresume on
+    /// disk keeps that cheap. After this the engine blocks on the
+    /// command channel: zero tick, wake or redraw until the user
+    /// explicitly opens something else — failure never retries.
+    fn end_session(&mut self) {
+        if let Some(info_hash) = self.close_session() {
+            self.remove_torrent(info_hash);
+        }
+        self.torrent_session = None;
+        self.wait = None;
+    }
+
     fn open(&mut self, choice: StreamChoice, options: &OpenOptions) {
-        self.close_session();
+        // Switch: the previous swarm stays warm only if the new
+        // stream actually opens; a failed open is terminal and
+        // tears the previous torrent down too, or it would keep
+        // downloading behind the error screen.
+        let previous = self.close_session();
         match self.open_inner(&choice, options) {
             Ok(session) => {
                 self.session = Some(session);
                 self.snapshot(true);
             }
-            Err(message) => self.emit(PlaybackEvent::Failed { message }),
+            Err(message) => {
+                if let Some(info_hash) = previous {
+                    self.remove_torrent(info_hash);
+                }
+                self.torrent_session = None;
+                self.wait = None;
+                self.emit(PlaybackEvent::Failed { message });
+            }
         }
     }
 
@@ -704,19 +815,31 @@ impl<F: DecoderFactory> Engine<F> {
         choice: &StreamChoice,
         options: &OpenOptions,
     ) -> Result<Session<F>, String> {
-        let (reader, handle) = self.open_reader(choice)?;
-        // One factory per session (AnyPlayer owns it). FFmpeg load is
-        // a dlopen + probe paid once per stream open, not per frame.
+        // Fail fast, before any side effect: the decoder is the one
+        // dependency that can refuse outright (missing/GPL FFmpeg),
+        // and validating it after opening the reader left a live
+        // torrent swarm downloading behind the error. One factory
+        // per session (AnyPlayer owns it); FFmpeg load is a dlopen
+        // + probe paid once per stream open, not per frame.
         let factory = (self.deps.make_decoder)()?;
         let config = player_config(options);
         let mut player =
             AnyPlayer::new(config, factory).map_err(|e| format!("player config: {e}"))?;
-        player
-            .open(reader, self.now())
-            .map_err(|e| format!("open failed: {e}"))?;
+        let (reader, handle) = self.open_reader(choice)?;
+        if let Err(error) = player.open(reader, self.now()) {
+            // The reader/swarm already started; undo it completely
+            // instead of dropping the handle and hoping.
+            let info_hash = handle.as_ref().map(|handle| handle.info_hash());
+            drop(handle);
+            drop(player);
+            if let Some(info_hash) = info_hash {
+                self.remove_torrent(info_hash);
+            }
+            return Err(format!("open failed: {error}"));
+        }
         let (duration, subtitle_tracks) = match player.media() {
-            Some(media) => (media.duration, media.subtitle_tracks.clone()),
-            None => (None, Vec::new()),
+            Some(media) => (media.duration, Arc::from(media.subtitle_tracks.clone())),
+            None => (None, Arc::from([])),
         };
         Ok(Session {
             player,
@@ -729,6 +852,7 @@ impl<F: DecoderFactory> Engine<F> {
             convert_errors: 0,
             last_snapshot: Instant::now(),
             last_state: StateKind::Buffering,
+            last_sent: None,
         })
     }
 
@@ -752,9 +876,11 @@ impl<F: DecoderFactory> Engine<F> {
                 file_idx,
                 sources,
             } => {
-                let session = self.torrent_session()?;
+                // Validate before creating the engine: a malformed
+                // hash must not spin up runtime/DHT just to fail.
                 let hash = InfoHash::parse(info_hash)
                     .map_err(|_| "invalid torrent info-hash from addon".to_owned())?;
+                let session = self.torrent_session()?;
                 let input = TorrentInput::from_info_hash(hash, sources.clone());
                 let selection = match file_idx {
                     Some(index) if *index >= 0 => {
@@ -762,12 +888,26 @@ impl<F: DecoderFactory> Engine<F> {
                     }
                     _ => FileSelection::LargestVideo,
                 };
-                let handle = session
-                    .add(&input, &selection)
-                    .map_err(|e| format!("torrent failed: {e}"))?;
-                let reader = handle
-                    .open_reader()
-                    .map_err(|e| format!("torrent reader failed: {e}"))?;
+                // A failed add may still have registered the torrent
+                // inside the engine (metadata fetched, selection
+                // refused); remove by hash so no partial add keeps
+                // downloading. Same for a reader that refuses after
+                // a successful add.
+                let handle = match session.add(&input, &selection) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        let _ = session.remove(hash);
+                        return Err(format!("torrent failed: {error}"));
+                    }
+                };
+                let reader = match handle.open_reader() {
+                    Ok(reader) => reader,
+                    Err(error) => {
+                        drop(handle);
+                        let _ = session.remove(hash);
+                        return Err(format!("torrent reader failed: {error}"));
+                    }
+                };
                 Ok((Arc::new(reader), Some(handle)))
             }
         }
@@ -791,9 +931,17 @@ impl<F: DecoderFactory> Engine<F> {
         let mut outgoing: Vec<PlaybackEvent> = Vec::new();
         let mut close = false;
         let mut snapshot_due = false;
+        let mut outcome = PumpOutcome::default();
+        let mut hold_in: Option<Duration> = None;
         {
-            let Self { session, seq, .. } = self;
+            let Self {
+                session,
+                seq,
+                spare_rgba,
+                ..
+            } = self;
             let Some(session) = session.as_mut() else {
+                self.wait = None;
                 return;
             };
             // Ack timeout: complete as dropped so the loop never wedges.
@@ -811,7 +959,7 @@ impl<F: DecoderFactory> Engine<F> {
                 session.notice = Some("Presenter ack timed out; frame dropped".to_owned());
             }
             match session.player.pump(now) {
-                Ok(_) => {}
+                Ok(pumped) => outcome = pumped,
                 Err(error) => {
                     outgoing.push(PlaybackEvent::Failed {
                         message: format!("playback failed: {error}"),
@@ -832,47 +980,78 @@ impl<F: DecoderFactory> Engine<F> {
                     close = true;
                 }
             }
-            // Present at most one unacked frame.
-            if !close
-                && session.pending.is_none()
-                && let VsyncOutcome::Present(ticket) = session.player.on_vsync(now)
-            {
-                match convert_frame(ticket.frame()) {
-                    Ok(image) => {
-                        // Conversion copied the planes out; the lease
-                        // buffer is safe to release/recycle on ack.
-                        ticket.signal_fence();
-                        *seq += 1;
-                        let seq = *seq;
-                        let pts = ticket.pts();
-                        session.pending = Some(Pending {
-                            seq,
-                            ticket,
-                            sent_at: Instant::now(),
-                        });
-                        outgoing.push(PlaybackEvent::Frame(FrameMsg { seq, pts, image }));
+            // Present at most one unacked frame. Only ask the
+            // scheduler when a present is possible: while a frame
+            // is unacked, or not playing, on_vsync can only say
+            // Idle/Hold and the ack/state-change command re-ticks.
+            if !close && session.pending.is_none() && session.player.state() == StateKind::Playing {
+                match session.player.on_vsync(now) {
+                    VsyncOutcome::Present(ticket) => {
+                        match convert_frame(ticket.frame(), spare_rgba) {
+                            Ok(image) => {
+                                // Conversion copied the planes out; the
+                                // lease buffer is safe to release on ack.
+                                ticket.signal_fence();
+                                *seq += 1;
+                                let seq = *seq;
+                                let pts = ticket.pts();
+                                session.pending = Some(Pending {
+                                    seq,
+                                    ticket,
+                                    sent_at: Instant::now(),
+                                });
+                                outgoing.push(PlaybackEvent::Frame(FrameMsg { seq, pts, image }));
+                            }
+                            Err(error) => {
+                                ticket.signal_fence();
+                                session.convert_errors += 1;
+                                session.notice = Some(format!("Frame conversion refused: {error}"));
+                                let _ = session.player.complete_present(
+                                    ticket,
+                                    PresentFeedback::dropped(),
+                                    now,
+                                );
+                            }
+                        }
                     }
-                    Err(error) => {
-                        ticket.signal_fence();
-                        session.convert_errors += 1;
-                        session.notice = Some(format!("Frame conversion refused: {error}"));
-                        let _ = session.player.complete_present(
-                            ticket,
-                            PresentFeedback::dropped(),
-                            now,
-                        );
+                    VsyncOutcome::Hold { until } => {
+                        let due = until - session.player.position_at(now);
+                        hold_in = Some(Duration::from_nanos(
+                            u64::try_from(due.as_nanos()).unwrap_or(0),
+                        ));
                     }
+                    VsyncOutcome::Idle { .. } => {}
+                    _ => {}
                 }
             }
             if !close {
                 let state = session.player.state();
-                snapshot_due = session.last_snapshot.elapsed() >= SNAPSHOT_INTERVAL
+                snapshot_due = session.last_snapshot.elapsed() >= snapshot_interval(state)
                     || state != session.last_state;
                 session.last_state = state;
+                self.wait = next_wait(
+                    state,
+                    &outcome,
+                    hold_in,
+                    session
+                        .pending
+                        .as_ref()
+                        .map(|p| ACK_TIMEOUT.saturating_sub(p.sent_at.elapsed())),
+                    // A snapshot emitted this tick is next due one
+                    // interval out, not immediately.
+                    if snapshot_due {
+                        snapshot_in(session, state).map(|_| snapshot_interval(state))
+                    } else {
+                        snapshot_in(session, state)
+                    },
+                );
             }
         }
         if close {
-            self.close_session();
+            // Ended/Failed are terminal: same teardown as Stop, or
+            // the swarm and engine outlive the stream they served.
+            self.end_session();
+            self.wait = None;
         }
         for event in outgoing {
             self.emit(event);
@@ -887,9 +1066,8 @@ impl<F: DecoderFactory> Engine<F> {
         let Some(session) = &mut self.session else {
             return;
         };
-        if !force && session.last_snapshot.elapsed() < SNAPSHOT_INTERVAL {
-            return;
-        }
+        // Cadence/state-change due-ness is the tick's decision;
+        // forced snapshots come from user commands.
         session.last_snapshot = Instant::now();
         let snapshot = Snapshot {
             title: session.title.clone(),
@@ -900,11 +1078,18 @@ impl<F: DecoderFactory> Engine<F> {
             metrics: session.player.metrics(now),
             cue: session.player.active_cue(now).map(|cue| cue.text),
             subtitle_track: session.player.selected_subtitle(),
-            subtitle_tracks: session.subtitle_tracks.clone(),
+            subtitle_tracks: Arc::clone(&session.subtitle_tracks),
             torrent: session.handle.as_ref().map(|handle| handle.stats()),
             notice: session.notice.clone(),
             convert_errors: session.convert_errors,
         };
+        // Paused HUD state is frozen; re-emitting it only wakes the
+        // shell to redraw identical pixels. Forced snapshots (user
+        // action) always emit so the action is visibly answered.
+        if !force && session.last_sent.as_ref() == Some(&snapshot) {
+            return;
+        }
+        session.last_sent = Some(snapshot.clone());
         self.emit(PlaybackEvent::Snapshot(Box::new(snapshot)));
     }
 }
@@ -1032,7 +1217,10 @@ fn notice_for(event: &PlayerEvent) -> Option<String> {
 /// range — instead of a black screen; explicitly signalled exotic
 /// matrices (identity, ICTCP, YCgCo) are still refused and counted
 /// by the caller, never approximated.
-fn convert_frame(frame: &FrameLease<Submitted>) -> Result<RgbaImage, ConvertError> {
+fn convert_frame(
+    frame: &FrameLease<Submitted>,
+    spare: &mut Vec<u8>,
+) -> Result<RgbaImage, ConvertError> {
     let data = frame.cpu_data().ok_or(ConvertError::ProtectedFrame)?;
     let mut cicp = frame.color().cicp;
     if cicp.matrix == MatrixCoefficients::Unspecified {
@@ -1042,7 +1230,103 @@ fn convert_frame(frame: &FrameLease<Submitted>) -> Result<RgbaImage, ConvertErro
             Cicp::BT601_LIMITED
         };
     }
-    planes_to_rgba(frame.layout(), data, cicp)
+    let (width, height) = planes_to_rgba_into(frame.layout(), data, cicp, spare)?;
+    Ok(RgbaImage {
+        width,
+        height,
+        data: std::mem::take(spare),
+    })
+}
+
+/// Snapshot cadence by state: HUD numbers move while playing or
+/// buffering; paused only torrent stats move.
+fn snapshot_interval(state: StateKind) -> Duration {
+    match state {
+        StateKind::Paused => PAUSED_SNAPSHOT_INTERVAL,
+        _ => SNAPSHOT_INTERVAL,
+    }
+}
+
+/// Time until the next snapshot is due, or `None` when no snapshot
+/// can change: paused without a torrent handle has frozen position,
+/// cue, metrics and stats, so there is nothing to refresh.
+fn snapshot_in<F: DecoderFactory>(session: &Session<F>, state: StateKind) -> Option<Duration> {
+    if state == StateKind::Paused && session.handle.is_none() {
+        return None;
+    }
+    Some(snapshot_interval(state).saturating_sub(session.last_snapshot.elapsed()))
+}
+
+/// How long the engine may sleep before the next tick is due.
+/// `None` blocks until a command arrives. Every wakeup must be
+/// earned by a deadline: frame pts (`hold_in`), ack timeout,
+/// snapshot cadence, source retry, or work the pump left behind.
+/// Commands (pause/seek/ack/...) always wake immediately, so a
+/// long sleep never delays user action.
+fn next_wait(
+    state: StateKind,
+    outcome: &PumpOutcome,
+    hold_in: Option<Duration>,
+    ack_in: Option<Duration>,
+    snapshot_in: Option<Duration>,
+) -> Option<Duration> {
+    let mut wait: Option<Duration> = None;
+    let mut consider = |candidate: Duration| {
+        wait = Some(wait.map_or(candidate, |current| current.min(candidate)));
+    };
+    if let Some(ack_in) = ack_in {
+        consider(ack_in);
+    }
+    if let Some(snapshot_in) = snapshot_in {
+        consider(snapshot_in);
+    }
+    // A due frame outranks every pump state: presenting on time is
+    // the one deadline that must never slip behind a retry pace.
+    if let Some(hold_in) = hold_in {
+        consider(hold_in);
+    }
+    let settled = outcome.buffer_full || outcome.backpressure || outcome.eos;
+    if outcome.budget_exhausted {
+        // Decode work remains; that is throughput, not idle.
+        consider(Duration::ZERO);
+    } else if outcome.would_block {
+        consider(SOURCE_RETRY);
+        if state == StateKind::Playing {
+            // Declare the stall when the playhead hits the buffer
+            // edge, not up to a retry pace later.
+            let buffered =
+                Duration::from_nanos(u64::try_from(outcome.buffered.as_nanos()).unwrap_or(0));
+            consider(buffered.clamp(ACTIVE_TICK, SOURCE_RETRY));
+        }
+    } else {
+        match state {
+            StateKind::Playing => {
+                if hold_in.is_none() && ack_in.is_none() {
+                    // Queue empty with nothing unacked: wake when
+                    // the playhead reaches the buffer edge so the
+                    // stall/end transition is declared on time.
+                    let buffered = Duration::from_nanos(
+                        u64::try_from(outcome.buffered.as_nanos()).unwrap_or(0),
+                    );
+                    consider(buffered.clamp(ACTIVE_TICK, SNAPSHOT_INTERVAL));
+                }
+            }
+            StateKind::Paused => {
+                if !settled {
+                    // Still filling while paused.
+                    consider(ACTIVE_TICK);
+                }
+            }
+            StateKind::Buffering | StateKind::Seeking => {
+                // Settled-but-not-satisfied should not happen
+                // (queue-full satisfies buffering); pace the safety
+                // re-check instead of spinning at tick rate.
+                consider(if settled { SOURCE_RETRY } else { ACTIVE_TICK });
+            }
+            StateKind::Idle => {}
+        }
+    }
+    wait
 }
 
 #[cfg(test)]
@@ -1092,6 +1376,82 @@ mod tests {
         yt.info_hash = None;
         yt.yt_id = Some("abc".to_owned());
         assert!(choice_from_addon_stream(&yt, "Addon").is_none());
+    }
+
+    #[test]
+    fn next_wait_sleeps_until_a_real_deadline() {
+        let settled = PumpOutcome {
+            buffer_full: true,
+            ..PumpOutcome::default()
+        };
+        // Paused, buffer full, no torrent stats: block until a
+        // command (was: 250 wakeups/s + 5 snapshots/s forever).
+        assert_eq!(
+            next_wait(StateKind::Paused, &settled, None, None, None),
+            None
+        );
+        // Paused with torrent stats: one snapshot check per second.
+        assert_eq!(
+            next_wait(
+                StateKind::Paused,
+                &settled,
+                None,
+                None,
+                Some(PAUSED_SNAPSHOT_INTERVAL)
+            ),
+            Some(PAUSED_SNAPSHOT_INTERVAL)
+        );
+        // Paused but still filling: keep pumping at tick rate.
+        assert_eq!(
+            next_wait(StateKind::Paused, &PumpOutcome::default(), None, None, None),
+            Some(ACTIVE_TICK)
+        );
+        // Source starved: paced retry, not 4 ms polling.
+        let starved = PumpOutcome {
+            would_block: true,
+            ..PumpOutcome::default()
+        };
+        assert_eq!(
+            next_wait(StateKind::Buffering, &starved, None, None, None),
+            Some(SOURCE_RETRY)
+        );
+        // Playing: wake at the frame's pts, even when the pump is
+        // starved ahead of it.
+        let hold = Duration::from_millis(33);
+        let starved_ahead = PumpOutcome {
+            buffered: TimeDelta::from_millis(100),
+            ..starved
+        };
+        assert_eq!(
+            next_wait(
+                StateKind::Playing,
+                &starved_ahead,
+                Some(hold),
+                None,
+                Some(SNAPSHOT_INTERVAL)
+            ),
+            Some(hold)
+        );
+        // Unacked frame: ack timeout bounds the sleep.
+        assert_eq!(
+            next_wait(
+                StateKind::Playing,
+                &settled,
+                None,
+                Some(ACK_TIMEOUT),
+                Some(SNAPSHOT_INTERVAL)
+            ),
+            Some(SNAPSHOT_INTERVAL)
+        );
+        // Decode work left: no sleep.
+        let busy = PumpOutcome {
+            budget_exhausted: true,
+            ..PumpOutcome::default()
+        };
+        assert_eq!(
+            next_wait(StateKind::Buffering, &busy, None, None, None),
+            Some(Duration::ZERO)
+        );
     }
 
     #[test]

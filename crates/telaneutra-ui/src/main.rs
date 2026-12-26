@@ -10,6 +10,7 @@
 mod clipboard;
 mod glyphs;
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use clipboard::{Clipboard, SystemClipboard};
@@ -18,7 +19,7 @@ use risco::{
     INPUT_QUEUE_CAPACITY, Image, InputEvent, Key, Layer, PointerAxis, PointerButton, Rect, Scene,
     Texture, TexturedBatch, with_window,
 };
-use telaneutra_ui::app::{Focus, RowKind, Screen};
+use telaneutra_ui::app::{Focus, Row, RowKind, Screen};
 use telaneutra_ui::i18n::fill;
 use telaneutra_ui::layout::{Button, Layout, Pointer};
 use telaneutra_ui::playback::{PlaybackCommand, PlaybackConfig, PlaybackEvent};
@@ -100,22 +101,30 @@ fn main() -> DrawResult {
         );
         let system_clipboard = SystemClipboard::new(window.native_handle());
         let _ = commands.send(Command::RestoreSession);
+        let _ = commands.send(Command::CheckFfmpeg);
         let _ = commands.send(Command::LoadPreferences);
 
         let mut scene = Scene::default();
         let mut textured = TexturedBatch::default();
         let mut video: Option<(Texture, Image)> = None;
-        let mut pending_ack: Option<u64> = None;
+        let mut pending_ack: Option<(u64, Vec<u8>)> = None;
         let mut input = [InputEvent::PointerLeave; INPUT_QUEUE_CAPACITY];
         let mut pointer = Pointer::new();
         let mut modifiers = Modifiers::default();
         let mut cursor = CursorShape::Default;
+        // Content rows are rebuilt only when app state can have
+        // changed (worker/playback event or an input action), not
+        // per redraw: hover motion over a 200-row stream list used
+        // to rebuild every row label/detail to redraw the same list.
+        let mut rows: Vec<Row> = Vec::new();
+        let mut rows_dirty = true;
         loop {
             match window.wait()? {
                 WindowEvent::Close => break,
                 WindowEvent::Idle => {}
                 WindowEvent::Redraw { .. } => {
                     while let Ok(event) = events.try_recv() {
+                        rows_dirty = true;
                         for command in app.handle_event(event) {
                             route_command(
                                 command,
@@ -130,9 +139,12 @@ fn main() -> DrawResult {
                         match event {
                             PlaybackEvent::Frame(frame) => {
                                 upload_frame(renderer, &mut video, &frame)?;
-                                pending_ack = Some(frame.seq);
+                                // Keep the RGBA buffer to return it
+                                // with the ack for conversion reuse.
+                                pending_ack = Some((frame.seq, frame.image.data));
                             }
                             PlaybackEvent::Snapshot(snapshot) => {
+                                rows_dirty = true;
                                 for command in app.handle_event(Event::PlaybackSnapshot(snapshot)) {
                                     route_command(
                                         command,
@@ -144,6 +156,7 @@ fn main() -> DrawResult {
                                 }
                             }
                             PlaybackEvent::Ended { title } => {
+                                rows_dirty = true;
                                 for command in app.handle_event(Event::PlaybackEnded { title }) {
                                     route_command(
                                         command,
@@ -155,6 +168,7 @@ fn main() -> DrawResult {
                                 }
                             }
                             PlaybackEvent::Failed { message } => {
+                                rows_dirty = true;
                                 for command in app.handle_event(Event::PlaybackFailed { message }) {
                                     route_command(
                                         command,
@@ -207,6 +221,7 @@ fn main() -> DrawResult {
                                 } else {
                                     action
                                 };
+                                rows_dirty = true;
                                 for command in app.handle_input(action) {
                                     route_command(
                                         command,
@@ -238,6 +253,10 @@ fn main() -> DrawResult {
                         let _ = renderer.destroy_texture(texture);
                         pending_ack = None;
                     }
+                    if rows_dirty {
+                        rows = app.content_rows();
+                        rows_dirty = false;
+                    }
                     let size = window.size().map(|n| n as f32);
                     scene.reset();
                     textured.clear();
@@ -250,9 +269,9 @@ fn main() -> DrawResult {
                                 [255, 255, 255, 255],
                             )?;
                         }
-                        draw_playback(&mut scene, size, font, &app, &pointer)?;
+                        draw_playback(&mut scene, size, font, &app, &pointer, &rows)?;
                     } else {
-                        draw(&mut scene, size, font, &app, &pointer)?;
+                        draw(&mut scene, size, font, &app, &pointer, &rows)?;
                     }
                     let presented = renderer.present(&Composition {
                         clear: scene.clear,
@@ -261,10 +280,11 @@ fn main() -> DrawResult {
                     });
                     // Close the present loop either way: the engine
                     // must never wait on an ack for a failed present.
-                    if let Some(seq) = pending_ack.take() {
+                    if let Some((seq, recycle)) = pending_ack.take() {
                         let _ = playback_commands.send(PlaybackCommand::PresentAck {
                             seq,
                             presented: presented.is_ok(),
+                            recycle,
                         });
                     }
                     presented?;
@@ -614,8 +634,12 @@ fn text_width(text: &str, scale: f32) -> f32 {
 
 /// One-line display text: collapse whitespace, drop characters the
 /// bitmap table cannot draw (emoji became `?` confetti), fold a few
-/// Latin letters the table lacks to their base letter.
-fn sanitize(text: &str) -> String {
+/// Latin letters the table lacks to their base letter. Already-clean
+/// text (the common case per redraw) borrows instead of allocating.
+fn sanitize(text: &str) -> Cow<'_, str> {
+    if is_sanitized(text) {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut space = false;
     for ch in text.chars() {
@@ -649,12 +673,60 @@ fn sanitize(text: &str) -> String {
         }
         out.push(ch);
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Whether `sanitize` would return `text` unchanged.
+fn is_sanitized(text: &str) -> bool {
+    let mut prev_space = true; // leading space would be dropped
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            'ñ' | 'Ñ'
+                | 'ü'
+                | 'Ü'
+                | 'ö'
+                | 'Ö'
+                | 'ä'
+                | 'Ä'
+                | 'ë'
+                | 'Ë'
+                | 'ï'
+                | 'Ï'
+                | 'ß'
+                | 'ø'
+                | 'Ø'
+                | 'å'
+                | 'Å'
+                | 'æ'
+                | 'Æ'
+                | 'œ'
+                | 'Œ'
+        ) {
+            return false;
+        }
+        if ch.is_whitespace() {
+            // Only single interior spaces survive sanitize.
+            if ch != ' ' || prev_space {
+                return false;
+            }
+            prev_space = true;
+            continue;
+        }
+        if glyphs::GLYPHS
+            .binary_search_by_key(&ch, |glyph| glyph.ch)
+            .is_err()
+        {
+            return false;
+        }
+        prev_space = false;
+    }
+    !prev_space || text.is_empty()
 }
 
 /// Truncate to `max_width` with a single ellipsis glyph, cutting
 /// at a word boundary when one is near the end.
-fn truncate(text: &str, scale: f32, max_width: f32) -> String {
+fn truncate(text: &str, scale: f32, max_width: f32) -> Cow<'_, str> {
     let text = sanitize(text);
     if text_width(&text, scale) <= max_width {
         return text;
@@ -667,7 +739,7 @@ fn truncate(text: &str, scale: f32, max_width: f32) -> String {
     {
         cut.truncate(space);
     }
-    format!("{}…", cut.trim_end())
+    Cow::Owned(format!("{}…", cut.trim_end()))
 }
 
 /// Word-wrap sanitized text to `max_width`, at most `max_lines`
@@ -704,7 +776,7 @@ fn wrap(text: &str, scale: f32, max_width: f32, max_lines: usize) -> Vec<String>
     if let Some(last) = lines.last_mut()
         && text_width(last, scale) > max_width
     {
-        *last = truncate(last, scale, max_width);
+        *last = truncate(last, scale, max_width).into_owned();
     }
     lines
 }
@@ -823,14 +895,14 @@ fn draw(
     font: BitmapFont<'_>,
     app: &App,
     pointer: &Pointer,
+    rows: &[Row],
 ) -> DrawResult {
     if app.screen() == Screen::Streams {
-        return draw_detail(scene, size, font, app, pointer);
+        return draw_detail(scene, size, font, app, pointer, rows);
     }
     let [w, h] = size;
     scene.clear = BG;
     let batch = &mut scene.overlay;
-    let rows = app.content_rows();
     let layout = Layout::shell(size, app.focus(), rows.len());
     batch.rect(0., 0., telaneutra_ui::layout::SIDEBAR_W, h, SIDEBAR)?;
     font.draw(batch, "telaneutra", 24., 26., 2., ACCENT)?;
@@ -1061,11 +1133,11 @@ fn draw_detail(
     font: BitmapFont<'_>,
     app: &App,
     pointer: &Pointer,
+    rows: &[Row],
 ) -> DrawResult {
     let [w, h] = size;
     scene.clear = BG;
     let batch = &mut scene.overlay;
-    let rows = app.content_rows();
     let layout = Layout::detail(size, app.focus(), rows.len());
     let detail_w = layout.detail_width();
     let streams = app.streams();
@@ -1367,6 +1439,7 @@ fn draw_playback(
     font: BitmapFont<'_>,
     app: &App,
     pointer: &Pointer,
+    rows: &[Row],
 ) -> DrawResult {
     let batch = &mut scene.overlay;
     let snapshot = app.playback().and_then(|p| p.snapshot.as_ref());
@@ -1521,7 +1594,6 @@ fn draw_playback(
 
     // Action rows as bottom chips, focus highlighted. Geometry
     // from the same Layout the pointer hit-tests against.
-    let rows = app.content_rows();
     let layout = Layout::playback([w, h], rows.len());
     let focused = match app.focus() {
         Focus::Content(index) => Some(index),
@@ -1583,7 +1655,15 @@ mod tests {
         let size = [1280, 720];
 
         let mut before = Scene::default();
-        draw(&mut before, [1280., 720.], font, &app, &pointer).unwrap();
+        draw(
+            &mut before,
+            [1280., 720.],
+            font,
+            &app,
+            &pointer,
+            &app.content_rows(),
+        )
+        .unwrap();
 
         // Settings nav item centre, from the drawn layout.
         let position = Layout::shell([1280., 720.], app.focus(), app.content_rows().len())
@@ -1608,7 +1688,15 @@ mod tests {
         assert_eq!(app.focus(), Focus::Nav(3));
 
         let mut after = Scene::default();
-        draw(&mut after, [1280., 720.], font, &app, &pointer).unwrap();
+        draw(
+            &mut after,
+            [1280., 720.],
+            font,
+            &app,
+            &pointer,
+            &app.content_rows(),
+        )
+        .unwrap();
         assert_ne!(before.overlay.vertices(), after.overlay.vertices());
 
         // Hover alone redraws differently (outline) without
@@ -1626,7 +1714,15 @@ mod tests {
             size,
         );
         assert_eq!(app.focus(), Focus::Nav(3));
-        draw(&mut hovered, [1280., 720.], font, &app, &pointer).unwrap();
+        draw(
+            &mut hovered,
+            [1280., 720.],
+            font,
+            &app,
+            &pointer,
+            &app.content_rows(),
+        )
+        .unwrap();
         assert_ne!(after.overlay.vertices(), hovered.overlay.vertices());
         assert_eq!(cursor_shape(&app, &pointer), CursorShape::Pointer);
     }
@@ -1766,7 +1862,15 @@ mod tests {
         );
         let pointer = Pointer::new();
         let mut scene = Scene::default();
-        draw(&mut scene, [1280., 720.], font, &app, &pointer).unwrap();
+        draw(
+            &mut scene,
+            [1280., 720.],
+            font,
+            &app,
+            &pointer,
+            &app.content_rows(),
+        )
+        .unwrap();
         let textured = TexturedBatch::default();
         let mut offscreen = risco::Offscreen::new(1280, 720).unwrap();
         offscreen

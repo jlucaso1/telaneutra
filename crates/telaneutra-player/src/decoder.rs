@@ -242,6 +242,16 @@ pub trait VideoDecoder {
     /// Receive the next frame in presentation order.
     fn receive(&mut self) -> Result<ReceiveStep, DecodeFailure>;
 
+    /// Receive, reusing `spare` as the frame buffer when the
+    /// decoder copies planes out (the FFmpeg path). On a frame,
+    /// `spare` is emptied into it; otherwise it keeps its capacity
+    /// for the next attempt. Decoders that allocate internally
+    /// ignore it.
+    fn receive_into(&mut self, spare: &mut Vec<u8>) -> Result<ReceiveStep, DecodeFailure> {
+        let _ = spare;
+        self.receive()
+    }
+
     /// Discard buffered state (seek). Also clears draining mode.
     fn flush(&mut self);
 }
@@ -341,7 +351,11 @@ impl VideoDecoder for FfmpegVideoDecoder {
     }
 
     fn receive(&mut self) -> Result<ReceiveStep, DecodeFailure> {
-        match self.inner.receive().map_err(map_decode_error)? {
+        self.receive_into(&mut Vec::new())
+    }
+
+    fn receive_into(&mut self, spare: &mut Vec<u8>) -> Result<ReceiveStep, DecodeFailure> {
+        match self.inner.receive_into(spare).map_err(map_decode_error)? {
             ReceiveOutcome::Frame(frame) => Ok(ReceiveStep::Frame(Box::new(DecodedFrame {
                 layout: frame.layout,
                 data: frame.data,

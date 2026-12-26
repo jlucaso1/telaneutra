@@ -221,6 +221,48 @@ pub fn clean_line(text: &str) -> String {
     out.trim().to_owned()
 }
 
+/// Whether [`clean_line`] would return `text` unchanged, so
+/// per-redraw row building can skip the allocation for the common
+/// already-clean label/detail.
+#[must_use]
+pub fn is_clean_line(text: &str) -> bool {
+    let mut prev_space = true; // leading space would be trimmed
+    for ch in text.chars() {
+        let keep = ch.is_alphanumeric()
+            || matches!(
+                ch,
+                ' ' | '-'
+                    | '.'
+                    | ','
+                    | ':'
+                    | ';'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '\''
+                    | '+'
+                    | '&'
+                    | '/'
+                    | '!'
+                    | '?'
+                    | '%'
+            );
+        if !keep {
+            return false;
+        }
+        if ch == ' ' {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+    }
+    !prev_space || text.is_empty()
+}
+
 /// Release-name title: first meaningful line of title/description/
 /// filename, with dot/underscore separators turned into spaces when
 /// the line is filename-shaped. Falls back to the addon name line.
@@ -675,6 +717,25 @@ mod tests {
     #[test]
     fn clean_line_kills_newlines_and_emoji() {
         assert_eq!(clean_line("Torrentio\n1080p"), "Torrentio 1080p");
+        for sample in [
+            "Torrentio 1080p",
+            "",
+            "a",
+            " leading",
+            "trailing ",
+            "double  space",
+            "emoji 👤 here",
+            "new\nline",
+            "under_score",
+            "Duna.Parte.Dois",
+            "100% & more!",
+        ] {
+            assert_eq!(
+                is_clean_line(sample),
+                clean_line(sample) == sample,
+                "{sample:?}"
+            );
+        }
         assert_eq!(clean_line("👤 10 💾 1 GB"), "10 1 GB");
         assert_eq!(
             display_title(&input(

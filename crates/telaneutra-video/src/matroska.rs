@@ -1733,6 +1733,13 @@ impl<R: RangeReader> MatroskaDemuxer<R> {
             .get(index)
             .copied()
             .ok_or(DemuxError::InvalidBlock { offset: 0 })?;
+        self.read_frame_range(range)
+    }
+
+    /// Read one frame payload by range, for callers that already
+    /// hold the range and must not clone the whole [`Block`]
+    /// (its `frames` vec) per packet.
+    pub fn read_frame_range(&self, range: ByteRange) -> Result<Vec<u8>> {
         Ok(self
             .reader
             .read_range(range, self.limits.max_frame_payload_len)?)

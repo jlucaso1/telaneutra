@@ -1254,7 +1254,10 @@ mod x11 {
                 return;
             }
             while counter.load(Ordering::SeqCst) == generation {
-                let Some(event) = conn.wait_event(250) else {
+                // Block indefinitely: SelectionClear (another app,
+                // or our next copy, taking ownership) is the exit
+                // event. Polling here woke 4x/s forever after a copy.
+                let Some(event) = conn.wait_event(-1) else {
                     continue;
                 };
                 match event.kind() {
