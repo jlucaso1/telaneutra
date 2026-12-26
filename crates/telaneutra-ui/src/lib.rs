@@ -15,8 +15,8 @@ pub mod stream_meta;
 pub mod worker;
 
 pub use app::{
-    App, Badge, BadgeKind, Command, Event, Focus, Input, PlaybackAction, PlaybackState, Row,
-    RowKind, Screen, StreamsPhase, StreamsState, WorkDetail, stream_badges,
+    App, Badge, BadgeKind, CaretMove, Command, Event, FieldView, Focus, Input, PlaybackAction,
+    PlaybackState, Row, RowKind, Screen, StreamsPhase, StreamsState, WorkDetail, stream_badges,
 };
 pub use playback::{
     ChoiceSource, EngineDeps, FrameMsg, OpenOptions, PlaybackCommand, PlaybackConfig,

@@ -172,6 +172,13 @@ fn run(
                     });
                 }
             }
+            Command::SetClipboard(_) => {
+                // Routed to the shell clipboard; reaching the
+                // worker is a shell bug, reported not swallowed.
+                emit(Event::Failed {
+                    message: "clipboard command reached the worker".to_owned(),
+                });
+            }
             Command::Playback(_) => {
                 // Routed to the playback engine by the shell; reaching
                 // the worker is a shell bug, reported not swallowed.

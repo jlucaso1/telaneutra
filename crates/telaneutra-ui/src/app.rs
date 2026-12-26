@@ -9,8 +9,9 @@
 //! `Right` enters the content column at its first row, `Left`/`Back`
 //! returns to nav. Up/down in content clamps at both ends. When a list
 //! shrinks under the focus (logout, install), the index clamps to the
-//! last row. Text fields are content rows: typing appends, Backspace
-//! deletes, there is no caret — arrows keep navigating.
+//! last row. Text fields are content rows with a real caret and
+//! selection: typing inserts, arrows move the caret (Left at the
+//! start returns to nav), Shift+arrows and mouse drag select,
 
 use telaneutra_account::{Descriptor, LibraryItem as AccountItem, Password};
 use telaneutra_core::{AddonRef, HardwareDecoding, Library, Preferences, Theme, Title};
@@ -78,7 +79,7 @@ pub enum Focus {
 }
 
 /// One user action, already translated from platform input by the shell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
     /// D-pad up.
     Up,
@@ -94,8 +95,51 @@ pub enum Input {
     Back,
     /// One committed text scalar (typing).
     Text(char),
-    /// Delete the last typed scalar.
+    /// Insert pasted text at the caret (Ctrl+V, shell-read).
+    InsertText(String),
+    /// Paste request (Ctrl+V): the shell reads the system
+    /// clipboard and answers with [`Input::InsertText`]; the app
+    /// itself never touches the clipboard.
+    Paste,
+    /// Copy selection/field/row to the clipboard (Ctrl+C).
+    Copy,
+    /// Cut the selection to the clipboard (Ctrl+X).
+    Cut,
+    /// Select all field text (Ctrl+A).
+    SelectAll,
+    /// Undo one field edit (Ctrl+Z).
+    Undo,
+    /// Redo one field edit (Ctrl+Y / Ctrl+Shift+Z).
+    Redo,
+    /// Backspace in a field.
     Backspace,
+    /// Forward delete in a field.
+    Delete,
+    /// Delete the word before the caret (Ctrl+Backspace).
+    WordBackspace,
+    /// Delete the word after the caret (Ctrl+Delete).
+    WordDelete,
+    /// Move the caret; the flag extends the selection (Shift).
+    Caret(CaretMove, bool),
+    /// Tab / Shift+Tab focus step (`true` = backwards).
+    Tab(bool),
+    /// Mouse caret placement on a field row; the flag extends the
+    /// selection (drag).
+    PlaceCaret {
+        /// Target row.
+        focus: Focus,
+        /// Char index in the field text.
+        index: usize,
+        /// Extend selection from the anchor (drag).
+        extend: bool,
+    },
+    /// Double-click word selection on a field row.
+    SelectWord {
+        /// Target row.
+        focus: Focus,
+        /// Char index clicked.
+        index: usize,
+    },
     /// Pointer press (or wheel column change) on a target: focus
     /// it without confirming. Nav targets switch screen at once,
     /// exactly like D-pad movement in the nav column.
@@ -160,6 +204,10 @@ pub enum Command {
     /// Playback engine command. The shell routes these to the
     /// playback thread, not the worker.
     Playback(PlaybackCommand),
+    /// Write text to the system clipboard. The shell owns the
+    /// clipboard (Wayland/X11/Windows FFI); the worker never sees
+    /// this command.
+    SetClipboard(String),
 }
 
 /// Results from the worker, applied to state on the UI thread.
@@ -525,6 +573,336 @@ pub struct Row {
     pub kind: RowKind,
 }
 
+/// One editable text field: text, caret, selection anchor and a
+/// bounded undo/redo history. Positions are char indexes, so
+/// multi-byte text can never split a scalar. Pure state: the shell
+/// owns the system clipboard, this owns editing semantics.
+#[derive(Debug, Clone, Default)]
+pub struct TextField {
+    text: String,
+    caret: usize,
+    anchor: Option<usize>,
+    undo: Vec<(String, usize)>,
+    redo: Vec<(String, usize)>,
+}
+
+/// Caret movement inside a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaretMove {
+    /// One char left.
+    Left,
+    /// One char right.
+    Right,
+    /// To the previous word boundary.
+    WordLeft,
+    /// To the next word boundary.
+    WordRight,
+    /// To the start.
+    Home,
+    /// To the end.
+    End,
+}
+
+impl TextField {
+    fn len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    /// Whether the field holds no text (placeholder shows).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// Current text.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Caret char index.
+    #[must_use]
+    pub const fn caret(&self) -> usize {
+        self.caret
+    }
+
+    /// Selection char range `(start, end)`, when non-empty.
+    #[must_use]
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        let (start, end) = if anchor <= self.caret {
+            (anchor, self.caret)
+        } else {
+            (self.caret, anchor)
+        };
+        (start < end).then_some((start, end))
+    }
+
+    /// Selected text, when a selection exists.
+    #[must_use]
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection()?;
+        Some(self.text.chars().skip(start).take(end - start).collect())
+    }
+
+    fn byte_index(&self, char_index: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(char_index)
+            .map_or(self.text.len(), |(index, _)| index)
+    }
+
+    fn snapshot(&mut self) {
+        self.undo.push((self.text.clone(), self.caret));
+        if self.undo.len() > 64 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            return false;
+        };
+        let (from, to) = (self.byte_index(start), self.byte_index(end));
+        self.text.drain(from..to);
+        self.caret = start;
+        self.anchor = None;
+        true
+    }
+
+    /// Insert text at the caret, replacing any selection. Control
+    /// chars (paste newlines/tabs included) become single spaces:
+    /// these are one-line fields. Returns chars actually inserted
+    /// under the field's cap.
+    pub fn insert(&mut self, text: &str, max_chars: usize) -> usize {
+        let cleaned: String = text
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        if cleaned.is_empty() {
+            return 0;
+        }
+        self.snapshot();
+        self.delete_selection();
+        let room = max_chars.saturating_sub(self.len());
+        let inserted: String = cleaned.chars().take(room).collect();
+        let count = inserted.chars().count();
+        let at = self.byte_index(self.caret);
+        self.text.insert_str(at, &inserted);
+        self.caret += count;
+        self.anchor = None;
+        count
+    }
+
+    /// Backspace: selection, else the char before the caret.
+    pub fn backspace(&mut self) {
+        if self.selection().is_none() && self.caret == 0 {
+            return;
+        }
+        self.snapshot();
+        if !self.delete_selection() {
+            let from = self.byte_index(self.caret - 1);
+            let to = self.byte_index(self.caret);
+            self.text.drain(from..to);
+            self.caret -= 1;
+        }
+    }
+
+    /// Delete: selection, else the char after the caret.
+    pub fn delete(&mut self) {
+        if self.selection().is_none() && self.caret >= self.len() {
+            return;
+        }
+        self.snapshot();
+        if !self.delete_selection() {
+            let from = self.byte_index(self.caret);
+            let to = self.byte_index(self.caret + 1);
+            self.text.drain(from..to);
+        }
+    }
+
+    /// Delete the word before (`back`) or after the caret.
+    pub fn delete_word(&mut self, back: bool) {
+        if self.selection().is_some() {
+            self.snapshot();
+            self.delete_selection();
+            return;
+        }
+        let target = self.word_boundary(back);
+        if target == self.caret {
+            return;
+        }
+        self.snapshot();
+        let (start, end) = if back {
+            (target, self.caret)
+        } else {
+            (self.caret, target)
+        };
+        let (from, to) = (self.byte_index(start), self.byte_index(end));
+        self.text.drain(from..to);
+        self.caret = start;
+        self.anchor = None;
+    }
+
+    fn word_boundary(&self, back: bool) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut index = self.caret.min(chars.len());
+        if back {
+            while index > 0 && !chars[index - 1].is_alphanumeric() {
+                index -= 1;
+            }
+            while index > 0 && chars[index - 1].is_alphanumeric() {
+                index -= 1;
+            }
+        } else {
+            while index < chars.len() && !chars[index].is_alphanumeric() {
+                index += 1;
+            }
+            while index < chars.len() && chars[index].is_alphanumeric() {
+                index += 1;
+            }
+        }
+        index
+    }
+
+    /// Move the caret; `extend` grows/shrinks the selection from
+    /// its anchor instead of collapsing it.
+    pub fn move_caret(&mut self, movement: CaretMove, extend: bool) {
+        if extend && self.anchor.is_none() {
+            self.anchor = Some(self.caret);
+        }
+        // Plain Left/Right collapse a selection to its edge first,
+        // the desktop convention.
+        if !extend
+            && let Some((start, end)) = self.selection()
+            && matches!(movement, CaretMove::Left | CaretMove::Right)
+        {
+            self.caret = if movement == CaretMove::Left {
+                start
+            } else {
+                end
+            };
+            self.anchor = None;
+            return;
+        }
+        self.caret = match movement {
+            CaretMove::Left => self.caret.saturating_sub(1),
+            CaretMove::Right => (self.caret + 1).min(self.len()),
+            CaretMove::WordLeft => self.word_boundary(true),
+            CaretMove::WordRight => self.word_boundary(false),
+            CaretMove::Home => 0,
+            CaretMove::End => self.len(),
+        };
+        if !extend {
+            self.anchor = None;
+        }
+    }
+
+    /// Place the caret at a char index (mouse), optionally
+    /// extending the selection from its anchor.
+    pub fn place_caret(&mut self, index: usize, extend: bool) {
+        if extend && self.anchor.is_none() {
+            self.anchor = Some(self.caret);
+        }
+        self.caret = index.min(self.len());
+        if !extend {
+            self.anchor = None;
+        }
+    }
+
+    /// Select the word at a char index (double click); whitespace
+    /// selects just itself.
+    pub fn select_word_at(&mut self, index: usize) {
+        let chars: Vec<char> = self.text.chars().collect();
+        if chars.is_empty() {
+            return;
+        }
+        let index = index.min(chars.len() - 1);
+        let word = chars[index].is_alphanumeric();
+        let mut start = index;
+        while start > 0 && chars[start - 1].is_alphanumeric() == word {
+            start -= 1;
+        }
+        let mut end = index + 1;
+        while end < chars.len() && chars[end].is_alphanumeric() == word {
+            end += 1;
+        }
+        self.anchor = Some(start);
+        self.caret = end;
+    }
+
+    /// Select everything.
+    pub fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.caret = self.len();
+    }
+
+    /// Clear selection, keeping the caret.
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+    }
+
+    /// Cut the selection; returns the removed text.
+    pub fn cut(&mut self) -> Option<String> {
+        let selected = self.selected_text()?;
+        self.snapshot();
+        self.delete_selection();
+        Some(selected)
+    }
+
+    /// Undo one edit.
+    pub fn undo(&mut self) {
+        if let Some((text, caret)) = self.undo.pop() {
+            self.redo
+                .push((std::mem::replace(&mut self.text, text), self.caret));
+            self.caret = caret.min(self.len());
+            self.anchor = None;
+        }
+    }
+
+    /// Redo one undone edit.
+    pub fn redo(&mut self) {
+        if let Some((text, caret)) = self.redo.pop() {
+            self.undo
+                .push((std::mem::replace(&mut self.text, text), self.caret));
+            self.caret = caret.min(self.len());
+            self.anchor = None;
+        }
+    }
+
+    /// Empty the field (submit/install success), caret home.
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.caret = 0;
+        self.anchor = None;
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    /// Take the text out (password submit), leaving it empty.
+    pub fn take(&mut self) -> String {
+        let text = std::mem::take(&mut self.text);
+        self.clear();
+        text
+    }
+}
+
+/// What the shell needs to draw one field row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldView {
+    /// Text to draw (placeholder or masked password included).
+    pub display: String,
+    /// Display is the placeholder, not typed text.
+    pub placeholder: bool,
+    /// Caret char index.
+    pub caret: usize,
+    /// Selection char range, when non-empty.
+    pub selection: Option<(usize, usize)>,
+    /// This field holds focus.
+    pub focused: bool,
+}
+
 const MAX_URL_CHARS: usize = 2048;
 const MAX_EMAIL_CHARS: usize = 254;
 const MAX_PASSWORD_CHARS: usize = 256;
@@ -539,13 +917,13 @@ pub struct App {
     library: Library,
     account_library: Vec<AccountItem>,
     addons: Vec<AddonEntry>,
-    url_field: String,
+    url_field: TextField,
     installing: bool,
     streams: Option<StreamsState>,
     playback: Option<PlaybackState>,
     return_screen: Screen,
-    email_field: String,
-    password_field: String,
+    email_field: TextField,
+    password_field: TextField,
     login: LoginPhase,
 }
 
@@ -569,13 +947,13 @@ impl App {
             library: Library::new(),
             account_library: Vec::new(),
             addons: Vec::new(),
-            url_field: String::new(),
+            url_field: TextField::default(),
             installing: false,
             streams: None,
             playback: None,
             return_screen: Screen::Home,
-            email_field: String::new(),
-            password_field: String::new(),
+            email_field: TextField::default(),
+            password_field: TextField::default(),
             login: LoginPhase::SignedOut,
         }
     }
@@ -670,6 +1048,36 @@ impl App {
     #[must_use]
     pub const fn installing(&self) -> bool {
         self.installing
+    }
+
+    /// Field rendering state for a content row: display text
+    /// (masked for password, placeholder when empty), whether it
+    /// is a placeholder, caret and selection char ranges. `None`
+    /// for non-field rows. The shell draws caret/selection from
+    /// this and maps mouse x back to a char index with it.
+    #[must_use]
+    pub fn field_view(&self, row_index: usize) -> Option<FieldView> {
+        let row = self.content_rows().into_iter().nth(row_index)?;
+        let (field, placeholder, masked) = match row.kind {
+            RowKind::UrlField => (&self.url_field, "Cole a URL do addon (Ctrl+V)", false),
+            RowKind::EmailField => (&self.email_field, "E-mail (Ctrl+V cola)", false),
+            RowKind::PasswordField => (&self.password_field, "Senha (Ctrl+V cola)", true),
+            _ => return None,
+        };
+        let empty = field.is_empty();
+        Some(FieldView {
+            display: if empty {
+                placeholder.to_owned()
+            } else if masked {
+                "*".repeat(field.text().chars().count())
+            } else {
+                field.text().to_owned()
+            },
+            placeholder: empty,
+            caret: field.caret(),
+            selection: field.selection(),
+            focused: self.focus == Focus::Content(row_index),
+        })
     }
 
     /// Whether the focused row is a text field (shell routes Space as
@@ -813,11 +1221,11 @@ impl App {
         let mut rows = vec![
             Row {
                 label: if self.url_field.is_empty() {
-                    "Addon manifest URL".to_owned()
+                    "Cole a URL do addon (Ctrl+V)".to_owned()
                 } else {
-                    self.url_field.clone()
+                    self.url_field.text().to_owned()
                 },
-                detail: "Type or paste a manifest.json URL".to_owned(),
+                detail: "Cole a URL do manifest.json (Ctrl+V)".to_owned(),
                 kind: RowKind::UrlField,
             },
             Row {
@@ -948,20 +1356,20 @@ impl App {
                 },
                 Row {
                     label: if self.email_field.is_empty() {
-                        "Email".to_owned()
+                        "E-mail (Ctrl+V cola)".to_owned()
                     } else {
-                        self.email_field.clone()
+                        self.email_field.text().to_owned()
                     },
-                    detail: String::new(),
+                    detail: "Ctrl+V cola, Ctrl+C copia".to_owned(),
                     kind: RowKind::EmailField,
                 },
                 Row {
                     label: if self.password_field.is_empty() {
-                        "Password".to_owned()
+                        "Senha (Ctrl+V cola)".to_owned()
                     } else {
-                        "*".repeat(self.password_field.chars().count())
+                        "*".repeat(self.password_field.text().chars().count())
                     },
-                    detail: String::new(),
+                    detail: "Ctrl+V cola; copiar desativado".to_owned(),
                     kind: RowKind::PasswordField,
                 },
                 Row {
@@ -1115,21 +1523,103 @@ impl App {
         }
         match input {
             Input::Text(ch) => {
-                self.type_char(ch);
+                if !ch.is_control() {
+                    self.insert_text(&ch.to_string());
+                }
+                Vec::new()
+            }
+            Input::InsertText(text) => {
+                self.insert_text(&text);
+                Vec::new()
+            }
+            // The shell intercepts Paste and answers InsertText.
+            Input::Paste => Vec::new(),
+            Input::Copy => self.copy(),
+            Input::Cut => self.cut(),
+            Input::SelectAll => {
+                if let Some(field) = self.focused_field() {
+                    field.select_all();
+                }
+                Vec::new()
+            }
+            Input::Undo => {
+                if let Some(field) = self.focused_field() {
+                    field.undo();
+                }
+                Vec::new()
+            }
+            Input::Redo => {
+                if let Some(field) = self.focused_field() {
+                    field.redo();
+                }
                 Vec::new()
             }
             Input::Backspace => {
                 if let Some(field) = self.focused_field() {
-                    field.pop();
+                    field.backspace();
+                }
+                Vec::new()
+            }
+            Input::Delete => {
+                if let Some(field) = self.focused_field() {
+                    field.delete();
+                }
+                Vec::new()
+            }
+            Input::WordBackspace => {
+                if let Some(field) = self.focused_field() {
+                    field.delete_word(true);
+                }
+                Vec::new()
+            }
+            Input::WordDelete => {
+                if let Some(field) = self.focused_field() {
+                    field.delete_word(false);
+                }
+                Vec::new()
+            }
+            Input::Caret(movement, extend) => {
+                if let Some(field) = self.focused_field() {
+                    field.move_caret(movement, extend);
+                }
+                Vec::new()
+            }
+            Input::Tab(back) => {
+                self.tab(back);
+                Vec::new()
+            }
+            Input::PlaceCaret {
+                focus,
+                index,
+                extend,
+            } => {
+                self.focus_on(focus);
+                if self.focus == focus
+                    && let Some(field) = self.focused_field()
+                {
+                    field.place_caret(index, extend);
+                }
+                Vec::new()
+            }
+            Input::SelectWord { focus, index } => {
+                self.focus_on(focus);
+                if self.focus == focus
+                    && let Some(field) = self.focused_field()
+                {
+                    field.select_word_at(index);
                 }
                 Vec::new()
             }
             Input::Up | Input::Down => {
-                self.move_vertical(input == Input::Down);
+                self.move_vertical(matches!(input, Input::Down));
                 Vec::new()
             }
             Input::Right => {
-                if matches!(self.focus, Focus::Nav(_)) && !self.content_rows().is_empty() {
+                if self.is_editing() {
+                    if let Some(field) = self.focused_field() {
+                        field.move_caret(CaretMove::Right, false);
+                    }
+                } else if matches!(self.focus, Focus::Nav(_)) && !self.content_rows().is_empty() {
                     self.focus = Focus::Content(0);
                 }
                 Vec::new()
@@ -1138,12 +1628,32 @@ impl App {
                 if self.screen == Screen::Streams {
                     return self.back();
                 }
-                if let Focus::Content(_) = self.focus {
+                if self.is_editing() {
+                    // Caret first; Left at the very start (no
+                    // selection) is the D-pad escape to nav.
+                    let at_start = self
+                        .focused_field()
+                        .is_some_and(|field| field.caret() == 0 && field.selection().is_none());
+                    if at_start {
+                        self.focus = Focus::Nav(self.screen.index());
+                    } else if let Some(field) = self.focused_field() {
+                        field.move_caret(CaretMove::Left, false);
+                    }
+                } else if let Focus::Content(_) = self.focus {
                     self.focus = Focus::Nav(self.screen.index());
                 }
                 Vec::new()
             }
-            Input::Back => self.back(),
+            Input::Back => {
+                // Esc first clears a selection, then navigates.
+                if let Some(field) = self.focused_field()
+                    && field.selection().is_some()
+                {
+                    field.clear_selection();
+                    return Vec::new();
+                }
+                self.back()
+            }
             Input::Confirm => self.confirm(),
             Input::FocusOn(target) => {
                 self.focus_on(target);
@@ -1162,10 +1672,15 @@ impl App {
     fn handle_playback_input(&mut self, input: Input) -> Vec<Command> {
         match input {
             Input::Up | Input::Down => {
-                self.move_vertical(input == Input::Down);
+                self.move_vertical(matches!(input, Input::Down));
                 Vec::new()
             }
             Input::Confirm => self.confirm(),
+            Input::Copy => self.copy(),
+            Input::Tab(back) => {
+                self.move_vertical(!back);
+                Vec::new()
+            }
             Input::TogglePause => vec![Command::Playback(PlaybackCommand::TogglePause)],
             Input::Left | Input::SeekBack => vec![Command::Playback(PlaybackCommand::SeekBy {
                 delta: TimeDelta::from_secs(-10),
@@ -1185,7 +1700,130 @@ impl App {
             }
             Input::Activate(target @ Focus::Content(_)) => self.activate(target),
             Input::FocusOn(Focus::Nav(_)) | Input::Activate(Focus::Nav(_)) => Vec::new(),
-            Input::Text(_) | Input::Backspace => Vec::new(),
+            Input::Text(_)
+            | Input::InsertText(_)
+            | Input::Paste
+            | Input::Cut
+            | Input::SelectAll
+            | Input::Undo
+            | Input::Redo
+            | Input::Backspace
+            | Input::Delete
+            | Input::WordBackspace
+            | Input::WordDelete
+            | Input::Caret(..)
+            | Input::PlaceCaret { .. }
+            | Input::SelectWord { .. } => Vec::new(),
+        }
+    }
+
+    /// Insert into the focused field under its cap; status reports
+    /// a paste that did not fit whole instead of truncating silently.
+    fn insert_text(&mut self, text: &str) {
+        let max = match self.focused_row().map(|row| row.kind) {
+            Some(RowKind::UrlField) => MAX_URL_CHARS,
+            Some(RowKind::EmailField) => MAX_EMAIL_CHARS,
+            Some(RowKind::PasswordField) => MAX_PASSWORD_CHARS,
+            _ => return,
+        };
+        let wanted = text.chars().count();
+        if let Some(field) = self.focused_field() {
+            let inserted = field.insert(text, max);
+            if inserted < wanted {
+                self.status = Some(format!("Texto cortado no limite de {max} caracteres"));
+            }
+        }
+    }
+
+    /// Ctrl+C: selection, else whole field, else the focused row's
+    /// text (link code, stream title, addon). Password never copies.
+    fn copy(&mut self) -> Vec<Command> {
+        let Some(row) = self.focused_row() else {
+            return Vec::new();
+        };
+        if row.kind == RowKind::PasswordField {
+            self.status = Some("Copiar desativado no campo de senha".to_owned());
+            return Vec::new();
+        }
+        let text = if matches!(row.kind, RowKind::UrlField | RowKind::EmailField) {
+            let field = self.focused_field().expect("field row");
+            field
+                .selected_text()
+                .unwrap_or_else(|| field.text().to_owned())
+        } else if row.detail.is_empty() {
+            row.label.clone()
+        } else {
+            format!("{}\n{}", row.label, row.detail)
+        };
+        if text.trim().is_empty() {
+            self.status = Some("Nada para copiar".to_owned());
+            return Vec::new();
+        }
+        self.status = Some("Copiado".to_owned());
+        vec![Command::SetClipboard(text)]
+    }
+
+    /// Ctrl+X: cut the selection. Password cut deletes without
+    /// copying, like every password field.
+    fn cut(&mut self) -> Vec<Command> {
+        let Some(row) = self.focused_row() else {
+            return Vec::new();
+        };
+        if !matches!(
+            row.kind,
+            RowKind::UrlField | RowKind::EmailField | RowKind::PasswordField
+        ) {
+            return Vec::new();
+        }
+        let password = row.kind == RowKind::PasswordField;
+        let Some(field) = self.focused_field() else {
+            return Vec::new();
+        };
+        match field.cut() {
+            Some(text) if !password => {
+                self.status = Some("Recortado".to_owned());
+                vec![Command::SetClipboard(text)]
+            }
+            Some(_) => {
+                self.status = Some("Seleção apagada (senha não copia)".to_owned());
+                Vec::new()
+            }
+            None => {
+                self.status = Some("Selecione texto para recortar (Shift+setas)".to_owned());
+                Vec::new()
+            }
+        }
+    }
+
+    /// Tab steps focus through content rows (wrapping), Shift+Tab
+    /// backwards; from nav it enters content / steps the screen.
+    fn tab(&mut self, back: bool) {
+        match self.focus {
+            Focus::Nav(index) => {
+                if back {
+                    let next = if index == 0 {
+                        Screen::ALL.len() - 1
+                    } else {
+                        index - 1
+                    };
+                    self.focus = Focus::Nav(next);
+                    self.screen = Screen::ALL[next];
+                } else if !self.content_rows().is_empty() {
+                    self.focus = Focus::Content(0);
+                }
+            }
+            Focus::Content(index) => {
+                let len = self.content_rows().len();
+                if len == 0 {
+                    return;
+                }
+                let next = if back {
+                    if index == 0 { len - 1 } else { index - 1 }
+                } else {
+                    (index + 1) % len
+                };
+                self.focus = Focus::Content(next);
+            }
         }
     }
 
@@ -1286,29 +1924,12 @@ impl App {
         Vec::new()
     }
 
-    fn focused_field(&mut self) -> Option<&mut String> {
+    fn focused_field(&mut self) -> Option<&mut TextField> {
         match self.focused_row()?.kind {
             RowKind::UrlField => Some(&mut self.url_field),
             RowKind::EmailField => Some(&mut self.email_field),
             RowKind::PasswordField => Some(&mut self.password_field),
             _ => None,
-        }
-    }
-
-    fn type_char(&mut self, ch: char) {
-        if ch.is_control() {
-            return;
-        }
-        let max = match self.focused_row().map(|row| row.kind) {
-            Some(RowKind::UrlField) => MAX_URL_CHARS,
-            Some(RowKind::EmailField) => MAX_EMAIL_CHARS,
-            Some(RowKind::PasswordField) => MAX_PASSWORD_CHARS,
-            _ => return,
-        };
-        if let Some(field) = self.focused_field()
-            && field.chars().count() < max
-        {
-            field.push(ch);
         }
     }
 
@@ -1437,9 +2058,9 @@ impl App {
             self.status = Some("Install already in progress".to_owned());
             return Vec::new();
         }
-        let typed = self.url_field.trim();
+        let typed = self.url_field.text().trim();
         if typed.is_empty() {
-            self.status = Some("Type an addon manifest URL first".to_owned());
+            self.status = Some("Cole ou digite a URL do addon primeiro".to_owned());
             return Vec::new();
         }
         let reference = match AddonRef::new(typed) {
@@ -1463,12 +2084,23 @@ impl App {
     }
 
     fn submit_password_login(&mut self) -> Vec<Command> {
-        let email = self.email_field.trim().to_owned();
-        if !email.contains('@') || self.password_field.is_empty() {
-            self.status = Some("Type email and password first".to_owned());
+        let email = self.email_field.text().trim().to_owned();
+        let valid_email = email.split_once('@').is_some_and(|(user, domain)| {
+            !user.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && !email.chars().any(char::is_whitespace)
+        });
+        if !valid_email || self.password_field.is_empty() {
+            self.status = Some(if self.password_field.is_empty() {
+                "Digite email e senha (Ctrl+V cola)".to_owned()
+            } else {
+                "Email inválido: confira o endereço colado".to_owned()
+            });
             return Vec::new();
         }
-        let password = Password::new(std::mem::take(&mut self.password_field));
+        let password = Password::new(self.password_field.take());
         self.login = LoginPhase::SigningIn;
         self.status = None;
         self.focus = Focus::Content(0);
@@ -1952,7 +2584,7 @@ mod tests {
         assert_eq!(app.login_phase(), &LoginPhase::SignedOut);
         assert_eq!(
             app.content_rows()[2].label,
-            "Password",
+            "Senha (Ctrl+V cola)",
             "field stayed cleared"
         );
     }

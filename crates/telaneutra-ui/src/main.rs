@@ -7,10 +7,12 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod clipboard;
 mod glyphs;
 
 use std::path::PathBuf;
 
+use clipboard::{Clipboard, SystemClipboard};
 use risco::{
     BitmapFont, Camera, Color, Composition, CursorShape, DrawResult, Event as WindowEvent,
     INPUT_QUEUE_CAPACITY, Image, InputEvent, Key, Layer, PointerAxis, PointerButton, Rect, Scene,
@@ -20,7 +22,7 @@ use telaneutra_ui::app::{Focus, RowKind, Screen};
 use telaneutra_ui::layout::{Button, Layout, Pointer};
 use telaneutra_ui::playback::{PlaybackCommand, PlaybackConfig, PlaybackEvent};
 use telaneutra_ui::worker::WorkerConfig;
-use telaneutra_ui::{App, Command, Event, Input};
+use telaneutra_ui::{App, CaretMove, Command, Event, Input};
 
 const BG: Color = [8, 10, 16, 255];
 const SIDEBAR: Color = [13, 17, 27, 255];
@@ -70,14 +72,7 @@ fn main() -> DrawResult {
                 let _ = wake.request_redraw();
             },
         );
-        let route = |command: Command| match command {
-            Command::Playback(command) => {
-                let _ = playback_commands.send(command);
-            }
-            other => {
-                let _ = commands.send(other);
-            }
-        };
+        let system_clipboard = SystemClipboard::new(window.native_handle());
         let _ = commands.send(Command::RestoreSession);
         let _ = commands.send(Command::LoadPreferences);
 
@@ -87,6 +82,7 @@ fn main() -> DrawResult {
         let mut pending_ack: Option<u64> = None;
         let mut input = [InputEvent::PointerLeave; INPUT_QUEUE_CAPACITY];
         let mut pointer = Pointer::new();
+        let mut modifiers = Modifiers::default();
         let mut cursor = CursorShape::Default;
         loop {
             match window.wait()? {
@@ -95,7 +91,13 @@ fn main() -> DrawResult {
                 WindowEvent::Redraw { .. } => {
                     while let Ok(event) = events.try_recv() {
                         for command in app.handle_event(event) {
-                            route(command);
+                            route_command(
+                                command,
+                                &system_clipboard,
+                                &commands,
+                                &playback_commands,
+                                &mut app,
+                            );
                         }
                     }
                     while let Ok(event) = playback_events.try_recv() {
@@ -106,17 +108,35 @@ fn main() -> DrawResult {
                             }
                             PlaybackEvent::Snapshot(snapshot) => {
                                 for command in app.handle_event(Event::PlaybackSnapshot(snapshot)) {
-                                    route(command);
+                                    route_command(
+                                        command,
+                                        &system_clipboard,
+                                        &commands,
+                                        &playback_commands,
+                                        &mut app,
+                                    );
                                 }
                             }
                             PlaybackEvent::Ended { title } => {
                                 for command in app.handle_event(Event::PlaybackEnded { title }) {
-                                    route(command);
+                                    route_command(
+                                        command,
+                                        &system_clipboard,
+                                        &commands,
+                                        &playback_commands,
+                                        &mut app,
+                                    );
                                 }
                             }
                             PlaybackEvent::Failed { message } => {
                                 for command in app.handle_event(Event::PlaybackFailed { message }) {
-                                    route(command);
+                                    route_command(
+                                        command,
+                                        &system_clipboard,
+                                        &commands,
+                                        &playback_commands,
+                                        &mut app,
+                                    );
                                 }
                             }
                         }
@@ -135,13 +155,38 @@ fn main() -> DrawResult {
                         let events = input;
                         for event in &events[..count] {
                             let event = *event;
-                            for action in translate(event, &app, &mut pointer, window.size()) {
+                            for action in
+                                translate(event, &app, &mut pointer, &mut modifiers, window.size())
+                            {
                                 if action == Input::Back && matches!(app.focus(), Focus::Nav(_)) {
                                     exit = true;
                                     break 'drain;
                                 }
+                                // Paste is shell work: read the
+                                // clipboard, feed text to the app.
+                                let action = if action == Input::Paste {
+                                    match system_clipboard.paste() {
+                                        Some(text) => Input::InsertText(text),
+                                        None => {
+                                            app.handle_event(Event::Failed {
+                                                message:
+                                                    "Área de transferência vazia ou indisponível"
+                                                        .to_owned(),
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    action
+                                };
                                 for command in app.handle_input(action) {
-                                    route(command);
+                                    route_command(
+                                        command,
+                                        &system_clipboard,
+                                        &commands,
+                                        &playback_commands,
+                                        &mut app,
+                                    );
                                 }
                             }
                         }
@@ -239,6 +284,57 @@ fn fit_rect([w, h]: [f32; 2], dims: [u32; 2]) -> Rect {
     Rect::new((w - width) / 2., (h - height) / 2., width, height)
 }
 
+/// Route one app command: playback to the engine, clipboard to
+/// the shell clipboard, everything else to the worker. A failed
+/// clipboard write surfaces as status instead of silent loss.
+fn route_command(
+    command: Command,
+    clipboard: &dyn Clipboard,
+    commands: &std::sync::mpsc::Sender<Command>,
+    playback_commands: &std::sync::mpsc::Sender<PlaybackCommand>,
+    app: &mut App,
+) {
+    match command {
+        Command::Playback(command) => {
+            let _ = playback_commands.send(command);
+        }
+        Command::SetClipboard(text) => {
+            if !clipboard.copy(&text) {
+                app.handle_event(Event::Failed {
+                    message: "Não foi possível acessar a área de transferência".to_owned(),
+                });
+            }
+        }
+        other => {
+            let _ = commands.send(other);
+        }
+    }
+}
+
+/// Modifier state tracked from key events (risco reports keys,
+/// not modifier snapshots). Cleared on focus leave / reset so a
+/// stuck Ctrl can never swallow typing.
+#[derive(Debug, Default, Clone, Copy)]
+struct Modifiers {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    meta: bool,
+}
+
+impl Modifiers {
+    fn track(&mut self, key: Key, pressed: bool) -> bool {
+        match key {
+            Key::LEFT_CONTROL | Key::RIGHT_CONTROL => self.ctrl = pressed,
+            Key::LEFT_SHIFT | Key::RIGHT_SHIFT => self.shift = pressed,
+            Key::LEFT_ALT | Key::RIGHT_ALT => self.alt = pressed,
+            Key::LEFT_META | Key::RIGHT_META => self.meta = pressed,
+            _ => return false,
+        }
+        true
+    }
+}
+
 /// Platform event -> app inputs, in order. Keyboard/text map
 /// one-to-one; pointer events go through the [`Pointer`] state
 /// machine against a layout built from the current frame state,
@@ -246,7 +342,49 @@ fn fit_rect([w, h]: [f32; 2], dims: [u32; 2]) -> Rect {
 /// scalars type into fields; Space confirms outside fields and
 /// types inside them (the state decides what Confirm/Text mean
 /// per row, the shell only routes).
-fn translate(event: InputEvent, app: &App, pointer: &mut Pointer, size: [i32; 2]) -> Vec<Input> {
+/// Field text window: first visible char index so the caret stays
+/// on screen in a one-line field. Shared by draw and mouse mapping
+/// so click and caret can never disagree.
+fn field_window(caret: usize, text_chars: usize, max_chars: usize) -> usize {
+    if text_chars <= max_chars {
+        0
+    } else if caret >= max_chars {
+        (caret + 1).saturating_sub(max_chars)
+    } else {
+        0
+    }
+}
+
+/// Char index in a field row for a pointer x, from the same
+/// geometry draw uses (label at rect.x+20, scale-2 advance 12).
+fn field_caret_index(
+    app: &App,
+    layout: Layout,
+    target: Focus,
+    position: [f32; 2],
+) -> Option<usize> {
+    let Focus::Content(index) = target else {
+        return None;
+    };
+    let view = app.field_view(index)?;
+    if view.placeholder {
+        return Some(0);
+    }
+    let rect = layout.row_rect(index)?;
+    let max_chars = (((rect.w - 40.) / 12.).floor() as usize).max(1);
+    let chars = view.display.chars().count();
+    let start = field_window(view.caret, chars, max_chars);
+    let offset = ((position[0] - (rect.x + 20.)) / 12.).round().max(0.) as usize;
+    Some((start + offset).min(chars))
+}
+
+fn translate(
+    event: InputEvent,
+    app: &App,
+    pointer: &mut Pointer,
+    modifiers: &mut Modifiers,
+    size: [i32; 2],
+) -> Vec<Input> {
     let layout = |app: &App| {
         let size = size.map(|n| n as f32);
         if app.screen() == Screen::Playback {
@@ -259,11 +397,26 @@ fn translate(event: InputEvent, app: &App, pointer: &mut Pointer, size: [i32; 2]
     };
     match event {
         InputEvent::PointerEnter { position } | InputEvent::PointerMotion { position } => {
-            pointer.motion(layout(app), position);
-            Vec::new()
+            let layout = layout(app);
+            if let Some(target) = pointer.selecting() {
+                let index = field_caret_index(app, layout, target, position).unwrap_or(0);
+                pointer.drag(layout, position, index)
+            } else {
+                pointer.motion(layout, position);
+                Vec::new()
+            }
         }
         InputEvent::PointerLeave | InputEvent::Reset => {
             pointer.leave();
+            *modifiers = Modifiers::default();
+            Vec::new()
+        }
+        InputEvent::KeyboardLeave => {
+            *modifiers = Modifiers::default();
+            Vec::new()
+        }
+        InputEvent::HeldKey { key } => {
+            modifiers.track(key, true);
             Vec::new()
         }
         InputEvent::PointerButton { button, pressed } => {
@@ -277,10 +430,18 @@ fn translate(event: InputEvent, app: &App, pointer: &mut Pointer, size: [i32; 2]
             // prior motion (touch-style) still records the press
             // against the current hover (none) and activates
             // nothing rather than guessing a target.
-            if pressed {
-                pointer.press(layout(app), button, None)
+            let layout = layout(app);
+            if pressed && button == Button::Primary {
+                if let (Some(target), Some(position)) = (pointer.hover(), pointer.position())
+                    && let Some(index) = field_caret_index(app, layout, target, position)
+                {
+                    return pointer.press_caret(target, index);
+                }
+                pointer.press(layout, button, None)
+            } else if pressed {
+                pointer.press(layout, button, None)
             } else {
-                pointer.release(layout(app), button, None)
+                pointer.release(layout, button, None)
             }
         }
         InputEvent::PointerAxis { axis, value } => {
@@ -290,7 +451,48 @@ fn translate(event: InputEvent, app: &App, pointer: &mut Pointer, size: [i32; 2]
                 Vec::new()
             }
         }
-        InputEvent::Key { key, pressed: true } => {
+        InputEvent::Key { key, pressed } => {
+            if modifiers.track(key, pressed) {
+                return Vec::new();
+            }
+            if !pressed {
+                return Vec::new();
+            }
+            let ctrl = modifiers.ctrl && !modifiers.alt && !modifiers.meta;
+            let shift = modifiers.shift;
+            let editing = app.is_editing();
+            // Clipboard/editing shortcuts win on every screen;
+            // playback keeps its transport keys otherwise.
+            if ctrl {
+                let action = match key {
+                    Key::C => Some(Input::Copy),
+                    Key::X if editing => Some(Input::Cut),
+                    Key::V if editing => Some(Input::Paste),
+                    Key::A if editing => Some(Input::SelectAll),
+                    Key::Z if editing && shift => Some(Input::Redo),
+                    Key::Z if editing => Some(Input::Undo),
+                    Key::Y if editing => Some(Input::Redo),
+                    Key::INSERT => Some(Input::Copy),
+                    Key::LEFT if editing => Some(Input::Caret(CaretMove::WordLeft, shift)),
+                    Key::RIGHT if editing => Some(Input::Caret(CaretMove::WordRight, shift)),
+                    Key::HOME if editing => Some(Input::Caret(CaretMove::Home, shift)),
+                    Key::END if editing => Some(Input::Caret(CaretMove::End, shift)),
+                    Key::BACKSPACE if editing => Some(Input::WordBackspace),
+                    Key::DELETE if editing => Some(Input::WordDelete),
+                    _ => None,
+                };
+                if action.is_some() {
+                    return action.into_iter().collect();
+                }
+                // Other Ctrl combos are not text and not transport.
+                return Vec::new();
+            }
+            if modifiers.alt || modifiers.meta {
+                return Vec::new();
+            }
+            if shift && key == Key::INSERT && editing {
+                return vec![Input::Paste];
+            }
             let action = if app.screen() == Screen::Playback {
                 match key {
                     Key::SPACE | Key::P => Some(Input::TogglePause),
@@ -302,6 +504,20 @@ fn translate(event: InputEvent, app: &App, pointer: &mut Pointer, size: [i32; 2]
                     Key::S => Some(Input::StopPlayback),
                     Key::ENTER => Some(Input::Confirm),
                     Key::ESCAPE => Some(Input::Back),
+                    Key::TAB => Some(Input::Tab(shift)),
+                    _ => None,
+                }
+            } else if editing && shift {
+                match key {
+                    Key::LEFT => Some(Input::Caret(CaretMove::Left, true)),
+                    Key::RIGHT => Some(Input::Caret(CaretMove::Right, true)),
+                    Key::HOME => Some(Input::Caret(CaretMove::Home, true)),
+                    Key::END => Some(Input::Caret(CaretMove::End, true)),
+                    Key::TAB => Some(Input::Tab(true)),
+                    Key::UP => Some(Input::Up),
+                    Key::DOWN => Some(Input::Down),
+                    Key::ENTER => Some(Input::Confirm),
+                    Key::ESCAPE => Some(Input::Back),
                     _ => None,
                 }
             } else {
@@ -309,19 +525,27 @@ fn translate(event: InputEvent, app: &App, pointer: &mut Pointer, size: [i32; 2]
                     Key::UP => Some(Input::Up),
                     Key::DOWN => Some(Input::Down),
                     Key::LEFT => Some(Input::Left),
-                    Key::RIGHT | Key::TAB => Some(Input::Right),
+                    Key::RIGHT => Some(Input::Right),
+                    Key::TAB => Some(Input::Tab(shift)),
+                    Key::HOME if editing => Some(Input::Caret(CaretMove::Home, false)),
+                    Key::END if editing => Some(Input::Caret(CaretMove::End, false)),
                     Key::ENTER => Some(Input::Confirm),
-                    Key::SPACE if !app.is_editing() => Some(Input::Confirm),
+                    Key::SPACE if !editing => Some(Input::Confirm),
                     Key::ESCAPE => Some(Input::Back),
-                    // No caret: Delete removes the last scalar,
-                    // same as Backspace.
-                    Key::BACKSPACE | Key::DELETE => Some(Input::Backspace),
+                    Key::BACKSPACE => Some(Input::Backspace),
+                    Key::DELETE => Some(Input::Delete),
                     _ => None,
                 }
             };
             action.into_iter().collect()
         }
-        InputEvent::Text(ch) if !ch.is_control() && app.screen() != Screen::Playback => {
+        InputEvent::Text(ch)
+            if !ch.is_control()
+                && !modifiers.ctrl
+                && !modifiers.alt
+                && !modifiers.meta
+                && app.screen() != Screen::Playback =>
+        {
             vec![Input::Text(ch)]
         }
         _ => Vec::new(),
@@ -692,18 +916,60 @@ fn draw(
             )?;
             continue;
         }
-        let label_w = draw_line(
-            batch,
-            font,
-            &row.label,
-            x + 20.,
-            rect.y + 11.,
-            2.,
-            label_color,
-            width - 40.,
-        )?;
-        if is_focused && is_field {
-            batch.rect(x + 24. + label_w, rect.y + 11., 3., 18., ACCENT)?;
+        if let Some(view) = app.field_view(offset) {
+            // Field: placeholder muted, selection highlighted,
+            // caret at its real position, text windowed so the
+            // caret never leaves the card.
+            if view.focused {
+                outline_color(batch, rect, 1., ACCENT)?;
+            }
+            let max_chars = (((width - 40.) / 12.).floor() as usize).max(1);
+            let chars = view.display.chars().count();
+            let start = if view.placeholder {
+                0
+            } else {
+                field_window(view.caret, chars, max_chars)
+            };
+            let visible: String = view.display.chars().skip(start).take(max_chars).collect();
+            if let Some((sel_start, sel_end)) = view.selection {
+                let from = sel_start.max(start);
+                let to = sel_end.min(start + max_chars);
+                if from < to {
+                    batch.rect(
+                        x + 18. + (from - start) as f32 * 12.,
+                        rect.y + 8.,
+                        (to - from) as f32 * 12.,
+                        24.,
+                        [32, 92, 80, 255],
+                    )?;
+                }
+            }
+            let field_color = if view.placeholder { MUTED } else { label_color };
+            draw_line(
+                batch,
+                font,
+                &visible,
+                x + 20.,
+                rect.y + 11.,
+                2.,
+                field_color,
+                width - 40.,
+            )?;
+            if view.focused {
+                let caret_x = x + 19. + (view.caret - start) as f32 * 12.;
+                batch.rect(caret_x, rect.y + 10., 3., 20., ACCENT)?;
+            }
+        } else {
+            draw_line(
+                batch,
+                font,
+                &row.label,
+                x + 20.,
+                rect.y + 11.,
+                2.,
+                label_color,
+                width - 40.,
+            )?;
         }
         if !row.detail.is_empty() {
             draw_line(
@@ -1209,6 +1475,7 @@ mod tests {
         let font = BitmapFont::new(&glyphs::GLYPHS, Some('?')).unwrap();
         let mut app = App::new();
         let mut pointer = Pointer::new();
+        let mut modifiers = Modifiers::default();
         let size = [1280, 720];
 
         let mut before = Scene::default();
@@ -1229,7 +1496,7 @@ mod tests {
                 pressed: false,
             },
         ] {
-            for action in translate(event, &app, &mut pointer, size) {
+            for action in translate(event, &app, &mut pointer, &mut modifiers, size) {
                 app.handle_input(action);
             }
         }
@@ -1251,12 +1518,111 @@ mod tests {
             InputEvent::PointerMotion { position },
             &app,
             &mut pointer,
+            &mut modifiers,
             size,
         );
         assert_eq!(app.focus(), Focus::Nav(3));
         draw(&mut hovered, [1280., 720.], font, &app, &pointer).unwrap();
         assert_ne!(after.overlay.vertices(), hovered.overlay.vertices());
         assert_eq!(cursor_shape(&app, &pointer), CursorShape::Pointer);
+    }
+
+    #[test]
+    fn fake_clipboard_paste_copy_cut_through_translate_and_route() {
+        // Headless interaction: exact risco key events in, fake
+        // clipboard as the system boundary, app state out.
+        let mut app = App::new();
+        let mut pointer = Pointer::new();
+        let mut modifiers = Modifiers::default();
+        let size = [1280, 720];
+        let fake = clipboard::FakeClipboard::with_text("https://addons.example.com/manifest.json");
+        let (commands, _worker_rx) = std::sync::mpsc::channel::<Command>();
+        let (playback_commands, _playback_rx) = std::sync::mpsc::channel::<PlaybackCommand>();
+        let drive =
+            |app: &mut App, modifiers: &mut Modifiers, pointer: &mut Pointer, event: InputEvent| {
+                for action in translate(event, app, pointer, modifiers, size) {
+                    let action = if action == Input::Paste {
+                        Input::InsertText(fake.paste().unwrap())
+                    } else {
+                        action
+                    };
+                    for command in app.handle_input(action) {
+                        route_command(command, &fake, &commands, &playback_commands, app);
+                    }
+                }
+            };
+        // Nav: Home -> Biblioteca -> Addons, Right into the field.
+        for key in [Key::DOWN, Key::DOWN, Key::RIGHT] {
+            drive(
+                &mut app,
+                &mut modifiers,
+                &mut pointer,
+                InputEvent::Key { key, pressed: true },
+            );
+        }
+        assert!(app.is_editing());
+        let chord = |key: Key| {
+            [
+                InputEvent::Key {
+                    key: Key::LEFT_CONTROL,
+                    pressed: true,
+                },
+                InputEvent::Key { key, pressed: true },
+                InputEvent::Text('v'),
+                InputEvent::Key {
+                    key: Key::LEFT_CONTROL,
+                    pressed: false,
+                },
+            ]
+        };
+        // Ctrl+V pastes; the Text('v') chord echo is suppressed.
+        for event in chord(Key::V) {
+            drive(&mut app, &mut modifiers, &mut pointer, event);
+        }
+        assert_eq!(
+            app.content_rows()[0].label,
+            "https://addons.example.com/manifest.json"
+        );
+        // Ctrl+A + Ctrl+C copies the whole field to the fake.
+        for event in chord(Key::A).into_iter().chain(chord(Key::C)) {
+            drive(&mut app, &mut modifiers, &mut pointer, event);
+        }
+        assert_eq!(
+            fake.paste().as_deref(),
+            Some("https://addons.example.com/manifest.json")
+        );
+        // Ctrl+X cuts the selection, clipboard keeps the text.
+        for event in chord(Key::X) {
+            drive(&mut app, &mut modifiers, &mut pointer, event);
+        }
+        assert_eq!(app.content_rows()[0].label, "Cole a URL do addon (Ctrl+V)");
+        assert_eq!(
+            fake.paste().as_deref(),
+            Some("https://addons.example.com/manifest.json")
+        );
+        // Focus leave clears modifiers: typing works again.
+        drive(
+            &mut app,
+            &mut modifiers,
+            &mut pointer,
+            InputEvent::Key {
+                key: Key::LEFT_CONTROL,
+                pressed: true,
+            },
+        );
+        drive(
+            &mut app,
+            &mut modifiers,
+            &mut pointer,
+            InputEvent::KeyboardLeave,
+        );
+        drive(
+            &mut app,
+            &mut modifiers,
+            &mut pointer,
+            InputEvent::Text('x'),
+        );
+        assert_eq!(app.content_rows()[0].label, "x");
     }
 
     #[test]

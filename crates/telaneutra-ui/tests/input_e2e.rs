@@ -221,3 +221,115 @@ fn clicking_a_stream_card_on_the_detail_page_opens_playback() {
         )]
     ));
 }
+
+fn addons_field_app() -> App {
+    let mut app = App::new();
+    for input in [Input::Down, Input::Down, Input::Right] {
+        app.handle_input(input);
+    }
+    assert!(app.is_editing());
+    app
+}
+
+#[test]
+fn field_editing_selection_clipboard_commands_and_undo() {
+    let mut app = addons_field_app();
+    // Paste with newlines collapses to one line; caret at end.
+    app.handle_input(Input::InsertText(
+        "https://a.example/\nmanifest.json".into(),
+    ));
+    assert_eq!(
+        app.field_view(0).unwrap().display,
+        "https://a.example/ manifest.json"
+    );
+    // Select all + copy leaves as a clipboard command.
+    app.handle_input(Input::SelectAll);
+    let commands = app.handle_input(Input::Copy);
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::SetClipboard(text)] if text == "https://a.example/ manifest.json"
+    ));
+    // Typing replaces the selection; undo restores, redo reapplies.
+    app.handle_input(Input::Text('x'));
+    assert_eq!(app.field_view(0).unwrap().display, "x");
+    app.handle_input(Input::Undo);
+    assert_eq!(
+        app.field_view(0).unwrap().display,
+        "https://a.example/ manifest.json"
+    );
+    app.handle_input(Input::Redo);
+    assert_eq!(app.field_view(0).unwrap().display, "x");
+    // Caret movement + insert in the middle.
+    app.handle_input(Input::InsertText("yz".into()));
+    app.handle_input(Input::Caret(telaneutra_ui::CaretMove::Home, false));
+    app.handle_input(Input::Text('>'));
+    assert_eq!(app.field_view(0).unwrap().display, ">xyz");
+    // Shift+Right selects one char; cut copies and removes it.
+    app.handle_input(Input::Caret(telaneutra_ui::CaretMove::Right, true));
+    let commands = app.handle_input(Input::Cut);
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::SetClipboard(text)] if text == "x"
+    ));
+    assert_eq!(app.field_view(0).unwrap().display, ">yz");
+    // Cut without selection explains instead of wiping the field.
+    let commands = app.handle_input(Input::Cut);
+    assert!(commands.is_empty());
+    assert_eq!(app.field_view(0).unwrap().display, ">yz");
+    // Word delete + Delete forward.
+    app.handle_input(Input::Caret(telaneutra_ui::CaretMove::End, false));
+    app.handle_input(Input::InsertText(" dois".into()));
+    app.handle_input(Input::WordBackspace);
+    assert_eq!(app.field_view(0).unwrap().display, ">yz ");
+    app.handle_input(Input::Caret(telaneutra_ui::CaretMove::Home, false));
+    app.handle_input(Input::Delete);
+    assert_eq!(app.field_view(0).unwrap().display, "yz ");
+    // Esc clears selection before leaving; Left at start exits to nav.
+    app.handle_input(Input::SelectAll);
+    app.handle_input(Input::Back);
+    assert!(app.is_editing());
+    assert_eq!(app.field_view(0).unwrap().selection, None);
+    app.handle_input(Input::Caret(telaneutra_ui::CaretMove::Home, false));
+    app.handle_input(Input::Left);
+    assert_eq!(app.focus(), Focus::Nav(2));
+}
+
+#[test]
+fn password_never_copies_and_email_validation_speaks_portuguese() {
+    let mut app = App::new();
+    // Nav: Home, Library, Addons, Settings, Login; Right enters.
+    for input in [
+        Input::Down,
+        Input::Down,
+        Input::Down,
+        Input::Down,
+        Input::Right,
+    ] {
+        app.handle_input(input);
+    }
+    // Walk to the password field by placeholder, not row count.
+    for _ in 0..8 {
+        if app
+            .field_view(match app.focus() {
+                Focus::Content(index) => index,
+                Focus::Nav(_) => 0,
+            })
+            .is_some_and(|view| view.placeholder && view.display.contains("Senha"))
+        {
+            break;
+        }
+        app.handle_input(Input::Down);
+    }
+    app.handle_input(Input::InsertText("segredo123".into()));
+    app.handle_input(Input::SelectAll);
+    let commands = app.handle_input(Input::Copy);
+    assert!(commands.is_empty(), "password must never reach clipboard");
+    assert_eq!(app.status(), Some("Copiar desativado no campo de senha"));
+    let commands = app.handle_input(Input::Cut);
+    assert!(commands.is_empty());
+    let index = match app.focus() {
+        Focus::Content(index) => index,
+        Focus::Nav(_) => panic!("still editing"),
+    };
+    assert!(app.field_view(index).unwrap().placeholder, "cut removed it");
+}

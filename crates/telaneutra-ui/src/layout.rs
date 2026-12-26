@@ -305,6 +305,11 @@ pub struct Pointer {
     /// button went down on, until it comes back up.
     pressed: Option<Option<Focus>>,
     wheel: f32,
+    /// Field row being drag-selected, while primary is down.
+    selecting: Option<Focus>,
+    /// Last field press (target, when, click count) for
+    /// double-click word / triple-click select-all.
+    last_press: Option<(Focus, std::time::Instant, u8)>,
 }
 
 impl Pointer {
@@ -341,12 +346,66 @@ impl Pointer {
         self.hover = layout.hit(position);
     }
 
+    /// Field row currently drag-selected, if any.
+    #[must_use]
+    pub const fn selecting(&self) -> Option<Focus> {
+        self.selecting
+    }
+
     /// Leave / input reset: forget everything, cancel any press.
     pub fn leave(&mut self) {
         self.position = None;
         self.hover = None;
         self.pressed = None;
         self.wheel = 0.;
+        self.selecting = None;
+        self.last_press = None;
+    }
+
+    /// Primary press on a text field at a char index: place the
+    /// caret and start drag-selection; a second press within
+    /// 450 ms selects the word, a third selects all.
+    pub fn press_caret(&mut self, target: Focus, index: usize) -> Vec<Input> {
+        self.hover = Some(target);
+        self.pressed = Some(Some(target));
+        self.selecting = Some(target);
+        let now = std::time::Instant::now();
+        let count = match self.last_press {
+            Some((last, when, count))
+                if last == target && now.duration_since(when).as_millis() < 450 =>
+            {
+                count % 3 + 1
+            }
+            _ => 1,
+        };
+        self.last_press = Some((target, now, count));
+        match count {
+            2 => vec![Input::SelectWord {
+                focus: target,
+                index,
+            }],
+            3 => vec![Input::FocusOn(target), Input::SelectAll],
+            _ => vec![Input::PlaceCaret {
+                focus: target,
+                index,
+                extend: false,
+            }],
+        }
+    }
+
+    /// Motion while drag-selecting a field: extend the selection
+    /// to the char index under the pointer (shell-computed from
+    /// the field's text metrics, valid even outside the row).
+    pub fn drag(&mut self, layout: Layout, position: [f32; 2], index: usize) -> Vec<Input> {
+        self.motion(layout, position);
+        match self.selecting {
+            Some(target) => vec![Input::PlaceCaret {
+                focus: target,
+                index,
+                extend: true,
+            }],
+            None => Vec::new(),
+        }
     }
 
     /// Button press. Primary focuses the target immediately;
@@ -368,6 +427,7 @@ impl Pointer {
             }
             Button::Secondary => {
                 self.pressed = None;
+                self.selecting = None;
                 vec![Input::Back]
             }
             Button::Other => Vec::new(),
@@ -389,6 +449,7 @@ impl Pointer {
         if button != Button::Primary {
             return Vec::new();
         }
+        self.selecting = None;
         let Some(down) = self.pressed.take() else {
             return Vec::new();
         };
