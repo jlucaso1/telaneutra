@@ -1,237 +1,229 @@
-# TTFF benchmark: resultados (rqbit vs libtorrent vs sequencial)
+# TTFF benchmark: results (rqbit vs libtorrent vs sequential)
 
-Execução de 2026-12-26 sobre `docs/ttff-benchmark.md`. Harness em
-`crates/telaneutra-torrent/examples/ttff_bench.rs`; o braço
-libtorrent roda um binário externo pré-compilado (`--lt-bin`, mesmo
-contrato JSON) — nenhum fonte C++ vive neste repo, que é 100% Rust.
-Números reais de swarm local legal; nada de swarm público.
-Limitações declaradas no fim — ler antes de decidir.
+Run of 2026-12-26 over `docs/ttff-benchmark.md`. Harness in
+`crates/telaneutra-torrent/examples/ttff_bench.rs`; the libtorrent
+arm runs a precompiled external binary (`--lt-bin`, same JSON
+contract) — no C++ source lives in this repo, which is 100% Rust.
+Real numbers from a legal local swarm; no public swarm.
+Limitations declared at the end — read before deciding.
 
-## TL;DR / decisão fundamentada
+## TL;DR / grounded decision
 
-- **Não trocar de engine com base nestes dados.** No cenário com
-  banda moldada (o que diferencia), o adapter rqbit atual teve o
-  melhor TTFF p50 (3,67 s) contra sequencial puro (5,47 s),
-  libtorrent-deadline como configurado (7,70 s) e
-  libtorrent-sequencial (22,39 s — tail só no fim do download).
-- O libtorrent ganhou em throughput bruto loopback (540–560 Mbps
-  p50 vs 262 do adapter, 370 do sequencial; build debug do lado
-  Rust, ver limitações) e em seek moldado (6,10/5,80 s vs
-  8,39/6,15 s do adapter). Isso não compensa, hoje, +4,73 MB de
-  `.so` C++ (`libtorrent-rasterbar.so.2.0.10` = 4.733.552 B),
-  FFI/build multiplataforma e uma segunda engine para manter.
-- O problema mensurável do adapter não é TTFF, é **diluição**:
-  ele pega head+tail rápido (demux p50 0,90 s moldado) mas os
-  chunks seguintes disputam banda com tail/lookahead/background
-  sequencial — stall simulado p50 3,73 s e seek50+2 s de 8,39 s
-  (o download sequencial de base continua do início; o seek
-  espera a fronteira sequencial chegar perto do alvo).
-  Prioridade de correção: janela/anchors do adapter e
-  cancelamento real no seek, não troca de engine.
-- O braço libtorrent-deadline **não prova** que libtorrent é pior
-  para streaming em geral: prova que `set_piece_deadline` sozinho,
-  aplicado após a metadata contra seeders com upload capado, não
-  preemptou a fila de pedidos de fundo nesta configuração
-  (peça 0 só aos ~3,8 s p50, com ~3,5 MB já baixados — debug
-  `TTFF_LT_DEBUG=1`). Tuning de `request_queue_time`/
-  `max_out_request_queue`/prioridades é experimento futuro
-  antes de qualquer decisão definitiva de engine.
+- **Do not switch engines based on this data.** In the shaped-
+  bandwidth scenario (the one that differentiates), the current rqbit
+  adapter had the best TTFF p50 (3.67 s) against pure sequential
+  (5.47 s), libtorrent-deadline as configured (7.70 s) and
+  libtorrent-sequential (22.39 s — tail only at the end of the
+  download).
+- libtorrent won on raw loopback throughput (540–560 Mbps p50 vs 262
+  for the adapter, 370 for sequential; debug build on the Rust side,
+  see limitations) and on shaped seek (6.10/5.80 s vs 8.39/6.15 s for
+  the adapter). That does not offset, today, +4.73 MB of C++ `.so`
+  (`libtorrent-rasterbar.so.2.0.10` = 4,733,552 B), multiplatform
+  FFI/build and a second engine to maintain.
+- The adapter's measurable problem is not TTFF, it is **dilution**:
+  it gets head+tail fast (demux p50 0.90 s shaped) but the following
+  chunks compete for bandwidth with tail/lookahead/sequential
+  background — simulated stall p50 3.73 s and seek50+2 s of 8.39 s
+  (the underlying sequential download continues from the start; the
+  seek waits for the sequential frontier to get near the target).
+  Fix priority: the adapter's window/anchors and real cancellation on
+  seek, not an engine switch.
+- The libtorrent-deadline arm **does not prove** that libtorrent is
+  worse for streaming in general: it proves that `set_piece_deadline`
+  alone, applied after the metadata against upload-capped seeders, did
+  not preempt the background request queue in this configuration
+  (piece 0 only at ~3.8 s p50, with ~3.5 MB already downloaded — debug
+  `TTFF_LT_DEBUG=1`). Tuning `request_queue_time`/
+  `max_out_request_queue`/priorities is a future experiment before any
+  definitive engine decision.
 
-## Custo de dependência / binário (pedido explícito)
+## Dependency / binary cost (explicit request)
 
-- **Zero dependências novas.** O harness é um `[[example]]` de
-  `telaneutra-torrent` com `required-features = ["librqbit"]`, reusando
-  só o que a crate já tinha opcional: `librqbit 9.1`
-  (`default-features = false`, feature `rust-tls`) e `tokio`.
-  `Cargo.toml` do workspace e das outras crates intocados;
-  `telaneutra-ui` nem depende de `telaneutra-torrent` ainda.
-- App (`telaneutra`, release, Forge): **4.859.896 B** com o
-  harness presente na árvore — ele não entra no binário do app
-  (example só compila sob demanda) e
-  `forge test -p telaneutra-torrent --no-default-features` passa sem
-  compilar o harness nem a stack de rede.
-- Harness Rust debug: 100.933.848 B em disco (debuginfo;
-  `.text` 25.759.998 B). Cliente libtorrent: 50.864 B +
-  `.so` de 4.733.552 B linkado dinamicamente. Nenhum dos dois é
-  distribuído com o app.
-- Compilação: Forge. Primeira build debug do example neste
-  worktree: 8m58s sob contenção forte da VM (load >10, outras
-  frentes; 196 units do store, 877,6 s de rustc pulados).
-  Incremental do example: ~5–27 s. `telaneutra-ui --release`: 1m42s
-  (39 units do store). g++ do cliente libtorrent: ~6–32 s.
+- **Zero new dependencies.** The harness is a `[[example]]` of
+  `telaneutra-torrent` with `required-features = ["librqbit"]`, reusing
+  only what the crate already had as optional: `librqbit 9.1`
+  (`default-features = false`, feature `rust-tls`) and `tokio`.
+  The workspace `Cargo.toml` and those of the other crates untouched;
+  `telaneutra-ui` does not even depend on `telaneutra-torrent` yet.
+- App (`telaneutra`, release, Forge): **4,859,896 B** with the harness
+  present in the tree — it does not enter the app binary (an example
+  only compiles on demand) and
+  `forge test -p telaneutra-torrent --no-default-features` passes
+  without compiling the harness or the network stack.
+- Rust debug harness: 100,933,848 B on disk (debuginfo;
+  `.text` 25,759,998 B). libtorrent client: 50,864 B + a 4,733,552 B
+  `.so` linked dynamically. Neither is distributed with the app.
+- Compilation: Forge. First debug build of the example in this
+  worktree: 8m58s under strong VM contention (load >10, other fronts;
+  196 units from the store, 877.6 s of rustc skipped). Incremental
+  example build: ~5–27 s. `telaneutra-ui --release`: 1m42s (39 units
+  from the store). g++ for the libtorrent client: ~6–32 s.
 
-## Método
+## Method
 
-- Mídia sintética legal gerada pelo harness: ffmpeg 9.1,
-  `testsrc2` 1280x720@30 + ruído, x264 ultrafast, MKV 40 s,
-  25.411.676 B (5,08 Mbps reais), piece length 256 KiB
-  (97 peças), info-hash
-  `6844becd7c4e3dc0314e285f59e9d898708af81c`.
-- Swarm: 2 seeders librqbit locais (mesmo arquivo, hardlink),
-  tracker HTTP local do próprio harness (BEP 3, compact peers,
-  intervalo 5 s). **Tracker UDP/DHT impossíveis nesta VM:**
-  `sendto` UDP retorna EPERM (verificado com python e com o
-  silêncio total do tracker UDP); TCP loopback funciona.
-  DHT/LSD/UPnP/uTP desligados nos seeders, no cliente sequencial
-  e no libtorrent (TCP only). O adapter rqbit roda **como está**
-  (defaults da `RqbitSession`: DHT/LSD ligados, mas UDP bloqueado
-  os neutraliza; descoberta efetiva foi o tracker HTTP do magnet).
-- Cenários: `loopback` (upload dos seeders sem teto, n=5/braço) e
-  `shaped-7.5mbps` (cada seeder capado a 468.750 B/s de upload
-  via `LimitsConfig`, total 7,5 Mbps = 1,5× o bitrate da mídia,
-  n=8/braço). Ordem dos braços rotacionada por repetição.
-  Cliente frio a cada run (diretório novo), seeders quentes.
-- Braços, mesma carga de player virtual:
-  1. `rqbit` — adapter atual (`RqbitSession` + `SparseReader` +
-     picker, zonas viram anchor streams).
-  2. `seq` — baseline sequencial: librqbit direto, um stream,
-     leituras sequenciais, sem picker/anchors (o probe head/tail
-     é do player, igual para todos).
-  3. `lt-deadline` — libtorrent-rasterbar 2.0.10, sequencial
-     desligado, `set_piece_deadline` escalonado na janela
-     (peça i devida em i×tempo-de-peça a 5 Mbps), tail devida em
-     500 ms, deadlines refeitos a cada seek.
-  4. `lt-seq` — libtorrent `sequential_download` + prioridade
-     máxima nas peças first/last após a metadata.
-- Player virtual: metadata (magnet, BEP 9) → probe head 256 KiB
-  → probe tail 64 KiB → 8 chunks de 1 s de mídia lidos o mais
-  rápido que a engine entrega (timestamps de chegada) → seek
-  50% (+4 chunks) → seek 90% (+3 chunks).
-  - `metadata` = add até metadata+seleção (adapter) / metadata
-    pronta (demais).
-  - `head` = primeira peça do head verificada e legível.
-  - `demux` = head+tail presentes e EBML+Cluster no head
-    (proxy de demuxável; não é decode real).
-  - `TTFF` = max(demux, chegada do 2º chunk) = 2 s de mídia
-    bufferizados e demux pronto.
-  - `seek+2s` = comando de seek até 2 chunks do novo ponto.
-  - `stall` = simulação offline a 1× a partir das chegadas
-    (start com 2 chunks; chunk atrasado = stall até chegar,
-    relógio desliza). Não é reprodução em tempo real.
-  - `throughput` = bytes verificados do arquivo ÷ tempo total
-    do run (inclui background; no moldado satura no teto).
-- Ambiente: Linux x86_64 (kernel 7.0.0-58), 4 vCPU visíveis
-  (cota compartilhada ~1,5 CPU), 8 GiB RAM, Forge v0.2.4,
-  nightly-2026-11-13, g++ 13.3. Harness Rust em **debug**
-  (deps release frias + contenção); libtorrent é o `.so`
-  otimizado da distro. Loopback throughput do lado Rust está
-  subestimado por isso; o cenário moldado é limitado por rede,
-  não por CPU.
-- libtorrent não estava instalado e **não foi instalado no
-  sistema**: `apt-get download` (sem sudo) de
-  `libtorrent-rasterbar-dev`/`libtorrent-rasterbar2.0t64`
-  2.0.10-1.1build2 + `libboost1.83-dev` + `libssl-dev`,
-  extraídos com `dpkg-deb -x` num prefixo local; o cliente
-  libtorrent foi compilado contra esse prefixo com rpath, fora
-  deste repo. Sem `--lt-bin`, os braços `lt-*` são pulados e
-  declarados, nunca simulados.
+- Legal synthetic media generated by the harness: ffmpeg 9.1,
+  `testsrc2` 1280x720@30 + noise, x264 ultrafast, 40 s MKV,
+  25,411,676 B (5.08 Mbps actual), piece length 256 KiB (97 pieces),
+  info-hash `6844becd7c4e3dc0314e285f59e9d898708af81c`.
+- Swarm: 2 local librqbit seeders (same file, hardlink), the harness's
+  own local HTTP tracker (BEP 3, compact peers, 5 s interval). **UDP
+  tracker/DHT impossible in this VM:** UDP `sendto` returns EPERM
+  (verified with python and with the UDP tracker's total silence); TCP
+  loopback works. DHT/LSD/UPnP/uTP off on the seeders, on the sequential
+  client and on libtorrent (TCP only). The rqbit adapter runs **as is**
+  (`RqbitSession` defaults: DHT/LSD on, but blocked UDP neutralizes
+  them; effective discovery was the magnet's HTTP tracker).
+- Scenarios: `loopback` (seeders' upload uncapped, n=5/arm) and
+  `shaped-7.5mbps` (each seeder capped at 468,750 B/s upload via
+  `LimitsConfig`, total 7.5 Mbps = 1.5× the media bitrate, n=8/arm).
+  Arm order rotated per repetition. Cold client on every run (new
+  directory), warm seeders.
+- Arms, same virtual-player load:
+  1. `rqbit` — current adapter (`RqbitSession` + `SparseReader` +
+     picker, zones become anchor streams).
+  2. `seq` — sequential baseline: librqbit directly, one stream,
+     sequential reads, no picker/anchors (the head/tail probe is the
+     player's, the same for everyone).
+  3. `lt-deadline` — libtorrent-rasterbar 2.0.10, sequential off,
+     staggered `set_piece_deadline` on the window (piece i due at
+     i×piece-time at 5 Mbps), tail due in 500 ms, deadlines redone on
+     each seek.
+  4. `lt-seq` — libtorrent `sequential_download` + maximum priority on
+     the first/last pieces after the metadata.
+- Virtual player: metadata (magnet, BEP 9) → probe head 256 KiB →
+  probe tail 64 KiB → 8 chunks of 1 s of media read as fast as the
+  engine delivers (arrival timestamps) → seek 50% (+4 chunks) → seek
+  90% (+3 chunks).
+  - `metadata` = add until metadata+selection (adapter) / metadata
+    ready (others).
+  - `head` = first head piece verified and readable.
+  - `demux` = head+tail present and EBML+Cluster in the head (demuxable
+    proxy; it is not real decode).
+  - `TTFF` = max(demux, arrival of the 2nd chunk) = 2 s of media
+    buffered and demux ready.
+  - `seek+2s` = seek command until 2 chunks from the new point.
+  - `stall` = offline simulation at 1× from the arrivals (start with
+    2 chunks; late chunk = stall until it arrives, clock slides). It is
+    not real-time playback.
+  - `throughput` = verified file bytes ÷ total run time (includes
+    background; in the shaped scenario it saturates at the ceiling).
+- Environment: Linux x86_64 (kernel 7.0.0-58), 4 visible vCPU (shared
+  quota ~1.5 CPU), 8 GiB RAM, Forge v0.2.4, nightly-2026-11-13,
+  g++ 13.3. Rust harness in **debug** (cold release deps + contention);
+  libtorrent is the distro's optimized `.so`. Rust-side loopback
+  throughput is underestimated because of this; the shaped scenario is
+  network-limited, not CPU-limited.
+- libtorrent was not installed and **was not installed on the system**:
+  `apt-get download` (no sudo) of `libtorrent-rasterbar-dev`/
+  `libtorrent-rasterbar2.0t64` 2.0.10-1.1build2 + `libboost1.83-dev` +
+  `libssl-dev`, extracted with `dpkg-deb -x` into a local prefix; the
+  libtorrent client was compiled against that prefix with rpath,
+  outside this repo. Without `--lt-bin`, the `lt-*` arms are skipped
+  and declared, never simulated.
 
-## Números (p50 / p95)
+## Numbers (p50 / p95)
 
-### Loopback sem teto (n=5 por braço)
+### Uncapped loopback (n=5 per arm)
 
-| braço | metadata | head | demux | TTFF | seek50+2s | seek90+2s | stall | throughput |
+| arm | metadata | head | demux | TTFF | seek50+2s | seek90+2s | stall | throughput |
 |---|---|---|---|---|---|---|---|---|
 | rqbit | 86/190 ms | 164/299 ms | 218/391 ms | 297/395 ms | 169/217 ms | 110/116 ms | 0/0 ms | 262/403 Mbps |
 | seq | 61/169 ms | 118/286 ms | 180/405 ms | 197/475 ms | 116/201 ms | 115/221 ms | 0/0 ms | 370/463 Mbps |
 | lt-deadline | 85/100 ms | 120/365 ms | 302/416 ms | 368/426 ms | 5/52 ms | 4/65 ms | 0/0 ms | 540/1023 Mbps |
 | lt-seq | 93/187 ms | 155/232 ms | 199/504 ms | 289/584 ms | 2/98 ms | 1/10 ms | 0/0 ms | 560/811 Mbps |
 
-Loopback é piso de latência, não decisão: todo mundo baixa o
-arquivo quase inteiro antes do seek (seek ≈ 0 no libtorrent).
+Loopback is a latency floor, not a decision: everyone downloads almost
+the whole file before the seek (seek ≈ 0 in libtorrent).
 
-### Moldado 7,5 Mbps total, mídia 5,08 Mbps (n=8 por braço)
+### Shaped 7.5 Mbps total, 5.08 Mbps media (n=8 per arm)
 
-| braço | metadata | head | demux | TTFF | seek50+2s | seek90+2s | stall | throughput |
+| arm | metadata | head | demux | TTFF | seek50+2s | seek90+2s | stall | throughput |
 |---|---|---|---|---|---|---|---|---|
-| rqbit | 198/568 ms | 392/903 ms | 904/3928 ms | **3674/4180 ms** | 8391/8407 ms | 6150/6701 ms | 3725/5387 ms | 7,4/7,6 Mbps |
-| seq | 171/295 ms | 399/573 ms | 5465/6082 ms | 5469/6084 ms | 7824/8392 ms | 6736/6793 ms | **0/0 ms** | 7,6/7,6 Mbps |
-| lt-deadline | 109/372 ms | 3792/5336 ms | 5790/7402 ms | 7701/9269 ms | **6101/7810 ms** | **5801/6800 ms** | 603/2902 ms | 7,0/7,3 Mbps |
-| lt-seq | 205/400 ms | 300/26983 ms | 19564/26983 ms | 22386/26990 ms | 6/2202 ms | 4/9 ms | 0/12589 ms | 7,5/7,6 Mbps |
+| rqbit | 198/568 ms | 392/903 ms | 904/3928 ms | **3674/4180 ms** | 8391/8407 ms | 6150/6701 ms | 3725/5387 ms | 7.4/7.6 Mbps |
+| seq | 171/295 ms | 399/573 ms | 5465/6082 ms | 5469/6084 ms | 7824/8392 ms | 6736/6793 ms | **0/0 ms** | 7.6/7.6 Mbps |
+| lt-deadline | 109/372 ms | 3792/5336 ms | 5790/7402 ms | 7701/9269 ms | **6101/7810 ms** | **5801/6800 ms** | 603/2902 ms | 7.0/7.3 Mbps |
+| lt-seq | 205/400 ms | 300/26983 ms | 19564/26983 ms | 22386/26990 ms | 6/2202 ms | 4/9 ms | 0/12589 ms | 7.5/7.6 Mbps |
 
-Leitura:
+Reading:
 
-- Adapter vence TTFF moldado porque os anchors trazem o tail
-  cedo (demux p50 0,90 s vs 5,46 s do sequencial, que só pega o
-  tail quando a fronteira sequencial chega lá). Mas paga depois:
-  stall p50 3,73 s (começa cedo e a janela dilui a banda de
-  1,5×) e os piores seeks. O sequencial começa tarde e nunca
-  trava nesta carga — TTFF e stall são o mesmo orçamento.
-- `lt-seq`: prioridade first/last aplicada após a metadata não
-  resgatou o tail (demux p50 19,56 s; num run até o head só veio
-  aos 26,98 s). Sequencial puro é incompatível com probe
-  head/tail, como o doc de desenho previa.
-- `lt-deadline`: seeks moldados melhores, TTFF/head piores pelo
-  burst de fundo pré-política (acima). Throughput um pouco
-  abaixo do teto (7,0 vs 7,5 Mbps) sugere redundância de
-  deadline/duplicação ou ramp mais lento — não medido em bytes
-  redundantes nesta rodada.
+- The adapter wins shaped TTFF because the anchors bring the tail early
+  (demux p50 0.90 s vs 5.46 s for sequential, which only gets the tail
+  when the sequential frontier reaches it). But it pays afterwards:
+  stall p50 3.73 s (starts early and the window dilutes the 1.5×
+  bandwidth) and the worst seeks. Sequential starts late and never
+  stalls under this load — TTFF and stall are the same budget.
+- `lt-seq`: first/last priority applied after the metadata did not
+  rescue the tail (demux p50 19.56 s; in one run even the head only came
+  at 26.98 s). Pure sequential is incompatible with head/tail probing,
+  as the design doc predicted.
+- `lt-deadline`: better shaped seeks, worse TTFF/head due to the
+  pre-policy background burst (above). Throughput a little below the
+  ceiling (7.0 vs 7.5 Mbps) suggests deadline/duplication redundancy or
+  a slower ramp — not measured in redundant bytes in this round.
 
-## Achados colaterais (verificados no harness)
+## Collateral findings (verified in the harness)
 
-1. **librqbit anuncia porta 4240** ao tracker se
-   `ListenerOptions.announce_port` não for setado, mesmo com
-   `listen_addr` fixo (fallback em `session.rs`). Seeders do
-   harness só ficaram alcançáveis depois de setar
-   `announce_port`. O adapter atual não seta listen/announce:
-   em swarm real ele anuncia uma porta onde não escuta —
-   alcançabilidade de entrada comprometida. Corrigir no adapter.
-2. **UDP bloqueado nesta VM** (EPERM em `sendto`): tracker UDP,
-   DHT, LSD e µTP não são testáveis aqui. Qualquer número de
-   descoberta DHT/PEX/µTP precisa de outro ambiente.
-3. Libtorrent pausado não busca metadata (verificado): aplicar
-   política antes do download exige outro caminho
-   (prioridades via `add_torrent_params` com contagem de peças
-   conhecida, ou aceitar o burst inicial).
-4. `dont_download` no fundo do libtorrent quebra o seek: os
-   peers desconectam quando a janela completa e não voltam
-   (peers=0 por 30 s+ no debug). Fundo precisa ficar baixável
-   ou o seek precisa de `force_reannounce`.
-5. Ao sair, o processo do adapter imprime panic de shutdown do
-   tokio (`A Tokio 1.x context was found, but it is being
-   shutdown`) depois de entregar o resultado — drop do runtime
-   do adapter merece olhar, fora do escopo deste bench.
-6. `Cargo.lock` da main está defasado (`telaneutra-player` ausente);
-   qualquer build o reescreve. Não incluído neste trabalho.
+1. **librqbit announces port 4240** to the tracker if
+   `ListenerOptions.announce_port` is not set, even with a fixed
+   `listen_addr` (fallback in `session.rs`). The harness seeders only
+   became reachable after setting `announce_port`. The current adapter
+   does not set listen/announce: in a real swarm it announces a port
+   where it does not listen — inbound reachability compromised. Fix in
+   the adapter.
+2. **UDP blocked in this VM** (EPERM on `sendto`): UDP tracker, DHT, LSD
+   and µTP are not testable here. Any DHT/PEX/µTP discovery number needs
+   another environment.
+3. Paused libtorrent does not fetch metadata (verified): applying policy
+   before the download requires another path (priorities via
+   `add_torrent_params` with a known piece count, or accepting the
+   initial burst).
+4. `dont_download` on libtorrent's background breaks seek: the peers
+   disconnect when the window completes and do not come back (peers=0
+   for 30 s+ in the debug). Background must stay downloadable or the
+   seek needs `force_reannounce`.
+5. On exit, the adapter process prints a tokio shutdown panic (`A Tokio
+   1.x context was found, but it is being shutdown`) after delivering
+   the result — the adapter runtime's drop deserves a look, out of scope
+   for this bench.
+6. main's `Cargo.lock` is stale (`telaneutra-player` absent); any build
+   rewrites it. Not included in this work.
 
-## Limitações / o que não foi provado
+## Limitations / what was not proven
 
-- 2 seeders no mesmo host, sem RTT/perda/churn/choke, sem NAT,
-  sem peers parciais ou head raro: picker sob diversidade real
-  de swarm não foi medido. Matriz completa em
-  `docs/ttff-benchmark.md` §8.4 (netem, peça 1/4 MiB, pack
-  multi-arquivo, descoberta fria) continua pendente.
-- Player virtual sem decode: demux é proxy EBML/Cluster, stall é
-  simulação offline, leitura adiantada o mais rápido possível
-  muda a janela em relação a um player real a 1×.
-- Build debug do lado Rust vs `.so` otimizado do libtorrent;
-  contenção de CPU da VM (outras frentes) infla caudas —
-  p95 aqui é ordem de grandeza, não gate.
-- Um único tamanho de peça (256 KiB), um bitrate, um arquivo.
-  Peça de 4 MiB muda o TTFF mínimo físico e pode inverter
-  conclusões de janela.
-- libtorrent só foi testado numa configuração de deadline;
-  tuning sério dele (fila de pedidos, prioridades desde o add,
-  `suggest_mode`) pode mudar o braço. Decisão de engine
-  definitiva exige essa rodada + swarm com RTT.
+- 2 seeders on the same host, no RTT/loss/churn/choke, no NAT, no
+  partial peers or rare head: picker under real swarm diversity was not
+  measured. The full matrix in `docs/ttff-benchmark.md` §8.4 (netem,
+  1/4 MiB piece, multi-file pack, cold discovery) remains pending.
+- Virtual player without decode: demux is an EBML/Cluster proxy, stall
+  is an offline simulation, reading ahead as fast as possible changes
+  the window relative to a real player at 1×.
+- Debug build on the Rust side vs libtorrent's optimized `.so`; VM CPU
+  contention (other fronts) inflates tails — p95 here is order of
+  magnitude, not a gate.
+- A single piece size (256 KiB), one bitrate, one file. A 4 MiB piece
+  changes the physical minimum TTFF and can invert window conclusions.
+- libtorrent was only tested in one deadline configuration; serious
+  tuning of it (request queue, priorities from the add, `suggest_mode`)
+  can change the arm. A definitive engine decision requires that round
+  + a swarm with RTT.
 
-## Rebench pós-diluição + zero-copy lease (2026-12-26)
+## Rebench after dilution fix + zero-copy lease (2026-12-26)
 
-Depois das correções de diluição (background gated até a janela de
-deadline estar have; adapter stream-only `only_files = []` com no
-máximo dois anchors — crítico mais cedo + tail — e um stream
-keepalive estacionado no EOF para o torrent não parecer finished e
-desconectar seeders) e do lease zero-copy (fence-gated release,
-`FramePool::adopt`, reuso de buffer). Mesmo harness, build debug,
-mídia regenerada nos mesmos parâmetros (25,4 MB, peça 256 KiB;
-info-hash difere da rodada anterior). VM sob contenção maior que a
-rodada original (load 9–23, outras frentes): caudas são ordem de
-grandeza. Braços libtorrent não rerodados; `seq` rerodado como
-controle na primeira leva.
+After the dilution fixes (background gated until the deadline window is
+have; stream-only adapter `only_files = []` with at most two anchors —
+earliest critical + tail — and a keepalive stream parked at EOF so the
+torrent does not look finished and disconnect seeders) and the zero-copy
+lease (fence-gated release, `FramePool::adopt`, buffer reuse). Same
+harness, debug build, media regenerated with the same parameters
+(25.4 MB, 256 KiB piece; info-hash differs from the previous round). VM
+under greater contention than the original round (load 9–23, other
+fronts): tails are order of magnitude. libtorrent arms not rerun; `seq`
+rerun as a control in the first batch.
 
-### Moldado 7,5 Mbps — rqbit antes → depois (n=8)
+### Shaped 7.5 Mbps — rqbit before → after (n=8)
 
-| métrica | antes p50/p95 | depois p50/p95 |
+| metric | before p50/p95 | after p50/p95 |
 |---|---|---|
 | metadata | 198/568 ms | 373/578 ms |
 | head | 392/903 ms | 761/1178 ms |
@@ -240,90 +232,89 @@ controle na primeira leva.
 | seek50+2s | 8391/8407 ms | 11181/15525 ms |
 | seek90+2s | 6150/6701 ms | 7280/10143 ms |
 | stall | 3725/5387 ms | **685/4496 ms** |
-| throughput | 7,4/7,6 Mbps | 7,5/7,6 Mbps |
+| throughput | 7.4/7.6 Mbps | 7.5/7.6 Mbps |
 
-Controle `seq` na mesma leva (n=8, primeira rodada): TTFF p50
-~5,06 s, seek50+2s ~7,87 s, seek90+2s ~7,20 s, stall 0 — igual à
-rodada original, então o cenário não mudou; metadata/head do
-adapter piores são contenção de CPU do build debug, não rede
-(throughput segue no teto).
+`seq` control in the same batch (n=8, first round): TTFF p50 ~5.06 s,
+seek50+2s ~7.87 s, seek90+2s ~7.20 s, stall 0 — the same as the
+original round, so the scenario did not change; the adapter's worse
+metadata/head are debug-build CPU contention, not network (throughput
+stays at the ceiling).
 
-Leitura honesta:
+Honest reading:
 
-- **TTFF −28% e stall p50 −82%**: a diluição que roubava banda da
-  janela crítica caiu; o adapter começa antes e trava muito menos.
-- **Seek piorou** (seek50 p50 +33%): a fila de pedidos já emitida
-  aos peers antes do seek drena na taxa moldada (468.750 B/s por
-  seeder) antes das peças do novo ponto, e a API pública do
-  librqbit não cancela pedidos em voo nem expõe deadline por peça.
-  O adapter baixa o arquivo quase inteiro até o fim do run
-  (progresso p50 = arquivo completo) porque a janela de lookahead
-  (60 s) cobre um arquivo de 40 s e cada anchor enfileira 32 MiB.
-  Próximo passo é cancelamento real no seek / janela menor, não
-  mais anchors.
-- **1 timeout em 13 runs shaped**: na primeira leva, o rep 5 do
-  rqbit abortou (`piece 56 did not arrive in time`, peça da região
-  do seek50) sob load ~20; a segunda leva (n=8) completou sem
-  timeout. Não reproduzido, não explicado — registrar como
-  resíduo, não como verde.
+- **TTFF −28% and stall p50 −82%**: the dilution that stole bandwidth
+  from the critical window fell; the adapter starts earlier and stalls
+  much less.
+- **Seek got worse** (seek50 p50 +33%): the request queue already issued
+  to the peers before the seek drains at the shaped rate (468,750 B/s
+  per seeder) before the new point's pieces, and librqbit's public API
+  does not cancel in-flight requests nor expose a per-piece deadline.
+  The adapter downloads almost the whole file by the end of the run
+  (p50 progress = complete file) because the lookahead window (60 s)
+  covers a 40 s file and each anchor enqueues 32 MiB. The next step is
+  real cancellation on seek / a smaller window, not more anchors.
+- **1 timeout in 13 shaped runs**: in the first batch, rqbit rep 5
+  aborted (`piece 56 did not arrive in time`, a piece from the seek50
+  region) under load ~20; the second batch (n=8) completed without a
+  timeout. Not reproduced, not explained — record as residue, not as
+  green.
 
-Loopback (n=3, só sanidade): rqbit TTFF p50 718 ms, stall 0,
-throughput p50 ~89 Mbps (debug, contenção) vs 262 Mbps da rodada
-original — piso de latência sem valor de decisão, como antes.
+Loopback (n=3, sanity only): rqbit TTFF p50 718 ms, stall 0, throughput
+p50 ~89 Mbps (debug, contention) vs 262 Mbps in the original round — a
+latency floor with no decision value, as before.
 
-### Lease zero-copy (micro-bench)
+### Zero-copy lease (micro-bench)
 
 `crates/telaneutra-video/examples/lease_bench.rs`, release, NV12
-1920×1080 (3.110.400 B/frame), 600 frames, std only, zero deps
-novas. Contadores do pool são a prova; wall-clock nesta VM
-contended variou ±50% entre rodadas, valores abaixo são faixas de
-3 rodadas:
+1920×1080 (3,110,400 B/frame), 600 frames, std only, zero new deps. The
+pool counters are the proof; wall-clock in this contended VM varied
+±50% between rounds, the values below are ranges from 3 rounds:
 
-| caminho | ns/frame | bytes copiados | alocações do pool |
+| path | ns/frame | copied bytes | pool allocations |
 |---|---|---|---|
-| acquire + cópia (antigo) | 1,29–2,18 ms | 3.110.400 | 1 (reuso 599) |
-| adopt (zero-copy atual) | 2,00–2,20 ms | **0** | **0** (adopted 600) |
-| acquire in-place (decoder escreve no pool) | 0,34–0,95 ms | 0 | 1 (reuso 599) |
+| acquire + copy (old) | 1.29–2.18 ms | 3,110,400 | 1 (reuse 599) |
+| adopt (current zero-copy) | 2.00–2.20 ms | **0** | **0** (adopted 600) |
+| in-place acquire (decoder writes into the pool) | 0.34–0.95 ms | 0 | 1 (reuse 599) |
 
-Adopt elimina a cópia de frame inteiro (`frame_bytes_copied = 0`
-no player, assertado em teste) mas **não ganha em wall-clock**
-neste micro-bench: o buffer adotado não volta ao decoder, então
-com a free list cheia cada release dropa 3,1 MB e o frame seguinte
-aloca de novo — o churn de alocação/drop domina o ciclo de vida do
-lease. O caminho in-place (decoder escrevendo direto no buffer
-reciclado do pool) é o mais rápido e é o próximo passo para o
-ganho aparecer; hoje o decoder ainda entrega `Vec<u8>` por frame.
+Adopt eliminates the whole-frame copy (`frame_bytes_copied = 0` in the
+player, asserted in a test) but **does not win on wall-clock** in this
+micro-bench: the adopted buffer does not return to the decoder, so with
+the free list full each release drops 3.1 MB and the next frame allocates
+again — allocation/drop churn dominates the lease life cycle. The
+in-place path (decoder writing directly into the pool's recycled buffer)
+is the fastest and is the next step for the gain to appear; today the
+decoder still delivers a `Vec<u8>` per frame.
 
-## Reproduzir
+## Reproduce
 
 ```sh
-# libtorrent local sem sudo (prefixo extraído, nada no sistema)
+# local libtorrent without sudo (extracted prefix, nothing on the system)
 mkdir -p /tmp/lt && cd /tmp/lt
 apt-get download libtorrent-rasterbar-dev libtorrent-rasterbar2.0t64 \
   libboost-system-dev libboost1.83-dev libssl-dev
 for d in *.deb; do dpkg-deb -x "$d" root; done
 
-# harness libtorrent: fonte C++ externo a este repo (não versionado
-# aqui). Compile fora do repo contra o prefixo e passe só o binário:
+# libtorrent harness: C++ source external to this repo (not versioned
+# here). Compile outside the repo against the prefix and pass only the binary:
 #   g++ -O2 -std=c++17 -fexceptions -I/tmp/lt/root/usr/include \
 #     -DTORRENT_LINKING_SHARED -DBOOST_ASIO_ENABLE_CANCELIO \
 #     -DBOOST_ASIO_NO_DEPRECATED -DTORRENT_USE_OPENSSL \
 #     -DTORRENT_USE_LIBCRYPTO -DTORRENT_SSL_PEERS -DOPENSSL_NO_SSL2 \
-#     /caminho/externo/ttff_libtorrent.cpp -o /tmp/ttff_libtorrent \
+#     /external/path/ttff_libtorrent.cpp -o /tmp/ttff_libtorrent \
 #     -L/tmp/lt/root/usr/lib/x86_64-linux-gnu \
 #     -ltorrent-rasterbar -lssl -lcrypto \
 #     -Wl,-rpath,/tmp/lt/root/usr/lib/x86_64-linux-gnu
-# Contrato do binário: --mode deadline|seq --magnet M --work DIR
-# --duration-secs S; última linha do stdout é o JSON do run, mesmo
-# contrato dos braços Rust.
+# Binary contract: --mode deadline|seq --magnet M --work DIR
+# --duration-secs S; the last stdout line is the run JSON, the same
+# contract as the Rust arms.
 
 export PATH="$HOME/.forge/bin:$HOME/.cargo/bin:$PATH"
 export FORGE_ALLOW_UNTRUSTED_BACKEND=1
 forge build -p telaneutra-torrent --example ttff_bench
 ./target/debug/examples/ttff_bench bench --out /tmp/telaneutra-ttff \
   --reps-loopback 5 --reps-shaped 8 --lt-bin /tmp/ttff_libtorrent
-# saída: tabela p50/p95 + /tmp/telaneutra-ttff/results.jsonl (1 linha/run)
+# output: p50/p95 table + /tmp/telaneutra-ttff/results.jsonl (1 line/run)
 ```
 
-Sem `--lt-bin`, roda só `rqbit`/`seq` e declara os braços
-libtorrent pulados.
+Without `--lt-bin`, it runs only `rqbit`/`seq` and declares the
+libtorrent arms skipped.

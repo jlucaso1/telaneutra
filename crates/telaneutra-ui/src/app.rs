@@ -14,7 +14,11 @@
 //! start returns to nav), Shift+arrows and mouse drag select,
 
 use telaneutra_account::{Descriptor, LibraryItem as AccountItem, Password};
-use telaneutra_core::{AddonRef, HardwareDecoding, Library, Preferences, Theme, Title};
+use telaneutra_core::{
+    AddonRef, HardwareDecoding, LanguageCode, Library, Preferences, Theme, Title,
+};
+
+use crate::i18n::{Locale, Strings, fill};
 use telaneutra_video::time::TimeDelta;
 
 use crate::playback::{OpenOptions, PlaybackCommand, Snapshot, StreamChoice};
@@ -49,17 +53,18 @@ impl Screen {
         Screen::Login,
     ];
 
-    /// Nav/title label.
+    /// Nav/title label in `locale`.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, locale: Locale) -> &'static str {
+        let strings = locale.strings();
         match self {
-            Screen::Home => "Home",
-            Screen::Library => "Library",
-            Screen::Addons => "Addons",
-            Screen::Settings => "Settings",
-            Screen::Login => "Login",
-            Screen::Streams => "Streams",
-            Screen::Playback => "Playback",
+            Screen::Home => strings.home,
+            Screen::Library => strings.library,
+            Screen::Addons => strings.addons,
+            Screen::Settings => strings.settings,
+            Screen::Login => strings.login,
+            Screen::Streams => strings.streams,
+            Screen::Playback => strings.playback,
         }
     }
 
@@ -489,7 +494,8 @@ pub enum BadgeKind {
 /// codec, audio, dubbed/subtitled, languages, seeders, size,
 /// source. Absent metadata renders no chip.
 #[must_use]
-pub fn stream_badges(choice: &StreamChoice) -> Vec<Badge> {
+pub fn stream_badges(choice: &StreamChoice, locale: Locale) -> Vec<Badge> {
+    let strings = locale.strings();
     let meta = &choice.meta;
     let mut badges: Vec<Badge> = Vec::new();
     let mut seen_languages = std::collections::HashSet::new();
@@ -507,10 +513,10 @@ pub fn stream_badges(choice: &StreamChoice) -> Vec<Badge> {
         push(audio.clone(), BadgeKind::Format);
     }
     if meta.dubbed {
-        push("Dublado".to_owned(), BadgeKind::Voice);
+        push(strings.dubbed.to_owned(), BadgeKind::Voice);
     }
     if meta.subtitled {
-        push("Legendado".to_owned(), BadgeKind::Voice);
+        push(strings.subtitled.to_owned(), BadgeKind::Voice);
     }
     for code in meta
         .audio_languages
@@ -525,7 +531,10 @@ pub fn stream_badges(choice: &StreamChoice) -> Vec<Badge> {
         }
     }
     if let Some(seeders) = meta.seeders {
-        push(format!("{seeders} seeds"), BadgeKind::Swarm);
+        push(
+            fill(strings.seeds, &[("count", &seeders.to_string())]),
+            BadgeKind::Swarm,
+        );
     }
     if let Some(size) = meta.size_label() {
         push(size, BadgeKind::Swarm);
@@ -548,6 +557,8 @@ pub struct PlaybackState {
 /// Preference rows on the Settings screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
+    /// Cycle interface language.
+    Language,
     /// Cycle theme system/light/dark.
     Theme,
     /// Toggle subtitles.
@@ -1008,6 +1019,17 @@ impl App {
         &self.preferences
     }
 
+    /// Interface locale in effect (English unless preferences
+    /// select a language with a table).
+    #[must_use]
+    pub fn locale(&self) -> Locale {
+        Locale::from_language_code(&self.preferences.language)
+    }
+
+    fn strings(&self) -> &'static Strings {
+        self.locale().strings()
+    }
+
     /// Local (telaneutra-core) library.
     #[must_use]
     pub fn library(&self) -> &Library {
@@ -1058,10 +1080,11 @@ impl App {
     #[must_use]
     pub fn field_view(&self, row_index: usize) -> Option<FieldView> {
         let row = self.content_rows().into_iter().nth(row_index)?;
+        let strings = self.strings();
         let (field, placeholder, masked) = match row.kind {
-            RowKind::UrlField => (&self.url_field, "Cole a URL do addon (Ctrl+V)", false),
-            RowKind::EmailField => (&self.email_field, "E-mail (Ctrl+V cola)", false),
-            RowKind::PasswordField => (&self.password_field, "Senha (Ctrl+V cola)", true),
+            RowKind::UrlField => (&self.url_field, strings.paste_addon_url, false),
+            RowKind::EmailField => (&self.email_field, strings.email_placeholder, false),
+            RowKind::PasswordField => (&self.password_field, strings.password_placeholder, true),
             _ => return None,
         };
         let empty = field.is_empty();
@@ -1151,6 +1174,7 @@ impl App {
     /// (telaneutra-core, id order). Account wins on duplicate id; tombstones
     /// never render.
     fn work_rows(&self, continue_only: bool) -> Vec<Row> {
+        let strings = self.strings();
         let mut rows = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         let account: Vec<&AccountItem> = if continue_only {
@@ -1170,7 +1194,7 @@ impl App {
                 if !detail.is_empty() {
                     detail.push_str(" - ");
                 }
-                detail.push_str(&format!("{pct}% watched"));
+                detail.push_str(&fill(strings.watched, &[("pct", &pct.to_string())]));
             }
             rows.push(Row {
                 label: item.name().unwrap_or(id).to_owned(),
@@ -1192,7 +1216,11 @@ impl App {
             }
             let mut detail = item.media_type().as_str().to_owned();
             if let Some(fraction) = item.progress().and_then(|p| p.fraction()) {
-                detail.push_str(&format!(" - {}% watched", (fraction * 100.0) as u32));
+                detail.push_str(" - ");
+                detail.push_str(&fill(
+                    strings.watched,
+                    &[("pct", &((fraction * 100.0) as u32).to_string())],
+                ));
             }
             rows.push(Row {
                 label: item.name().as_str().to_owned(),
@@ -1206,11 +1234,11 @@ impl App {
         if rows.is_empty() {
             rows.push(Row {
                 label: if continue_only {
-                    "Nothing to continue yet".to_owned()
+                    strings.nothing_to_continue.to_owned()
                 } else {
-                    "Library is empty".to_owned()
+                    strings.library_empty.to_owned()
                 },
-                detail: "Install an addon or sign in to sync".to_owned(),
+                detail: strings.install_or_sign_in.to_owned(),
                 kind: RowKind::Info,
             });
         }
@@ -1218,21 +1246,22 @@ impl App {
     }
 
     fn addon_rows(&self) -> Vec<Row> {
+        let strings = self.strings();
         let mut rows = vec![
             Row {
                 label: if self.url_field.is_empty() {
-                    "Cole a URL do addon (Ctrl+V)".to_owned()
+                    strings.paste_addon_url.to_owned()
                 } else {
                     self.url_field.text().to_owned()
                 },
-                detail: "Cole a URL do manifest.json (Ctrl+V)".to_owned(),
+                detail: strings.paste_manifest_url.to_owned(),
                 kind: RowKind::UrlField,
             },
             Row {
                 label: if self.installing {
-                    "Installing...".to_owned()
+                    strings.installing.to_owned()
                 } else {
-                    "Install addon".to_owned()
+                    strings.install_addon.to_owned()
                 },
                 detail: String::new(),
                 kind: RowKind::InstallButton,
@@ -1240,8 +1269,8 @@ impl App {
         ];
         if self.addons.is_empty() {
             rows.push(Row {
-                label: "No addons installed".to_owned(),
-                detail: "Addons come only from URLs you provide".to_owned(),
+                label: strings.no_addons.to_owned(),
+                detail: strings.addons_only_your_urls.to_owned(),
                 kind: RowKind::Info,
             });
         }
@@ -1251,10 +1280,10 @@ impl App {
                 .name()
                 .map(|title| title.as_str().to_owned())
                 .or_else(|| entry.manifest_id.clone())
-                .unwrap_or_else(|| "Addon".to_owned());
+                .unwrap_or_else(|| strings.addon.to_owned());
             let source = match entry.source {
-                AddonSource::Local => "local",
-                AddonSource::Account => "account",
+                AddonSource::Local => strings.local,
+                AddonSource::Account => strings.account,
             };
             rows.push(Row {
                 label: name,
@@ -1267,40 +1296,46 @@ impl App {
 
     fn setting_rows(&self) -> Vec<Row> {
         let prefs = &self.preferences;
-        let on_off = |value: bool| if value { "on" } else { "off" }.to_owned();
+        let strings = self.strings();
+        let on_off = |value: bool| if value { strings.on } else { strings.off }.to_owned();
         vec![
             Row {
-                label: "Theme".to_owned(),
+                label: strings.language.to_owned(),
+                detail: self.locale().native_name().to_owned(),
+                kind: RowKind::Setting(Setting::Language),
+            },
+            Row {
+                label: strings.theme.to_owned(),
                 detail: match prefs.theme {
-                    Theme::System => "system".to_owned(),
-                    Theme::Light => "light".to_owned(),
-                    Theme::Dark => "dark".to_owned(),
-                    _ => "system".to_owned(),
+                    Theme::System => strings.theme_system.to_owned(),
+                    Theme::Light => strings.theme_light.to_owned(),
+                    Theme::Dark => strings.theme_dark.to_owned(),
+                    _ => strings.theme_system.to_owned(),
                 },
                 kind: RowKind::Setting(Setting::Theme),
             },
             Row {
-                label: "Subtitles".to_owned(),
+                label: strings.subtitles.to_owned(),
                 detail: on_off(prefs.subtitles_enabled),
                 kind: RowKind::Setting(Setting::Subtitles),
             },
             Row {
-                label: "Autoplay next episode".to_owned(),
+                label: strings.autoplay_next.to_owned(),
                 detail: on_off(prefs.autoplay_next),
                 kind: RowKind::Setting(Setting::Autoplay),
             },
             Row {
-                label: "Hardware decoding".to_owned(),
+                label: strings.hardware_decoding.to_owned(),
                 detail: match prefs.hardware_decoding {
-                    HardwareDecoding::Auto => "auto".to_owned(),
-                    HardwareDecoding::On => "on".to_owned(),
-                    HardwareDecoding::Off => "off".to_owned(),
-                    _ => "auto".to_owned(),
+                    HardwareDecoding::Auto => strings.auto.to_owned(),
+                    HardwareDecoding::On => strings.on.to_owned(),
+                    HardwareDecoding::Off => strings.off.to_owned(),
+                    _ => strings.auto.to_owned(),
                 },
                 kind: RowKind::Setting(Setting::HardwareDecoding),
             },
             Row {
-                label: "Telemetry".to_owned(),
+                label: strings.telemetry.to_owned(),
                 detail: on_off(prefs.telemetry_enabled),
                 kind: RowKind::Setting(Setting::Telemetry),
             },
@@ -1308,22 +1343,40 @@ impl App {
     }
 
     fn login_rows(&self) -> Vec<Row> {
+        let strings = self.strings();
         match &self.login {
             LoginPhase::SignedIn { email } => vec![
                 Row {
-                    label: email.clone().unwrap_or_else(|| "Signed in".to_owned()),
-                    detail: format!(
-                        "{} account addons, {} library items",
-                        self.addons
-                            .iter()
-                            .filter(|a| a.source == AddonSource::Account)
-                            .count(),
-                        self.account_library.iter().filter(|i| !i.removed()).count()
+                    label: email
+                        .clone()
+                        .unwrap_or_else(|| strings.signed_in.to_owned()),
+                    detail: fill(
+                        strings.account_summary,
+                        &[
+                            (
+                                "addons",
+                                &self
+                                    .addons
+                                    .iter()
+                                    .filter(|a| a.source == AddonSource::Account)
+                                    .count()
+                                    .to_string(),
+                            ),
+                            (
+                                "items",
+                                &self
+                                    .account_library
+                                    .iter()
+                                    .filter(|i| !i.removed())
+                                    .count()
+                                    .to_string(),
+                            ),
+                        ],
                     ),
                     kind: RowKind::Info,
                 },
                 Row {
-                    label: "Sign out".to_owned(),
+                    label: strings.sign_out.to_owned(),
                     detail: String::new(),
                     kind: RowKind::LogoutButton,
                 },
@@ -1331,49 +1384,49 @@ impl App {
             LoginPhase::WaitingLink { code, link } => vec![
                 Row {
                     label: match code {
-                        Some(code) => format!("Link code: {code}"),
-                        None => "Creating link code...".to_owned(),
+                        Some(code) => fill(strings.link_code, &[("code", code)]),
+                        None => strings.creating_link_code.to_owned(),
                     },
                     detail: link.clone().unwrap_or_default(),
                     kind: RowKind::Info,
                 },
                 Row {
-                    label: "Cancel".to_owned(),
-                    detail: "Back also cancels".to_owned(),
+                    label: strings.cancel.to_owned(),
+                    detail: strings.back_also_cancels.to_owned(),
                     kind: RowKind::LinkButton,
                 },
             ],
             LoginPhase::SigningIn => vec![Row {
-                label: "Signing in...".to_owned(),
+                label: strings.signing_in.to_owned(),
                 detail: String::new(),
                 kind: RowKind::Info,
             }],
             LoginPhase::SignedOut => vec![
                 Row {
-                    label: "Sign in with link code".to_owned(),
-                    detail: "Recommended: password never touches this app".to_owned(),
+                    label: strings.sign_in_link.to_owned(),
+                    detail: strings.sign_in_link_detail.to_owned(),
                     kind: RowKind::LinkButton,
                 },
                 Row {
                     label: if self.email_field.is_empty() {
-                        "E-mail (Ctrl+V cola)".to_owned()
+                        strings.email_placeholder.to_owned()
                     } else {
                         self.email_field.text().to_owned()
                     },
-                    detail: "Ctrl+V cola, Ctrl+C copia".to_owned(),
+                    detail: strings.email_detail.to_owned(),
                     kind: RowKind::EmailField,
                 },
                 Row {
                     label: if self.password_field.is_empty() {
-                        "Senha (Ctrl+V cola)".to_owned()
+                        strings.password_placeholder.to_owned()
                     } else {
                         "*".repeat(self.password_field.text().chars().count())
                     },
-                    detail: "Ctrl+V cola; copiar desativado".to_owned(),
+                    detail: strings.password_detail.to_owned(),
                     kind: RowKind::PasswordField,
                 },
                 Row {
-                    label: "Sign in with password".to_owned(),
+                    label: strings.sign_in_password.to_owned(),
                     detail: String::new(),
                     kind: RowKind::LoginButton,
                 },
@@ -1382,21 +1435,22 @@ impl App {
     }
 
     fn stream_rows(&self) -> Vec<Row> {
+        let strings = self.strings();
         let Some(streams) = &self.streams else {
             return vec![Row {
-                label: "No work selected".to_owned(),
+                label: strings.no_work_selected.to_owned(),
                 detail: String::new(),
                 kind: RowKind::Info,
             }];
         };
         match &streams.phase {
             StreamsPhase::Loading => vec![Row {
-                label: format!("Loading streams for {}...", streams.title),
-                detail: "Asking installed addons".to_owned(),
+                label: fill(strings.loading_streams, &[("title", &streams.title)]),
+                detail: strings.asking_addons.to_owned(),
                 kind: RowKind::Info,
             }],
             StreamsPhase::Failed(message) => vec![Row {
-                label: "Could not load streams".to_owned(),
+                label: strings.could_not_load_streams.to_owned(),
                 detail: message.clone(),
                 kind: RowKind::Info,
             }],
@@ -1419,8 +1473,8 @@ impl App {
                     .collect();
                 if rows.is_empty() {
                     rows.push(Row {
-                        label: "No playable streams".to_owned(),
-                        detail: "Addons returned nothing this client can play".to_owned(),
+                        label: strings.no_playable_streams.to_owned(),
+                        detail: strings.addons_returned_nothing.to_owned(),
                         kind: RowKind::Info,
                     });
                 }
@@ -1437,12 +1491,13 @@ impl App {
     }
 
     fn playback_rows(&self) -> Vec<Row> {
+        let strings = self.strings();
         let snapshot = self.playback.as_ref().and_then(|p| p.snapshot.as_ref());
         let (toggle_label, state_detail) = match snapshot {
             Some(snap) => {
                 let playing = snap.state == telaneutra_player::StateKind::Playing;
                 (
-                    if playing { "Pause" } else { "Play" }.to_owned(),
+                    if playing { strings.pause } else { strings.play }.to_owned(),
                     format!(
                         "{} {} / {}",
                         snap.state.name(),
@@ -1453,10 +1508,16 @@ impl App {
                     ),
                 )
             }
-            None => ("Play".to_owned(), "opening...".to_owned()),
+            None => (strings.play.to_owned(), strings.opening.to_owned()),
         };
         let buffered_detail = snapshot.map_or_else(String::new, |snap| {
-            format!("buffered {:.1}s", snap.buffered.as_nanos() as f64 / 1e9)
+            fill(
+                strings.buffered,
+                &[(
+                    "seconds",
+                    &format!("{:.1}", snap.buffered.as_nanos() as f64 / 1e9),
+                )],
+            )
         });
         let metrics_detail = snapshot.map_or_else(String::new, |snap| {
             let ttff = snap
@@ -1464,11 +1525,17 @@ impl App {
                 .ttff
                 .map(|t| format!("ttff {}ms", t.as_nanos() / 1_000_000))
                 .unwrap_or_else(|| "ttff -".to_owned());
-            format!(
-                "{ttff} - stalls {} ({:.1}s) - frames {}",
-                snap.metrics.stalls,
-                snap.metrics.stall_duration.as_nanos() as f64 / 1e9,
-                snap.metrics.frames_presented
+            fill(
+                strings.metrics,
+                &[
+                    ("ttff", &ttff),
+                    ("stalls", &snap.metrics.stalls.to_string()),
+                    (
+                        "seconds",
+                        &format!("{:.1}", snap.metrics.stall_duration.as_nanos() as f64 / 1e9),
+                    ),
+                    ("frames", &snap.metrics.frames_presented.to_string()),
+                ],
             )
         });
         let subtitle_detail = snapshot.map_or_else(String::new, |snap| match snap.subtitle_track {
@@ -1479,10 +1546,13 @@ impl App {
                     .find(|t| t.number == track)
                     .and_then(|t| t.language.clone())
                     .unwrap_or_default();
-                format!("track {track} {language}")
+                fill(
+                    strings.subtitle_track,
+                    &[("track", &track.to_string()), ("language", &language)],
+                )
             }
-            None if snap.subtitle_tracks.is_empty() => "no subtitle tracks".to_owned(),
-            None => "off".to_owned(),
+            None if snap.subtitle_tracks.is_empty() => strings.no_subtitle_tracks.to_owned(),
+            None => strings.off.to_owned(),
         });
         let stop_detail = snapshot
             .and_then(|snap| snap.notice.clone())
@@ -1494,22 +1564,22 @@ impl App {
                 kind: RowKind::PlaybackAction(PlaybackAction::TogglePause),
             },
             Row {
-                label: "Back 10s".to_owned(),
+                label: strings.back_10s.to_owned(),
                 detail: buffered_detail,
                 kind: RowKind::PlaybackAction(PlaybackAction::SeekBack),
             },
             Row {
-                label: "Forward 10s".to_owned(),
+                label: strings.forward_10s.to_owned(),
                 detail: metrics_detail,
                 kind: RowKind::PlaybackAction(PlaybackAction::SeekForward),
             },
             Row {
-                label: "Subtitles".to_owned(),
+                label: strings.subtitles.to_owned(),
                 detail: subtitle_detail,
                 kind: RowKind::PlaybackAction(PlaybackAction::CycleSubtitle),
             },
             Row {
-                label: "Stop".to_owned(),
+                label: strings.stop.to_owned(),
                 detail: stop_detail,
                 kind: RowKind::PlaybackAction(PlaybackAction::Stop),
             },
@@ -1730,7 +1800,10 @@ impl App {
         if let Some(field) = self.focused_field() {
             let inserted = field.insert(text, max);
             if inserted < wanted {
-                self.status = Some(format!("Texto cortado no limite de {max} caracteres"));
+                self.status = Some(fill(
+                    self.strings().text_truncated,
+                    &[("max", &max.to_string())],
+                ));
             }
         }
     }
@@ -1742,7 +1815,7 @@ impl App {
             return Vec::new();
         };
         if row.kind == RowKind::PasswordField {
-            self.status = Some("Copiar desativado no campo de senha".to_owned());
+            self.status = Some(self.strings().copy_disabled_password.to_owned());
             return Vec::new();
         }
         let text = if matches!(row.kind, RowKind::UrlField | RowKind::EmailField) {
@@ -1756,10 +1829,10 @@ impl App {
             format!("{}\n{}", row.label, row.detail)
         };
         if text.trim().is_empty() {
-            self.status = Some("Nada para copiar".to_owned());
+            self.status = Some(self.strings().nothing_to_copy.to_owned());
             return Vec::new();
         }
-        self.status = Some("Copiado".to_owned());
+        self.status = Some(self.strings().copied.to_owned());
         vec![Command::SetClipboard(text)]
     }
 
@@ -1781,15 +1854,15 @@ impl App {
         };
         match field.cut() {
             Some(text) if !password => {
-                self.status = Some("Recortado".to_owned());
+                self.status = Some(self.strings().cut_done.to_owned());
                 vec![Command::SetClipboard(text)]
             }
             Some(_) => {
-                self.status = Some("Seleção apagada (senha não copia)".to_owned());
+                self.status = Some(self.strings().selection_deleted.to_owned());
                 Vec::new()
             }
             None => {
-                self.status = Some("Selecione texto para recortar (Shift+setas)".to_owned());
+                self.status = Some(self.strings().select_text_to_cut.to_owned());
                 Vec::new()
             }
         }
@@ -1914,7 +1987,7 @@ impl App {
         }
         if matches!(self.login, LoginPhase::WaitingLink { .. }) && self.screen == Screen::Login {
             self.login = LoginPhase::SignedOut;
-            self.status = Some("Link sign-in cancelled".to_owned());
+            self.status = Some(self.strings().link_cancelled.to_owned());
             self.focus = Focus::Content(0);
             return vec![Command::CancelLinkLogin];
         }
@@ -1942,7 +2015,7 @@ impl App {
             RowKind::Info => Vec::new(),
             RowKind::Work { id, media_type } => {
                 if self.addons.is_empty() {
-                    self.status = Some("Install an addon first to get streams".to_owned());
+                    self.status = Some(self.strings().install_addon_first.to_owned());
                     return Vec::new();
                 }
                 self.return_screen = self.screen;
@@ -2047,7 +2120,7 @@ impl App {
             }
             RowKind::PasswordField | RowKind::LoginButton => self.submit_password_login(),
             RowKind::LogoutButton => {
-                self.status = Some("Signing out...".to_owned());
+                self.status = Some(self.strings().signing_out.to_owned());
                 vec![Command::Logout]
             }
         }
@@ -2055,18 +2128,21 @@ impl App {
 
     fn submit_install(&mut self) -> Vec<Command> {
         if self.installing {
-            self.status = Some("Install already in progress".to_owned());
+            self.status = Some(self.strings().install_in_progress.to_owned());
             return Vec::new();
         }
         let typed = self.url_field.text().trim();
         if typed.is_empty() {
-            self.status = Some("Cole ou digite a URL do addon primeiro".to_owned());
+            self.status = Some(self.strings().paste_or_type_url_first.to_owned());
             return Vec::new();
         }
         let reference = match AddonRef::new(typed) {
             Ok(reference) => reference,
             Err(error) => {
-                self.status = Some(format!("Invalid addon URL: {error}"));
+                self.status = Some(fill(
+                    self.strings().invalid_addon_url,
+                    &[("error", &error.to_string())],
+                ));
                 return Vec::new();
             }
         };
@@ -2075,11 +2151,17 @@ impl App {
             .iter()
             .any(|entry| entry.reference.expose_url() == reference.expose_url())
         {
-            self.status = Some(format!("Already installed: {}", reference.masked_url()));
+            self.status = Some(fill(
+                self.strings().already_installed,
+                &[("url", &reference.masked_url())],
+            ));
             return Vec::new();
         }
         self.installing = true;
-        self.status = Some(format!("Installing {}...", reference.masked_url()));
+        self.status = Some(fill(
+            self.strings().installing_url,
+            &[("url", &reference.masked_url())],
+        ));
         vec![Command::InstallAddon { reference }]
     }
 
@@ -2093,10 +2175,11 @@ impl App {
                 && !email.chars().any(char::is_whitespace)
         });
         if !valid_email || self.password_field.is_empty() {
+            let strings = self.strings();
             self.status = Some(if self.password_field.is_empty() {
-                "Digite email e senha (Ctrl+V cola)".to_owned()
+                strings.enter_email_password.to_owned()
             } else {
-                "Email inválido: confira o endereço colado".to_owned()
+                strings.invalid_email.to_owned()
             });
             return Vec::new();
         }
@@ -2110,6 +2193,11 @@ impl App {
     fn apply_setting(&mut self, setting: Setting) -> Vec<Command> {
         let prefs = &mut self.preferences;
         match setting {
+            Setting::Language => {
+                let next = Locale::from_language_code(&prefs.language).next();
+                prefs.language =
+                    LanguageCode::parse(next.code()).expect("static locale tag parses");
+            }
             Setting::Theme => {
                 prefs.theme = match prefs.theme {
                     Theme::System => Theme::Light,
@@ -2155,9 +2243,13 @@ impl App {
                     manifest_id: Some(manifest_id),
                     source: AddonSource::Local,
                 });
+                let installed = fill(
+                    self.strings().installed,
+                    &[("name", &name), ("catalogs", &catalogs.to_string())],
+                );
                 self.status = Some(match note {
-                    Some(note) => format!("Installed {name} ({catalogs} catalogs). {note}"),
-                    None => format!("Installed {name} ({catalogs} catalogs)"),
+                    Some(note) => format!("{installed}. {note}"),
+                    None => installed,
                 });
             }
             Event::AddonInstallFailed {
@@ -2165,7 +2257,10 @@ impl App {
                 message,
             } => {
                 self.installing = false;
-                self.status = Some(format!("Install failed for {masked_url}: {message}"));
+                self.status = Some(fill(
+                    self.strings().install_failed,
+                    &[("url", &masked_url), ("message", &message)],
+                ));
             }
             Event::LinkCode { code, link } => {
                 if matches!(self.login, LoginPhase::WaitingLink { .. }) {
@@ -2195,11 +2290,17 @@ impl App {
                         self.upsert_addon(entry);
                     }
                 }
+                let strings = self.strings();
                 self.status = Some(match (email, note) {
-                    (Some(email), Some(note)) => format!("Signed in as {email}. {note}"),
-                    (Some(email), None) => format!("Signed in as {email}"),
-                    (None, Some(note)) => format!("Signed in. {note}"),
-                    (None, None) => "Signed in".to_owned(),
+                    (Some(email), Some(note)) => {
+                        format!(
+                            "{}. {note}",
+                            fill(strings.signed_in_as, &[("email", &email)])
+                        )
+                    }
+                    (Some(email), None) => fill(strings.signed_in_as, &[("email", &email)]),
+                    (None, Some(note)) => format!("{}. {note}", strings.signed_in),
+                    (None, None) => strings.signed_in.to_owned(),
                 });
                 if self.screen == Screen::Login {
                     self.screen = Screen::Home;
@@ -2209,14 +2310,17 @@ impl App {
             Event::SessionAbsent => {}
             Event::LoginFailed { message } => {
                 self.login = LoginPhase::SignedOut;
-                self.status = Some(format!("Sign-in failed: {message}"));
+                self.status = Some(fill(
+                    self.strings().sign_in_failed,
+                    &[("message", &message)],
+                ));
             }
             Event::SignedOut => {
                 self.login = LoginPhase::SignedOut;
                 self.account_library.clear();
                 self.addons
                     .retain(|entry| entry.source == AddonSource::Local);
-                self.status = Some("Signed out".to_owned());
+                self.status = Some(self.strings().signed_out.to_owned());
             }
             Event::Failed { message } => {
                 self.status = Some(message);
@@ -2258,7 +2362,7 @@ impl App {
             }
             Event::PlaybackEnded { title } => {
                 if self.screen == Screen::Playback {
-                    self.status = Some(format!("Finished {title}"));
+                    self.status = Some(fill(self.strings().finished, &[("title", &title)]));
                     // Engine already closed the session; no Stop needed.
                     self.playback = None;
                     if self.streams.is_some() {
@@ -2584,7 +2688,7 @@ mod tests {
         assert_eq!(app.login_phase(), &LoginPhase::SignedOut);
         assert_eq!(
             app.content_rows()[2].label,
-            "Senha (Ctrl+V cola)",
+            "Password (Ctrl+V pastes)",
             "field stayed cleared"
         );
     }
@@ -2594,18 +2698,35 @@ mod tests {
         let mut app = App::new();
         goto(&mut app, Screen::Settings);
         app.handle_input(Input::Right);
-        // Theme cycles system -> light.
+        // English by default; language row cycles to Portuguese
+        // and the whole screen follows immediately.
+        assert_eq!(app.locale(), Locale::En);
+        assert_eq!(app.content_rows()[0].label, "Language");
+        assert_eq!(app.content_rows()[0].detail, "English");
+        let commands = app.handle_input(Input::Confirm);
+        let [Command::SavePreferences(prefs)] = commands.as_slice() else {
+            panic!("expected SavePreferences, got {commands:?}");
+        };
+        assert_eq!(prefs.language.as_str(), "pt-BR");
+        assert_eq!(app.locale(), Locale::Pt);
+        assert_eq!(app.content_rows()[0].label, "Idioma");
+        assert_eq!(app.content_rows()[0].detail, "Português");
+        assert_eq!(Screen::Settings.label(app.locale()), "Configurações");
+        // Back to English, then theme cycles system -> light.
+        app.handle_input(Input::Confirm);
+        assert_eq!(app.locale(), Locale::En);
+        app.handle_input(Input::Down);
         let commands = app.handle_input(Input::Confirm);
         let [Command::SavePreferences(prefs)] = commands.as_slice() else {
             panic!("expected SavePreferences, got {commands:?}");
         };
         assert_eq!(prefs.theme, Theme::Light);
-        assert_eq!(app.content_rows()[0].detail, "light");
+        assert_eq!(app.content_rows()[1].detail, "light");
         // Telemetry is the last row; clamp keeps focus there.
         for _ in 0..10 {
             app.handle_input(Input::Down);
         }
-        assert_eq!(app.focus(), Focus::Content(4));
+        assert_eq!(app.focus(), Focus::Content(5));
         app.handle_input(Input::Confirm);
         assert!(app.preferences().telemetry_enabled);
     }

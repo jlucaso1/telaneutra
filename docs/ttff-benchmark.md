@@ -1,456 +1,489 @@
-# TTFF torrent: por que o Stremio parece lento e o qBittorrent rápido no “mesmo swarm”
+# Torrent TTFF: why Stremio feels slow and qBittorrent fast in the "same swarm"
 
-Status: pesquisa + desenho de harness (2026-12-26). Nenhuma crate foi editada
-para produzir este documento. Números de terceiros são rotulados por nível de
-evidência; o que é inferência está dito como inferência. O benchmark abaixo é
-o instrumento para transformar as hipóteses em decisão de engine/tuning.
+Status: research + harness design (2026-12-26). No crate was edited
+to produce this document. Third-party numbers are labeled by evidence
+level; what is inference is stated as inference. The benchmark below is
+the instrument for turning the hypotheses into an engine/tuning decision.
 
 ## TL;DR
 
-1. **“Mesmo swarm” quase nunca é o mesmo experimento.** Mesmo `infoHash` não
-   implica mesmo conjunto de peers conectados, mesmo instante, mesma metadata,
-   mesmo `fileIdx`, mesmo cache, mesma porta alcançável, mesmo upload
-   (reciprocidade/choke) nem mesmo objetivo de download. O qBittorrent otimiza
-   *throughput agregado de qualquer peça*; o player otimiza *as próximas peças
-   em ordem, antes de um deadline*. Um cliente pode estar baixando a 50 MB/s
-   em peças raras e ainda assim não ter a peça 0.
-2. **Há um teto duro documentável no perfil Default do Stremio.** Em dumps de
-   `server-settings.json` do perfil default (server 4.19/4.20.8) aparecem
-   `btMaxConnections: 55`, `btHandshakeTimeout: 20000`,
-   `btRequestTimeout: 4000`, `btDownloadSpeedSoftLimit: 2621440` B/s
-   (2,5 MiB/s ≈ 21 Mbps) e `btDownloadSpeedHardLimit: 3670016` B/s
-   (3,5 MiB/s ≈ **29 Mbps**), `btMinPeersForStable: 5`. O soft limit, segundo
-   o blog oficial do Stremio, **para a descoberta de peers** ao ser atingido
-   (se `btMinPeersForStable` estiver satisfeito); o hard limit é o teto de
-   velocidade. Ou seja: no Default, um stream 4K de 40–80 Mbps *não pode*
-   ficar à frente do playhead, por melhor que seja o swarm — e a descoberta
-   desliga cedo, com poucos peers. Um platô de download colado em ~29 Mbps é
-   a assinatura digital desse perfil.
-3. **O qBittorrent parte de outro patamar**: libtorrent maduro, defaults
-   reportados de 500 conexões globais / 100 por torrent, DHT+PEX+LSD ligados,
-   TCP+µTP, sem limite de velocidade, sessão quente (DHT, peers, metadata e
-   resume já resolvidos de execuções anteriores) e, frequentemente, porta
-   aberta/UPnP. Comparar o TTFF frio do Stremio com o download quente do
-   qBittorrent é comparar largadas diferentes.
-4. **Sequencial puro é subótimo para streaming** — a própria documentação do
-   libtorrent diz isso: a peça 0 pode ficar presa num peer lento enquanto
-   peers rápidos recebem peças posteriores. O mecanismo certo é
-   *time-critical com deadlines por peça* (`set_piece_deadline`): os blocos
-   mais urgentes ocupam os melhores slots de fila de todos os peers, com
-   timeout adaptativo e duplicação (busy requests) quando uma peça atrasa.
-   O picker que já existe em `crates/telaneutra-source/src/picker.rs` (zonas
-   head/tail/critical/lookahead/background + deadlines por bitrate) está na
-   direção certa; o que falta é a engine honrar deadlines de verdade — e é
-   exatamente aí que libtorrent e rqbit diferem (ver §5).
-5. **A solução superior do telaneutra não é “mais conexões”**, é remover
-   estágios: sessão quente e persistente, descoberta paralela de todas as
-   fontes, prefetch especulativo orçado (metadata + head/tail) antes do
-   clique, leitura in-process sem hop HTTP loopback, picker por deadline com
-   janela adaptativa ao tamanho da peça/bitrate, e telemetria local por
-   estágio para o usuário ver *onde* está esperando. Detalhe em §6.
+1. **"Same swarm" is almost never the same experiment.** The same
+   `infoHash` does not imply the same set of connected peers, the same
+   instant, the same metadata, the same `fileIdx`, the same cache, the
+   same reachable port, the same upload (reciprocity/choke), or the same
+   download objective. qBittorrent optimizes *aggregate throughput of any
+   piece*; the player optimizes *the next pieces in order, before a
+   deadline*. A client can be downloading at 50 MB/s in rare pieces and
+   still not have piece 0.
+2. **There is a documentable hard ceiling in Stremio's Default profile.**
+   In dumps of `server-settings.json` from the default profile (server
+   4.19/4.20.8) there appear `btMaxConnections: 55`,
+   `btHandshakeTimeout: 20000`, `btRequestTimeout: 4000`,
+   `btDownloadSpeedSoftLimit: 2621440` B/s (2.5 MiB/s ≈ 21 Mbps) and
+   `btDownloadSpeedHardLimit: 3670016` B/s (3.5 MiB/s ≈ **29 Mbps**),
+   `btMinPeersForStable: 5`. The soft limit, according to Stremio's
+   official blog, **stops peer discovery** when reached (if
+   `btMinPeersForStable` is satisfied); the hard limit is the speed
+   ceiling. That is: on Default, a 40–80 Mbps 4K stream *cannot* stay
+   ahead of the playhead, however good the swarm is — and discovery turns
+   off early, with few peers. A download plateau glued to ~29 Mbps is
+   this profile's fingerprint.
+3. **qBittorrent starts from a different baseline**: mature libtorrent,
+   reported defaults of 500 global connections / 100 per torrent,
+   DHT+PEX+LSD on, TCP+µTP, no speed limit, a warm session (DHT, peers,
+   metadata and resume already resolved from previous runs) and, often,
+   an open port/UPnP. Comparing Stremio's cold TTFF with qBittorrent's
+   warm download is comparing different starts.
+4. **Pure sequential is suboptimal for streaming** — libtorrent's own
+   documentation says so: piece 0 can get stuck on a slow peer while
+   fast peers receive later pieces. The right mechanism is
+   *time-critical with per-piece deadlines* (`set_piece_deadline`): the
+   most urgent blocks occupy the best queue slots of every peer, with an
+   adaptive timeout and duplication (busy requests) when a piece is late.
+   The picker that already exists in
+   `crates/telaneutra-source/src/picker.rs` (head/tail/critical/
+   lookahead/background zones + bitrate-based deadlines) is headed in
+   the right direction; what is missing is the engine actually honoring
+   deadlines — and that is exactly where libtorrent and rqbit differ
+   (see §5).
+5. **telaneutra's superior solution is not "more connections"**, it is
+   removing stages: a warm, persistent session, parallel discovery from
+   all sources, budgeted speculative prefetch (metadata + head/tail)
+   before the click, in-process reading with no HTTP loopback hop, a
+   deadline picker with a window adaptive to piece size/bitrate, and
+   local per-stage telemetry so the user can see *where* they are
+   waiting. Details in §6.
 
-## 1. Decomposição do TTFF (onde o tempo vai)
+## 1. TTFF decomposition (where the time goes)
 
-TTFF não é um número, é uma soma de estágios com donos diferentes. Sem
-timestamp por estágio, qualquer comparação Stremio×qBittorrent é anedota.
+TTFF is not one number, it is a sum of stages with different owners.
+Without a timestamp per stage, any Stremio×qBittorrent comparison is
+anecdote.
 
 ```text
-t0 clique
- ├─ t1 stream resolvido (addon respondeu; infoHash/fileIdx/sources conhecidos)
- ├─ t2 engine/sessão pronta (processo do streaming server de pé, settings)
- ├─ t3 primeiro peer descoberto (tracker | DHT | PEX | LSD | cache de peers)
- ├─ t4 primeiro peer conectado + handshake (TCP/µTP, MSE, extended handshake)
- ├─ t5 metadata completa (só magnet/infoHash: BEP 9 ut_metadata) ─┐
- ├─ t6 arquivo selecionado (fileIdx resolvido; geometria conhecida)┘
- ├─ t7 primeiro unchoke útil (peer que tem head/tail e nos unchoka)
- ├─ t8 primeiro bloco recebido
- ├─ t9 primeira peça verificada (hash) do head
- ├─ t10 head+tail presentes → demux probe consegue abrir (moov/cues/índice)
- ├─ t11 buffer inicial do player atingido (threshold de segundos/bytes)
- └─ t12 primeiro frame apresentado  ← TTFF percebido
+t0 click
+ ├─ t1 stream resolved (addon replied; infoHash/fileIdx/sources known)
+ ├─ t2 engine/session ready (streaming server process up, settings)
+ ├─ t3 first peer discovered (tracker | DHT | PEX | LSD | peer cache)
+ ├─ t4 first peer connected + handshake (TCP/µTP, MSE, extended handshake)
+ ├─ t5 metadata complete (magnet/infoHash only: BEP 9 ut_metadata) ─┐
+ ├─ t6 file selected (fileIdx resolved; geometry known)────────────┘
+ ├─ t7 first useful unchoke (peer that has head/tail and unchokes us)
+ ├─ t8 first block received
+ ├─ t9 first verified (hash) head piece
+ ├─ t10 head+tail present → demux probe can open (moov/cues/index)
+ ├─ t11 player initial buffer reached (threshold of seconds/bytes)
+ └─ t12 first frame presented  ← perceived TTFF
 ```
 
-Observações que mudam o diagnóstico:
+Observations that change the diagnosis:
 
-- O qBittorrent normalmente **já passou de t3–t6** quando o usuário olha a
-  velocidade: ele foi aberto antes, o torrent foi adicionado com `.torrent`
-  ou magnet com trackers, a DHT já está bootstrapped e o resume já validou o
-  que havia em disco. O Stremio, no fluxo típico, começa em t0 frio a cada
-  play (engine criada sob demanda pelo streaming server, descoberta do zero).
-- t10→t12 não é torrent: é player. Probe de demux lê head, pula para o tail
-  (índice/`moov`), volta; depois o player exige um threshold de buffer antes
-  do primeiro frame e pode transcodificar (HLS/ffmpeg) se o formato não for
-  “web ready”. Um torrent rápido com transcode lento parece “torrent lento”.
-- Peça é a unidade de verificação: com peças de 4–16 MiB (comuns em releases
-  grandes), t9 exige baixar a peça inteira e conferir o hash antes de expor
-  qualquer byte ao demux — mesmo que os primeiros 64 KiB tenham chegado em
-  200 ms. TTFF mínimo ≈ tempo da maior peça crítica ÷ goodput útil nela.
+- qBittorrent has normally **already passed t3–t6** when the user looks
+  at the speed: it was opened earlier, the torrent was added with a
+  `.torrent` or a magnet with trackers, the DHT is already bootstrapped
+  and resume already validated what was on disk. Stremio, in the typical
+  flow, starts at cold t0 on every play (engine created on demand by the
+  streaming server, discovery from zero).
+- t10→t12 is not torrent: it is the player. The demux probe reads the
+  head, jumps to the tail (index/`moov`), comes back; then the player
+  requires a buffer threshold before the first frame and may transcode
+  (HLS/ffmpeg) if the format is not "web ready". A fast torrent with a
+  slow transcode looks like a "slow torrent".
+- The piece is the verification unit: with 4–16 MiB pieces (common in
+  large releases), t9 requires downloading the whole piece and checking
+  the hash before exposing any byte to the demux — even if the first
+  64 KiB arrived in 200 ms. Minimum TTFF ≈ time of the largest critical
+  piece ÷ useful goodput on it.
 
-## 2. Causas, uma a uma
+## 2. Causes, one by one
 
 ### 2.1 Peer discovery: trackers, DHT, PEX, LSD
 
-Quatro fontes com latências e coberturas muito diferentes:
+Four sources with very different latencies and coverage:
 
-| Fonte | Como funciona | Latência típica | Falha típica no fluxo Stremio |
+| Source | How it works | Typical latency | Typical failure in the Stremio flow |
 |---|---|---|---|
-| Trackers (UDP/HTTP) | announce → lista de peers | 1 RTT + DNS; rápido se o tracker responde | addon entrega poucos/nenhum `sources`; tracker morto/lento; tiers tentados em série |
-| DHT (BEP 5/32) | lookup iterativo Kademlia `get_peers` | segundos se a tabela de roteamento está fria; sub-segundo quente | bootstrap frio a cada sessão; sem persistência de nós; UDP bloqueado/filtrado |
-| PEX (BEP 11) | gossip `ut_pex` com peers já conectados | só depois da primeira conexão; deltas ~60 s | não ajuda no arranque; proibido em torrent privado (BEP 27) |
-| LSD (BEP 14) | multicast na LAN | instantâneo, só LAN | irrelevante fora de casa; pode achar o próprio qBittorrent do usuário |
+| Trackers (UDP/HTTP) | announce → peer list | 1 RTT + DNS; fast if the tracker replies | addon delivers few/no `sources`; dead/slow tracker; tiers tried serially |
+| DHT (BEP 5/32) | iterative Kademlia `get_peers` lookup | seconds if the routing table is cold; sub-second warm | cold bootstrap every session; no node persistence; UDP blocked/filtered |
+| PEX (BEP 11) | `ut_pex` gossip with already-connected peers | only after the first connection; ~60 s deltas | does not help at startup; forbidden on private torrents (BEP 27) |
+| LSD (BEP 14) | multicast on the LAN | instant, LAN only | irrelevant outside the home; may find the user's own qBittorrent |
 
-Pontos finos:
+Fine points:
 
-- No protocolo de addon do Stremio, o stream torrent é `infoHash` +
-  `fileIdx` opcional + `sources` opcional (`tracker:<url>`, `dht:<hash>`).
-  Se o addon entrega `sources` pobres (ou nenhum tracker, confiando em DHT),
-  o Stremio descobre devagar mesmo num swarm saudável — enquanto o mesmo
-  torrent no qBittorrent, adicionado via magnet completo ou `.torrent`, tem
-  a lista de trackers do release. **Isto sozinho explica muitos casos
-  “mesmo swarm”.**
-- O soft limit do Stremio (§TL;DR) **desliga a descoberta** ao atingir
-  ~21 Mbps com ≥5 peers: o conjunto de peers congela cedo, possivelmente com
-  peers medíocres, e não há reposição quando eles chokam/caem. O qBittorrent
-  continua descobrindo e fazendo *peer turnover* (descarta os piores, diala
-  novos).
-- Torrent privado (flag `private`): DHT/PEX/LSD proibidos por especificação;
-  só tracker. Se o cliente de streaming não está na allowlist do tracker
-  privado ou não manda passkey, ele recebe zero peers — enquanto o
-  qBittorrent (cliente aprovado, passkey no announce) voa. Não é lentidão, é
-  exclusão.
-- IPv6: swarm moderno tem muitos peers só-v6 ou preferindo v6; cliente sem
-  DHT v6 (BEP 32) / sem listen v6 enxerga um subconjunto menor e mais lento.
+- In Stremio's addon protocol, the torrent stream is `infoHash` +
+  optional `fileIdx` + optional `sources` (`tracker:<url>`,
+  `dht:<hash>`). If the addon delivers poor `sources` (or no tracker,
+  relying on DHT), Stremio discovers slowly even in a healthy swarm —
+  while the same torrent in qBittorrent, added via a full magnet or
+  `.torrent`, has the release's tracker list. **This alone explains many
+  "same swarm" cases.**
+- Stremio's soft limit (§TL;DR) **turns discovery off** on reaching
+  ~21 Mbps with ≥5 peers: the peer set freezes early, possibly with
+  mediocre peers, and there is no replacement when they choke/drop.
+  qBittorrent keeps discovering and doing *peer turnover* (drops the
+  worst, dials new ones).
+- Private torrent (`private` flag): DHT/PEX/LSD forbidden by spec;
+  tracker only. If the streaming client is not on the private tracker's
+  allowlist or does not send a passkey, it gets zero peers — while
+  qBittorrent (approved client, passkey in the announce) flies. It is
+  not slowness, it is exclusion.
+- IPv6: a modern swarm has many v6-only or v6-preferring peers; a client
+  without DHT v6 (BEP 32) / without a v6 listen sees a smaller, slower
+  subset.
 
-### 2.2 Conexões, handshake, µTP vs TCP, NAT
+### 2.2 Connections, handshake, µTP vs TCP, NAT
 
-- **Teto de conexões**: 55 (Stremio default) vs 100/torrent (qBittorrent).
-  Menos conexões ⇒ menos chances de unchoke rápido e menos diversidade de
-  peças; em swarm fino (poucos seeds), cada slot conta.
-- **Slots presos em handshake**: com `btHandshakeTimeout` de 20 s, peers
-  mortos/NATados ocupam slots de conexão por muito tempo se a implementação
-  não faz *connection racing* (diala muitos em paralelo, fica com os que
-  respondem, cancela o resto). Em swarm público, fração grande dos endereços
-  anunciados está morta ou inalcançável; quem diala em série ou com
-  half-open baixo perde segundos preciosos de TTFF.
-- **Alcançabilidade de entrada**: qBittorrent com porta forwarded/UPnP recebe
-  conexões de entrada (inclusive de peers atrás de NAT que só conseguem
-  dialar). O streaming server típico não tem porta aberta ⇒ só conexões de
-  saída, subconjunto menor e enviesado do swarm.
-- **µTP (BEP 29, LEDBAT)**: congestion control que cede para tráfego
-  “foreground”. Em link com bufferbloat ou competindo com o próprio
-  download TCP, µTP pode entregar bem menos que TCP; em compensação atravessa
-  alguns NATs e não destrói a latência da casa. Cliente só-TCP perde peers
-  µTP-only; cliente que prefere µTP sempre pode ficar lento em link
-  congestionado. O libtorrent tem `mixed_mode_algorithm` para equilibrar
-  TCP/µTP; engines simples não têm esse botão.
-- **Reciprocidade/choke**: seeds e leechers unchokam quem mais faz upload
-  para eles (tit-for-tat + optimistic unchoke). Um cliente de streaming que
-  baixa só a janela do playhead, faz pouco upload e desconecta ao fechar o
-  player é um cidadão pior do swarm que um qBittorrent seedando há horas.
-  Em swarm sem seeds folgados, isso vira TTFF.
+- **Connection ceiling**: 55 (Stremio default) vs 100/torrent
+  (qBittorrent). Fewer connections ⇒ fewer chances of a fast unchoke and
+  less piece diversity; in a thin swarm (few seeds), every slot counts.
+- **Slots stuck in handshake**: with a `btHandshakeTimeout` of 20 s,
+  dead/NATed peers occupy connection slots for a long time if the
+  implementation does not do *connection racing* (dials many in parallel,
+  keeps those that reply, cancels the rest). In a public swarm, a large
+  fraction of announced addresses is dead or unreachable; whoever dials
+  serially or with a low half-open count loses precious TTFF seconds.
+- **Inbound reachability**: qBittorrent with a forwarded port/UPnP
+  receives inbound connections (including from peers behind NAT that can
+  only dial out). The typical streaming server has no open port ⇒
+  outbound connections only, a smaller and biased subset of the swarm.
+- **µTP (BEP 29, LEDBAT)**: congestion control that yields to
+  "foreground" traffic. On a link with bufferbloat or competing with its
+  own TCP download, µTP can deliver far less than TCP; in exchange it
+  crosses some NATs and does not destroy the home's latency. A TCP-only
+  client loses µTP-only peers; a client that always prefers µTP can be
+  slow on a congested link. libtorrent has `mixed_mode_algorithm` to
+  balance TCP/µTP; simple engines do not have that knob.
+- **Reciprocity/choke**: seeds and leechers unchoke whoever uploads most
+  to them (tit-for-tat + optimistic unchoke). A streaming client that
+  downloads only the playhead window, uploads little and disconnects on
+  closing the player is a worse swarm citizen than a qBittorrent that
+  has been seeding for hours. In a swarm without plentiful seeds, that
+  becomes TTFF.
 
-### 2.3 Piece picker: rarest-first vs sequencial vs deadline
+### 2.3 Piece picker: rarest-first vs sequential vs deadline
 
-Três estratégias, três objetivos:
+Three strategies, three objectives:
 
-- **Rarest-first** (default de download): maximiza saúde do swarm e
-  throughput agregado; inútil para TTFF (a peça 0 pode ser a última).
-- **Sequencial** (`sequential_download` no libtorrent; qBittorrent expõe
-  como “Download in sequential order” + “first and last pieces first”):
-  peças em ordem de índice. Simples e mantém filas cheias, mas, nas palavras
-  da doc do libtorrent, é subótimo para streaming: a peça crítica pode estar
-  pedida a um peer lento enquanto peers rápidos trabalham em peças futuras
-  — *head-of-line blocking* por peer. Também prejudica o swarm se todos
-  fazem (todos querem as mesmas peças, ninguém tem peças raras para trocar).
-- **Time-critical/deadline** (`set_piece_deadline`): cada peça tem um prazo;
-  a engine ordena peças por deadline e peers por *download queue time*
-  estimado (bytes outstanding ÷ taxa estimada do peer), pede os blocos mais
-  urgentes aos peers que entregam antes, ignora os 10% piores, e duplica
-  pedidos (busy requests) quando uma peça passa do tempo médio de download
-  + desvio. É o mecanismo desenhado para streaming; sequencial é o
-  substituto pobre dele.
+- **Rarest-first** (download default): maximizes swarm health and
+  aggregate throughput; useless for TTFF (piece 0 can be the last).
+- **Sequential** (`sequential_download` in libtorrent; qBittorrent
+  exposes it as "Download in sequential order" + "first and last pieces
+  first"): pieces in index order. Simple and keeps queues full, but, in
+  the words of the libtorrent docs, it is suboptimal for streaming: the
+  critical piece may be requested from a slow peer while fast peers work
+  on future pieces — per-peer *head-of-line blocking*. It also hurts the
+  swarm if everyone does it (everyone wants the same pieces, nobody has
+  rare pieces to trade).
+- **Time-critical/deadline** (`set_piece_deadline`): each piece has a
+  deadline; the engine orders pieces by deadline and peers by estimated
+  *download queue time* (outstanding bytes ÷ the peer's estimated rate),
+  requests the most urgent blocks from the peers that deliver sooner,
+  ignores the worst 10%, and duplicates requests (busy requests) when a
+  piece passes the mean download time + deviation. It is the mechanism
+  designed for streaming; sequential is its poor substitute.
 
-Corolários práticos:
+Practical corollaries:
 
-- **Janela larga demais dilui banda** (zero-sum, doc do libtorrent): “any
-  block you request that is not urgent takes away bandwidth from urgent
-  pieces”. Pedir 32 peças de 4 MiB de uma vez (128 MiB em voo) com 20 Mbps
-  úteis significa que a peça 0 compete com 127 MiB de futuro. TTFF pede
-  janela crítica estreita e deadlines escalonados (peça *i* devida em
-  `i × piece_time`), não “tudo devido agora”.
-- **Head+tail primeiro, mas sem roubar o head**: demux precisa dos dois
-  extremos; o tail deve ter deadline um pouco mais folgado que o head para
-  não atrasar o primeiro frame quando o índice não é bloqueante (MKV com
-  cues no fim vs MP4 com `moov` no fim têm urgências diferentes — quem sabe
-  é o demux, não o picker genérico).
-- **Duplicação/endgame**: sem re-pedir blocos de peças críticas a outro peer
-  após timeout adaptativo, um único peer lento segura o frame. Com
-  duplicação agressiva demais, banda vira redundância. O ponto certo é
-  medido (§7), não chutado.
-- **Bloco é 16 KiB**; pipelining por peer (`request_queue_time`,
-  `max_out_request_queue`) decide se um peer rápido fica faminto esperando
-  pedidos. Engine com fila rasa por peer não satura peer rápido de RTT alto.
+- **Too wide a window dilutes bandwidth** (zero-sum, libtorrent docs):
+  "any block you request that is not urgent takes away bandwidth from
+  urgent pieces". Requesting 32 pieces of 4 MiB at once (128 MiB in
+  flight) with 20 Mbps useful means piece 0 competes with 127 MiB of
+  future. TTFF wants a narrow critical window and staggered deadlines
+  (piece *i* due at `i × piece_time`), not "everything due now".
+- **Head+tail first, but without stealing from the head**: the demux
+  needs both ends; the tail should have a slightly looser deadline than
+  the head so as not to delay the first frame when the index is not
+  blocking (MKV with cues at the end vs MP4 with `moov` at the end have
+  different urgencies — the demux knows, not the generic picker).
+- **Duplication/endgame**: without re-requesting critical-piece blocks
+  from another peer after an adaptive timeout, a single slow peer holds
+  the frame. With overly aggressive duplication, bandwidth becomes
+  redundancy. The right point is measured (§7), not guessed.
+- **The block is 16 KiB**; per-peer pipelining (`request_queue_time`,
+  `max_out_request_queue`) decides whether a fast peer starves waiting
+  for requests. An engine with a shallow per-peer queue does not saturate
+  a fast, high-RTT peer.
 
-### 2.4 Cache, disco e verificação
+### 2.4 Cache, disk and verification
 
-- Cache default de **2 GiB** no Stremio: filme maior que isso expulsa o
-  começo enquanto baixa o fim; seek para trás re-baixa. “No caching” força
-  re-download a cada seek/resume. Cache em disco lento (TV, HDD USB, cartão)
-  vira gargalo de escrita/leitura e de hash.
-- **Verificação na abertura**: engines baseadas em `torrent-stream` verificam
-  peças já em disco (SHA-1 de tudo) antes do `ready`, salvo `verify: false`.
-  Reabrir um título parcialmente cacheado pode custar segundos de hash antes
-  de qualquer peer — invisível para o usuário, que só vê spinner.
-- Fastresume: qBittorrent/libtorrent e rqbit têm resume que evita rehash;
-  cliente sem resume paga o hash inteiro a cada abertura.
-- Cache de peças em RAM vs disco: servir o player de RAM elimina seek de
-  disco e cópias; mas RAM é o recurso escasso em TV. O desenho atual do
-  telaneutra-source (LRU byte-capped, head/tail pinned, 64 MiB default) é o
-  compromisso certo para desktop; TV pede cap menor e spill para disco.
+- Default cache of **2 GiB** in Stremio: a movie larger than that evicts
+  the beginning while downloading the end; seeking back re-downloads.
+  "No caching" forces a re-download on every seek/resume. Cache on slow
+  disk (TV, USB HDD, card) becomes a write/read and hash bottleneck.
+- **Verification on open**: engines based on `torrent-stream` verify
+  pieces already on disk (SHA-1 of everything) before `ready`, unless
+  `verify: false`. Reopening a partially cached title can cost seconds
+  of hashing before any peer — invisible to the user, who only sees a
+  spinner.
+- Fastresume: qBittorrent/libtorrent and rqbit have resume that avoids
+  rehashing; a client without resume pays the full hash on every open.
+- Piece cache in RAM vs disk: serving the player from RAM eliminates
+  disk seeks and copies; but RAM is the scarce resource on a TV. The
+  current telaneutra-source design (byte-capped LRU, head/tail pinned,
+  64 MiB default) is the right compromise for desktop; TV wants a
+  smaller cap and spill to disk.
 
-### 2.5 Prefetch, streaming server e player
+### 2.5 Prefetch, streaming server and player
 
-- O Stremio interpõe um **streaming server** (processo Node, porta 11470)
-  entre engine e player: torrent → HTTP Range → player. Cada seek do player
-  vira Range request; cada Range vira seleção de peças; timeouts de
-  limpeza de engine/stream podem derrubar a sessão entre pausas. O hop em si
-  (loopback) é barato; o custo é a *granularidade e o timing* dos pedidos do
-  player: players pedem em rajadas, sondam head/tail, e só então leem
-  sequencial. Se a engine só reage ao Range atual sem lookahead próprio, o
-  buffer nunca cresce além do que o player pediu.
-- **Threshold de buffer do player** domina o TTFF percebido em swarm bom:
-  se o player exige X segundos antes de apresentar, TTFF ≥ tempo de baixar
-  X segundos de mídia, mesmo com a peça 0 instantânea.
-- **Transcode**: formato não suportado ⇒ ffmpeg no meio; TTFF vira tempo de
-  probe + primeiro segmento HLS, e seek vira re-transcode. Comparar com
-  qBittorrent+mpv local (decode direto) é injusto com o torrent.
-- **Prefetch especulativo** é a alavanca que o Stremio não usa e o
-  telaneutra pode: na tela de detalhe/hover, já resolver metadata e baixar
-  head/tail dos 1–3 streams mais prováveis, com orçamento e cancelamento.
-  TTFF percebido pode cair para ~tempo de demux+buffer se o clique confirma
-  a previsão. Custo: banda/disco desperdiçados e exposição no swarm antes do
-  play — precisa ser opt-in/orçado e nunca para torrent privado.
+- Stremio interposes a **streaming server** (Node process, port 11470)
+  between engine and player: torrent → HTTP Range → player. Each player
+  seek becomes a Range request; each Range becomes a piece selection;
+  engine/stream cleanup timeouts can drop the session between pauses.
+  The hop itself (loopback) is cheap; the cost is the *granularity and
+  timing* of the player's requests: players request in bursts, probe
+  head/tail, and only then read sequentially. If the engine only reacts
+  to the current Range with no lookahead of its own, the buffer never
+  grows beyond what the player asked for.
+- **The player's buffer threshold** dominates perceived TTFF in a good
+  swarm: if the player requires X seconds before presenting, TTFF ≥ the
+  time to download X seconds of media, even with piece 0 instant.
+- **Transcode**: unsupported format ⇒ ffmpeg in the middle; TTFF becomes
+  probe time + first HLS segment, and seek becomes re-transcode.
+  Comparing with qBittorrent+local mpv (direct decode) is unfair to the
+  torrent.
+- **Speculative prefetch** is the lever Stremio does not use and
+  telaneutra can: on the detail screen/hover, already resolve metadata
+  and download head/tail of the 1–3 most likely streams, with a budget
+  and cancellation. Perceived TTFF can fall to ~demux+buffer time if the
+  click confirms the prediction. Cost: wasted bandwidth/disk and swarm
+  exposure before play — it must be opt-in/budgeted and never for a
+  private torrent.
 
-### 2.6 `fileIdx`, season packs e geometria
+### 2.6 `fileIdx`, season packs and geometry
 
-- Sem `fileIdx`, a regra do protocolo é **maior arquivo do torrent**. Em
-  pack de temporada, isso pode ser outro episódio; com `fileIdx` errado do
-  addon, o cliente baixa fielmente o arquivo errado e o player espera peças
-  que não são as do vídeo (ou toca o episódio errado “rápido”).
-- Peças são do torrent inteiro, não do arquivo: arquivo no meio do pack tem
-  offset; as peças de fronteira contêm bytes do arquivo vizinho. Picker em
-  coordenadas de arquivo precisa transladar (o `SparseReader` atual já faz:
-  índices locais + `first_piece`/`shift` na borda da engine).
-- Se a engine seleciona o torrent inteiro (todos os arquivos) em vez de só o
-  arquivo tocado, banda vaza para outros episódios/extras. qBittorrent com
-  arquivo único priorizado não tem esse vazamento; streaming server mal
-  configurado tem.
-- `fileMustInclude` (regex) e heurísticas de “maior vídeo” são fallback,
-  não verdade: quando metadata chega e o `fileIdx` não bate com um arquivo
-  de vídeo plausível, o certo é falhar rápido e tentar o próximo stream,
-  não esperar o timeout do player.
+- Without `fileIdx`, the protocol rule is **largest file in the
+  torrent**. In a season pack, that can be another episode; with a wrong
+  `fileIdx` from the addon, the client faithfully downloads the wrong
+  file and the player waits for pieces that are not the video's (or
+  plays the wrong episode "fast").
+- Pieces belong to the whole torrent, not the file: a file in the middle
+  of the pack has an offset; boundary pieces contain bytes from the
+  neighboring file. A picker in file coordinates must translate (the
+  current `SparseReader` already does: local indices +
+  `first_piece`/`shift` at the engine edge).
+- If the engine selects the whole torrent (all files) instead of only
+  the played file, bandwidth leaks to other episodes/extras. qBittorrent
+  with a single prioritized file has no such leak; a misconfigured
+  streaming server does.
+- `fileMustInclude` (regex) and "largest video" heuristics are a
+  fallback, not truth: when metadata arrives and the `fileIdx` does not
+  match a plausible video file, the right thing is to fail fast and try
+  the next stream, not wait for the player timeout.
 
 ### 2.7 Metadata (magnet/infoHash-only)
 
-- Com só `infoHash`, não há lista de arquivos, tamanhos nem piece length até
-  baixar a metadata via BEP 9 (`ut_metadata`, blocos de 16 KiB) de algum
-  peer — que precisa ser descoberto e conectado antes. Metadata grande
-  (pack com milhares de arquivos) = centenas de blocos; peer que rejeita
-  (`reject`) ou some no meio reinicia o relógio.
-- qBittorrent com `.torrent` pula essa fase inteira. Magnet com trackers
-  bons resolve metadata em ~1 s; infoHash pelado com DHT fria pode levar
-  dezenas de segundos — e o usuário atribui tudo a “download lento”.
-- Cache de metadata por infoHash (persistente) elimina t5 em replays e em
-  troca de stream do mesmo release. É barato e o Stremio não expõe isso
-  como garantia.
+- With only an `infoHash`, there is no file list, sizes or piece length
+  until the metadata is downloaded via BEP 9 (`ut_metadata`, 16 KiB
+  blocks) from some peer — which must be discovered and connected first.
+  Large metadata (a pack with thousands of files) = hundreds of blocks;
+  a peer that rejects (`reject`) or vanishes midway restarts the clock.
+- qBittorrent with a `.torrent` skips this whole phase. A magnet with
+  good trackers resolves metadata in ~1 s; a bare infoHash with a cold
+  DHT can take tens of seconds — and the user attributes it all to "slow
+  download".
+- A metadata cache per infoHash (persistent) eliminates t5 on replays and
+  on switching streams of the same release. It is cheap and Stremio does
+  not expose it as a guarantee.
 
-### 2.8 Tabela-resumo: defaults que explicam a dor
+### 2.8 Summary table: defaults that explain the pain
 
-Valores de Stremio: dumps de `server-settings.json` publicados (perfil
-default, server 4.19–4.20.8; “fast” e “ultra_fast” de configs publicadas com
-esses perfis — tratar como ordem de grandeza, não como spec atual fechada).
-qBittorrent: defaults reportados e conferidos contra 5.2.4/5.3.1 por guias
-recentes; confirmar na versão pinada do benchmark.
+Stremio values: published `server-settings.json` dumps (default profile,
+server 4.19–4.20.8; "fast" and "ultra_fast" from published configs with
+those profiles — treat as order of magnitude, not as a closed current
+spec). qBittorrent: reported defaults checked against 5.2.4/5.3.1 by
+recent guides; confirm on the benchmark's pinned version.
 
 | Knob | Stremio Default | Stremio Fast* | Stremio Ultra Fast* | qBittorrent default |
 |---|---|---|---|---|
-| Max conexões | 55 | 200 | 400 | 500 global / 100 por torrent |
-| Soft limit (para descoberta) | 2,5 MiB/s (~21 Mbps) | 4 MiB/s | 8 MiB/s | — (não para descoberta) |
-| Hard limit de download | 3,5 MiB/s (~29 Mbps) | 37,5 MiB/s (~315 Mbps) | 75 MiB/s (~629 Mbps) | ilimitado |
-| Min peers p/ estável | 5 | 10 | 10 | — |
-| Handshake timeout | 20 s | 20 s | 25 s | libtorrent (adaptativo) |
-| Request timeout | 4 s | 4 s | 6 s | libtorrent (adaptativo por peça) |
-| Cache | 2 GiB | 2 GiB | 2 GiB | disco inteiro, fastresume |
-| Picker | seleção por Range (torrent-stream) | idem | idem | rarest-first; sequencial opcional |
-| Sessão | engine sob demanda | idem | idem | quente, DHT persistente |
+| Max connections | 55 | 200 | 400 | 500 global / 100 per torrent |
+| Soft limit (stops discovery) | 2.5 MiB/s (~21 Mbps) | 4 MiB/s | 8 MiB/s | — (does not stop discovery) |
+| Download hard limit | 3.5 MiB/s (~29 Mbps) | 37.5 MiB/s (~315 Mbps) | 75 MiB/s (~629 Mbps) | unlimited |
+| Min peers for stable | 5 | 10 | 10 | — |
+| Handshake timeout | 20 s | 20 s | 25 s | libtorrent (adaptive) |
+| Request timeout | 4 s | 4 s | 6 s | libtorrent (adaptive per piece) |
+| Cache | 2 GiB | 2 GiB | 2 GiB | whole disk, fastresume |
+| Picker | selection by Range (torrent-stream) | same | same | rarest-first; sequential optional |
+| Session | on-demand engine | same | same | warm, persistent DHT |
 
-\* Perfis Fast/Ultra Fast conforme configs publicadas; o ponto não é o número
-exato, é que **o Default é um perfil de economia** (banda, conexões, RAM de
-TV) sendo comparado com um cliente de download sem teto.
+\* Fast/Ultra Fast profiles per published configs; the point is not the
+exact number, it is that **Default is an economy profile** (bandwidth,
+connections, TV RAM) being compared with a download client with no
+ceiling.
 
-## 3. Por que o qBittorrent “ganha” mesmo sem sequencial
+## 3. Why qBittorrent "wins" even without sequential
 
-1. Ele mede outra coisa: velocidade instantânea agregada e % do torrent.
-   Rarest-first satura o link com qualquer peça; o usuário vê MB/s altos
-   mesmo sem nenhuma peça tocável em ordem.
-2. Quando o usuário abre o arquivo parcial no player, já se passaram minutos
-   de download quente; head/tail provavelmente já chegaram (com “first and
-   last pieces first”, certamente).
-3. Sessão quente + porta aberta + upload acumulado = unchokes melhores.
-4. Sem teto de 29 Mbps, sem parada de descoberta, com 100 conexões/torrent.
-5. libtorrent: picker, timeouts adaptativos, peer turnover, µTP+TCP,
-   fastresume, cache de disco maduros há 15+ anos.
+1. It measures something else: aggregate instantaneous speed and % of the
+   torrent. Rarest-first saturates the link with any piece; the user
+   sees high MB/s even without any piece playable in order.
+2. When the user opens the partial file in the player, minutes of warm
+   download have already passed; head/tail have probably already arrived
+   (with "first and last pieces first", certainly).
+3. Warm session + open port + accumulated upload = better unchokes.
+4. No 29 Mbps ceiling, no discovery stop, with 100 connections/torrent.
+5. libtorrent: picker, adaptive timeouts, peer turnover, µTP+TCP,
+   fastresume, disk cache mature for 15+ years.
 
-Conclusão: o alvo do telaneutra não é “bater o número de MB/s do
-qBittorrent”, é **TTFF/seek/stall melhores que o Stremio no mesmo swarm e
-não piores que um libtorrent bem dirigido por deadlines** — com o
-qBittorrent sequencial como referência de sanidade, não como teto teórico.
+Conclusion: telaneutra's target is not "beat qBittorrent's MB/s number",
+it is **better TTFF/seek/stall than Stremio in the same swarm and no
+worse than a libtorrent well driven by deadlines** — with sequential
+qBittorrent as a sanity reference, not as a theoretical ceiling.
 
-## 4. Engines candidatas
+## 4. Candidate engines
 
 ### 4.1 libtorrent (C++, via FFI)
 
-- A favor: `set_piece_deadline` time-critical completo (fila por peer,
-  timeout adaptativo, busy requests), DHT/PEX/LSD/µTP/IPv6, v1+v2/híbrido,
-  fastresume, file priorities, `sequential_download` se quiser, alerts para
-  telemetria fina. É a engine do qBittorrent: benchmark contra ele isola
-  *política* (deadlines) de *engine*.
-- Contra: dependência C++ grande (binário, build multiplataforma, FFI
-  unsafe na borda), settings_pack enorme e fácil de tunar errado, licença
-  BSD (ok), e o risco de importar complexidade que o projeto evita. Rust
-  bindings existentes variam em manutenção — avaliar pin/fork próprio fino.
-- Papel no benchmark: **teto de referência** e candidata real.
+- For: complete time-critical `set_piece_deadline` (per-peer queue,
+  adaptive timeout, busy requests), DHT/PEX/LSD/µTP/IPv6, v1+v2/hybrid,
+  fastresume, file priorities, `sequential_download` if wanted, alerts
+  for fine telemetry. It is qBittorrent's engine: benchmarking against
+  it isolates *policy* (deadlines) from *engine*.
+- Against: a large C++ dependency (binary, multiplatform build, unsafe
+  FFI at the edge), a huge settings_pack that is easy to tune wrong, BSD
+  license (ok), and the risk of importing complexity the project avoids.
+  Existing Rust bindings vary in maintenance — evaluate pinning/forking a
+  thin one of our own.
+- Role in the benchmark: **reference ceiling** and a real candidate.
 
 ### 4.2 rqbit / librqbit (Rust)
 
-- A favor: Rust puro, streaming com seek por Range já existente, BEPs
-  declarados incluem DHT (5/32), PEX (11), metadata (9), LSD (14), UDP
-  tracker (15), privado (27), µTP (29), file selection em magnet (53);
-  `SessionOptions` expõe DHT, trackers, listen, connect, `peer_limit`,
-  fastresume, rate limits. Alinha com o comentário atual em
-  `crates/telaneutra-source/src/torrent.rs` (“librqbit is the planned adapter”).
-- Contra/limites a verificar na versão pinada: download **sequencial é o
-  default e a única opção** declarada; não há API pública de deadline por
-  peça comparável ao libtorrent — a priorização de streaming é interna
-  (peças do stream são priorizadas) e a ordem entre arquivos é por
-  prioridade de arquivo, não por zona/deadline do nosso picker. Ou seja:
-  nosso picker puro (head/tail/critical/lookahead/background, duplicação
-  crítica) **não é honrável** por um adapter fino sobre a API pública atual;
-  ou aceitamos a política interna do rqbit, ou contribuímos/forkamos um
-  hook de prioridades, ou o trait `TorrentEngine` muda de contrato.
-  Também: só v1 (declarado em versões antigas; confirmar v2 na pinada),
-  licença própria do repo (ler antes de redistribuir).
-- Papel no benchmark: candidata real pela ergonomia Rust; precisa provar
-  TTFF/seek sem deadlines expostos.
+- For: pure Rust, streaming with Range seek already existing, declared
+  BEPs include DHT (5/32), PEX (11), metadata (9), LSD (14), UDP tracker
+  (15), private (27), µTP (29), file selection in magnet (53);
+  `SessionOptions` exposes DHT, trackers, listen, connect, `peer_limit`,
+  fastresume, rate limits. Aligns with the current comment in
+  `crates/telaneutra-source/src/torrent.rs` ("librqbit is the planned
+  adapter").
+- Against/limits to verify in the pinned version: **sequential download
+  is the default and the only declared option**; there is no public
+  per-piece deadline API comparable to libtorrent's — streaming
+  prioritization is internal (stream pieces are prioritized) and the
+  order between files is by file priority, not by our picker's
+  zone/deadline. That is: our pure picker (head/tail/critical/lookahead/
+  background, critical duplication) **cannot be honored** by a thin
+  adapter over the current public API; either we accept rqbit's
+  internal policy, or we contribute/fork a priority hook, or the
+  `TorrentEngine` trait changes contract. Also: v1 only (declared in old
+  versions; confirm v2 in the pinned one), the repo's own license (read
+  before redistributing).
+- Role in the benchmark: a real candidate for Rust ergonomics; it must
+  prove TTFF/seek without exposed deadlines.
 
-### 4.3 qBittorrent (referência, não candidata)
+### 4.3 qBittorrent (reference, not a candidate)
 
-- libtorrent + UI + defaults de download. No benchmark entra headless
-  (`qbittorrent-nox`, WebAPI) em dois modos: sequencial+first/last (o que o
-  usuário faria) e rarest-first (controle de throughput). Se o telaneutra
-  com deadlines não bater o qBittorrent sequencial em TTFF/seek no swarm
-  controlado, a política está errada — não a engine.
+- libtorrent + UI + download defaults. In the benchmark it enters
+  headless (`qbittorrent-nox`, WebAPI) in two modes: sequential+first/
+  last (what the user would do) and rarest-first (throughput control).
+  If telaneutra with deadlines does not beat sequential qBittorrent on
+  TTFF/seek in the controlled swarm, the policy is wrong — not the
+  engine.
 
-### 4.4 Stremio streaming server (referência da dor)
+### 4.4 Stremio streaming server (reference for the pain)
 
-- Se disponível no ambiente de teste, entra como referência “estado atual”
-  nos perfis Default e Ultra Fast, via HTTP Range como o player real faz.
-  Não é candidata; é a linha de base que o usuário sente. Internals atuais
-  são fechados: tratar como caixa-preta medida, não como spec.
+- If available in the test environment, it enters as the "current state"
+  reference in the Default and Ultra Fast profiles, via HTTP Range as
+  the real player does. It is not a candidate; it is the baseline the
+  user feels. Current internals are closed: treat it as a measured black
+  box, not as a spec.
 
-## 5. O que o telaneutra-source já tem (e o que falta na borda)
+## 5. What telaneutra-source already has (and what is missing at the edge)
 
-Já existe, em arquivos ainda não necessariamente ligados no `lib.rs`:
+Already exists, in files not necessarily wired into `lib.rs` yet:
 
-- `picker.rs`: picker puro e determinístico — zonas
-  Head/Tail/Critical/Lookahead/Background, deadlines por bitrate
-  (`now + (piece_start − playhead)/bitrate`), background rarest-first com
-  disponibilidade zero por último, duplicação só crítica/velha/deadline
-  perto, defaults: head/tail 2 peças, critical 10 s, lookahead 60 s,
-  fallback 8/32 MiB, `max_inflight` 32, duplicar após 3 s, slack 5 s,
-  máx. 2 cópias.
-- `sparse.rs`: `SparseReader` sobre peças verificadas, bitmap+LRU
-  byte-capped (64 MiB default), head/tail pinned, seek com geração +
-  cancelamento, tradução arquivo→torrent na borda.
-- `torrent.rs`: trait `TorrentEngine` — só peças verificadas expostas,
-  deadlines consultivos, duplicação crítica, cancelamento best-effort.
+- `picker.rs`: a pure, deterministic picker — Head/Tail/Critical/
+  Lookahead/Background zones, bitrate-based deadlines
+  (`now + (piece_start − playhead)/bitrate`), rarest-first background
+  with zero availability last, duplication only critical/old/near-
+  deadline, defaults: head/tail 2 pieces, critical 10 s, lookahead 60 s,
+  fallback 8/32 MiB, `max_inflight` 32, duplicate after 3 s, slack 5 s,
+  max 2 copies.
+- `sparse.rs`: `SparseReader` over verified pieces, bitmap+byte-capped
+  LRU (64 MiB default), head/tail pinned, seek with generation +
+  cancellation, file→torrent translation at the edge.
+- `torrent.rs`: `TorrentEngine` trait — only verified pieces exposed,
+  advisory deadlines, critical duplication, best-effort cancellation.
 
-Críticas que o benchmark deve confirmar/refutar:
+Criticisms the benchmark must confirm/refute:
 
-1. `max_inflight: 32` peças é janela enorme com peças de 4–16 MiB
-   (128–512 MiB em voo): dilui banda e atrasa a peça crítica (zero-sum).
-   Inflight deveria derivar de `min(janela_critica_bytes, BDP estimado)`
-   e do piece length, não ser constante.
-2. Head/tail e peça no playhead com deadline `now` achata a urgência:
-   deadlines escalonados por tempo-de-peça (`deadline_i = now + i·T_peça`)
-   concentram banda na primeira peça e melhoram t9/t12.
-3. Duplicar só após 3 s fixos é lento quando a peça média chega em 300 ms e
-   agressivo quando chega em 10 s: timeout deve ser adaptativo
-   (média + desvio do tempo de peça, como o libtorrent) com piso/teto.
-4. Background rarest-first só deveria gastar banda com buffer saudável
-   (ex.: buffered_ahead > lookahead/2 e goodput > 1,5× bitrate); senão é
-   roubo de banda do playhead.
-5. O trait não expõe: metadata assíncrona/cache, fontes de descoberta
-   (trackers/DHT/peers conhecidos), seleção de arquivo/prioridades,
-   estatísticas por peer/transporte, limites de conexão, nem eventos de
-   estágio (t3–t9). Sem isso, nem telemetria de TTFF nem tuning são
-   possíveis. Proposta de extensão do contrato está em §6.3 — desenho, não
-   edição de crate.
+1. `max_inflight: 32` pieces is a huge window with 4–16 MiB pieces
+   (128–512 MiB in flight): it dilutes bandwidth and delays the critical
+   piece (zero-sum). Inflight should derive from
+   `min(critical_window_bytes, estimated BDP)` and the piece length, not
+   be a constant.
+2. Head/tail and the piece at the playhead with deadline `now` flatten
+   urgency: deadlines staggered by piece time
+   (`deadline_i = now + i·T_piece`) concentrate bandwidth on the first
+   piece and improve t9/t12.
+3. Duplicating only after a fixed 3 s is slow when the average piece
+   arrives in 300 ms and aggressive when it arrives in 10 s: the timeout
+   must be adaptive (mean + deviation of piece time, like libtorrent)
+   with a floor/ceiling.
+4. Rarest-first background should only spend bandwidth with a healthy
+   buffer (e.g. buffered_ahead > lookahead/2 and goodput > 1.5× bitrate);
+   otherwise it is stealing bandwidth from the playhead.
+5. The trait does not expose: asynchronous metadata/cache, discovery
+   sources (trackers/DHT/known peers), file selection/priorities,
+   per-peer/transport statistics, connection limits, or stage events
+   (t3–t9). Without that, neither TTFF telemetry nor tuning is possible.
+   A proposed contract extension is in §6.3 — design, not a crate edit.
 
-## 6. Solução superior do telaneutra
+## 6. telaneutra's superior solution
 
-Princípio: **remover estágios e esperas, não só acelerar o download.**
+Principle: **remove stages and waits, not just speed up the download.**
 
-### 6.1 Sessão quente, descoberta paralela, prefetch orçado
+### 6.1 Warm session, parallel discovery, budgeted prefetch
 
-- Uma sessão torrent por processo (não por play): DHT com tabela de
-  roteamento persistida, cache de peers/trackers/metadata por infoHash,
-  listen TCP+µTP com UPnP/NAT-PMP opt-in, IPv4+IPv6.
-- Ao resolver streams de um título, registrar candidatos; na tela de
-  detalhe (ou hover/foco prolongado), prefetch especulativo orçado dos
-  top-N: metadata + head/tail apenas, com teto de banda/disco, cancelamento
-  ao sair da tela, nunca em torrent privado, e respeito a rede medida.
-  Isso move t3–t10 para antes do clique.
-- Descoberta em paralelo total: todos os trackers de todos os tiers ao
-  mesmo tempo (não em série), DHT `get_peers` imediato, LSD, peers em cache
-  dialados na hora; PEX alimenta reposição. Parar descoberta por *buffer
-  alvo atingido*, nunca por teto de velocidade estilo soft limit.
-- Connection racing: dialar em leque (half-open generoso), handshake com
-  timeout curto para *tentativa* (ex.: 5–8 s) mantendo tentativas em voo,
-  ficar com os primeiros que completam extended handshake e têm peças
-  úteis; peer turnover contínuo descartando choked/inúteis.
+- One torrent session per process (not per play): DHT with a persisted
+  routing table, peer/tracker/metadata cache per infoHash, TCP+µTP
+  listen with opt-in UPnP/NAT-PMP, IPv4+IPv6.
+- On resolving a title's streams, register candidates; on the detail
+  screen (or prolonged hover/focus), budgeted speculative prefetch of
+  the top-N: metadata + head/tail only, with a bandwidth/disk ceiling,
+  cancellation on leaving the screen, never on a private torrent, and
+  respect for metered networks. This moves t3–t10 to before the click.
+- Fully parallel discovery: all trackers of all tiers at the same time
+  (not serially), immediate DHT `get_peers`, LSD, cached peers dialed
+  right away; PEX feeds replacement. Stop discovery by *target buffer
+  reached*, never by a soft-limit-style speed ceiling.
+- Connection racing: fan-out dialing (generous half-open), handshake
+  with a short *attempt* timeout (e.g. 5–8 s) while keeping attempts in
+  flight, keep the first ones that complete the extended handshake and
+  have useful pieces; continuous peer turnover dropping choked/useless
+  peers.
 
-### 6.2 Picker por deadline, janela adaptativa, leitura in-process
+### 6.2 Deadline picker, adaptive window, in-process reading
 
-- Manter o picker puro como política; engine (libtorrent) executa deadlines
-  ou (rqbit) recebe prioridades equivalentes se o hook existir. Zonas e
-  deadlines escalonados; janela crítica = `max(2 peças, bitrate × 5–10 s)`
-  limitada em bytes; lookahead cresce só com folga de banda; background só
-  com buffer cheio.
-- Sem hop HTTP: demux lê do `RangeReader`/`SparseReader` in-process.
-  Probe do demux vira pedidos head/tail explícitos com deadline, não Range
-  requests que a engine precisa reinterpretar. Seek = nova geração +
-  cancelamento imediato dos deadlines antigos (já desenhado).
-- Só peças verificadas ao demux (contrato atual). *Partial-piece streaming*
-  (entregar blocos antes do hash) cortaria t9, mas quebra o contrato de
-  integridade e pode alimentar lixo ao decoder; só reconsiderar com prova
-  de ganho grande no benchmark e isolamento do decoder — default: não.
-- Cache: RAM LRU para janela quente + spill em disco com fastresume e
-  metadata cache; cap por plataforma (desktop ≥ 512 MiB–2 GiB configurável,
-  TV menor), head/tail pinned, eviction que nunca expulsa a janela do
-  playhead. “No caching” não pode significar re-baixar a cada seek dentro
-  da sessão.
-- Upload cidadão: servir peças da janela/cache com slots razoáveis enquanto
-  toca (reciprocidade melhora unchoke); parar ao fechar, sem seedar escondido.
+- Keep the pure picker as policy; the engine (libtorrent) executes
+  deadlines or (rqbit) receives equivalent priorities if the hook
+  exists. Zones and staggered deadlines; critical window =
+  `max(2 pieces, bitrate × 5–10 s)` bounded in bytes; lookahead grows
+  only with bandwidth headroom; background only with a full buffer.
+- No HTTP hop: the demux reads from the in-process
+  `RangeReader`/`SparseReader`. Demux probing becomes explicit head/tail
+  requests with deadlines, not Range requests the engine must
+  reinterpret. Seek = new generation + immediate cancellation of the old
+  deadlines (already designed).
+- Only verified pieces to the demux (current contract). *Partial-piece
+  streaming* (delivering blocks before the hash) would cut t9, but
+  breaks the integrity contract and can feed garbage to the decoder;
+  only reconsider with proof of a large gain in the benchmark and
+  decoder isolation — default: no.
+- Cache: RAM LRU for the hot window + disk spill with fastresume and
+  metadata cache; per-platform cap (desktop ≥ 512 MiB–2 GiB configurable,
+  TV smaller), head/tail pinned, eviction that never evicts the playhead
+  window. "No caching" must not mean re-downloading on every seek within
+  the session.
+- Citizen upload: serve pieces from the window/cache with reasonable
+  slots while playing (reciprocity improves unchoke); stop on close,
+  without hidden seeding.
 
-### 6.3 Contrato de engine necessário (desenho)
+### 6.3 Required engine contract (design)
 
-Além do trait atual, o adapter precisa expor — de forma tipada e sem vazar
-a engine para cima:
+Beyond the current trait, the adapter must expose — in a typed way and
+without leaking the engine upward:
 
 ```text
 add(info_hash, sources{trackers, dht_nodes, peers}, file_idx|file_must_include)
-metadata() -> Pending | Ready{files, piece_len}   // com cache persistente
+metadata() -> Pending | Ready{files, piece_len}   // with persistent cache
 select_file(idx) / set_file_priorities(...)
 request(pieces[{idx, deadline, duplicate}], generation) / cancel(generation)
 availability() -> per-piece counts (background rarest-first)
@@ -460,228 +493,237 @@ set_limits(connections, half_open, upload_slots, rate_caps?)
 events: MetadataReady, PeerConnected, FirstUnchoke, PieceVerified(idx)
 ```
 
-Se a engine escolhida não honra `deadline`/`duplicate`, isso deve ser
-explícito no tipo (capability), não um comentário — para o picker adaptar a
-janela em vez de fingir controle que não tem.
+If the chosen engine does not honor `deadline`/`duplicate`, that must be
+explicit in the type (capability), not a comment — so the picker adapts
+the window instead of pretending to have control it does not have.
 
-### 6.4 Telemetria que o usuário vê
+### 6.4 Telemetry the user sees
 
-Overlay de diagnóstico (opt-in): estágio atual (“buscando peers via DHT”,
-“metadata 62%”, “aguardando peça inicial — 14 peers, 3 unchoked”),
-buffered-ahead em segundos, goodput vs bitrate, e a causa provável quando
-trava (poucos peers / teto de perfil / metadata / transcode). Metade da dor
-“Stremio lento” é spinner sem explicação; a outra metade é o teto de 29 Mbps.
+Diagnostic overlay (opt-in): current stage ("looking for peers via DHT",
+"metadata 62%", "waiting for the initial piece — 14 peers, 3 unchoked"),
+buffered-ahead in seconds, goodput vs bitrate, and the likely cause when
+it stalls (few peers / profile ceiling / metadata / transcode). Half of
+the "slow Stremio" pain is a spinner with no explanation; the other half
+is the 29 Mbps ceiling.
 
-## 7. Tuning: conexões e deadlines (valores para testar, não dogma)
+## 7. Tuning: connections and deadlines (values to test, not dogma)
 
-Perfis propostos como pontos de partida do benchmark; o default final sai
-dos dados, por plataforma.
+Profiles proposed as benchmark starting points; the final default comes
+from the data, per platform.
 
-| Knob | Desktop (ponto de partida) | TV / rede fraca | Por quê |
+| Knob | Desktop (starting point) | TV / weak network | Why |
 |---|---|---|---|
-| Conexões/torrent | 100–200 | 55–100 | diversidade de unchoke sem esmagar roteador/CPU |
-| Half-open / racing | 50–100 tentativas em voo | 25–50 | peers mortos não ocupam slot |
-| Handshake timeout (tentativa) | 5–8 s | 8–12 s | RTT alto existe; slot preso não pode |
-| Request timeout | adaptativo: média peça + ½ desvio, piso 2 s teto 15 s | idem | fixo de 4 s é curto p/ peça grande, longo p/ peça pequena |
-| Upload slots | 4–8/torrent, rate-based se houver | 2–4 | reciprocidade sem saturar uplink |
-| Rate cap download | nenhum; parar descoberta por buffer alvo | cap opcional do usuário | soft limit estilo Stremio é o anti-padrão |
-| Janela crítica | bitrate×8 s, mín. 2 peças, máx. 64 MiB | bitrate×12 s | absorve jitter sem diluir |
-| Lookahead | bitrate×60 s com folga de banda | bitrate×45 s | buffer cresce só se sobra banda |
-| Deadlines | escalonados: `now + i·(piece_bytes/bitrate)`; tail = head + 1–2 s | idem | concentra na primeira peça |
-| Duplicação | após timeout adaptativo, máx. 2–3 cópias, só crítica | máx. 2 | resgata head-of-line sem redundância grande |
-| `max_inflight` | derivado: janela_crítica_bytes/piece_len + margem | idem | constante 32 dilui com peça grande |
-| Background | só se buffered > lookahead/2 e goodput > 1,5×bitrate | desligado | saúde do swarm sem roubar playhead |
+| Connections/torrent | 100–200 | 55–100 | unchoke diversity without crushing router/CPU |
+| Half-open / racing | 50–100 attempts in flight | 25–50 | dead peers do not occupy a slot |
+| Handshake timeout (attempt) | 5–8 s | 8–12 s | high RTT exists; a stuck slot must not |
+| Request timeout | adaptive: mean piece + ½ deviation, floor 2 s ceiling 15 s | same | fixed 4 s is short for a large piece, long for a small piece |
+| Upload slots | 4–8/torrent, rate-based if available | 2–4 | reciprocity without saturating the uplink |
+| Download rate cap | none; stop discovery by target buffer | optional user cap | Stremio-style soft limit is the anti-pattern |
+| Critical window | bitrate×8 s, min. 2 pieces, max. 64 MiB | bitrate×12 s | absorbs jitter without diluting |
+| Lookahead | bitrate×60 s with bandwidth headroom | bitrate×45 s | buffer grows only if bandwidth is spare |
+| Deadlines | staggered: `now + i·(piece_bytes/bitrate)`; tail = head + 1–2 s | same | concentrates on the first piece |
+| Duplication | after adaptive timeout, max. 2–3 copies, critical only | max. 2 | rescues head-of-line without large redundancy |
+| `max_inflight` | derived: critical_window_bytes/piece_len + margin | same | constant 32 dilutes with a large piece |
+| Background | only if buffered > lookahead/2 and goodput > 1.5×bitrate | off | swarm health without stealing from the playhead |
 
-Interações a respeitar: conexões demais em Wi-Fi/roteador fraco pioram
-perda e latência (µTP cede, TCP retransmite); deadline apertado demais em
-todas as peças = nenhum deadline (a engine volta a sequencial); duplicação
-+ janela larga = redundância que o benchmark deve medir em bytes, não em
-sensação.
+Interactions to respect: too many connections on weak Wi-Fi/router worsen
+loss and latency (µTP yields, TCP retransmits); too tight a deadline on
+every piece = no deadline (the engine falls back to sequential);
+duplication + wide window = redundancy the benchmark must measure in
+bytes, not in feeling.
 
-## 8. Benchmark reproduzível: libtorrent vs rqbit vs qBittorrent
+## 8. Reproducible benchmark: libtorrent vs rqbit vs qBittorrent
 
-Objetivo: decidir engine e tuning por TTFF/seek/stall em swarm controlado,
-não por throughput de download completo.
+Objective: decide engine and tuning by TTFF/seek/stall in a controlled
+swarm, not by full-download throughput.
 
-### 8.1 Mídia de teste legal e determinística
+### 8.1 Legal, deterministic test media
 
-Primária (gerada por nós, sem direito de terceiro):
+Primary (generated by us, no third-party rights):
 
-- Vídeo sintético via ffmpeg (`testsrc2`/ruído para incompressível) em
-  MKV e MP4, bitrates 5 / 20 / 50 Mbps, durações 10 min e 60 min;
-  variantes `moov` no início vs fim, MKV com cues no fim.
-- Pack multi-arquivo: 8 episódios sintéticos + extras + legendas, para
-  testar `fileIdx` no meio do pack e vazamento para outros arquivos.
-- Torrents criados pelo harness com piece length 256 KiB / 1 MiB / 4 MiB,
-  flag privada on/off, announce só para o tracker local. Hashes e arquivos
-  versionados por seed de geração; nada de swarm público na medição
-  primária.
+- Synthetic video via ffmpeg (`testsrc2`/noise for incompressibility) in
+  MKV and MP4, bitrates 5 / 20 / 50 Mbps, durations 10 min and 60 min;
+  `moov` at the start vs end variants, MKV with cues at the end.
+- Multi-file pack: 8 synthetic episodes + extras + subtitles, to test
+  `fileIdx` in the middle of the pack and leakage to other files.
+- Torrents created by the harness with piece length 256 KiB / 1 MiB /
+  4 MiB, private flag on/off, announce only to the local tracker. Hashes
+  and files versioned by generation seed; no public swarm in the primary
+  measurement.
 
-Secundária (realismo, ainda legal): Big Buck Bunny / Sintel (Blender,
-CC BY 3.0; torrents públicos do WebTorrent) **seedados por nós** no swarm
-controlado — mesmo conteúdo real, rede nossa. Swarm público só como
-sanidade qualitativa separada, nunca como número de decisão (não é
-reproduzível nem “mesmo swarm” entre execuções).
+Secondary (realism, still legal): Big Buck Bunny / Sintel (Blender,
+CC BY 3.0; public WebTorrent torrents) **seeded by us** in the controlled
+swarm — same real content, our network. Public swarm only as separate
+qualitative sanity, never as a decision number (it is not reproducible
+nor the "same swarm" between runs).
 
-### 8.2 Swarm controlado
+### 8.2 Controlled swarm
 
-- Peers em containers/netns isolados, um processo por peer, papéis:
-  seeds completos, leechers parciais com matriz de disponibilidade
-  conhecida (ex.: head raro, tail só em 1 peer, buraco no meio), peers
-  lentos/rápidos, peer que choka após X s, churn (entra/sai em tempos
-  roteirizados).
-- Rede moldada com `tc netem`/`tbf` por peer: taxa de upload por peer
-  (0,5 / 2 / 10 Mbps), RTT (5 / 50 / 150 ms), perda (0 / 0,5 / 2 %),
-  jitter. Loopback puro é proibido como cenário de decisão (rápido demais,
-  esconde picker/timeout).
-- Tracker local (UDP+HTTP) e DHT local/bootstrap controlado; cenários de
-  descoberta separados dos de picker:
-  - **Picker isolado**: lista de peers injetada (`x.pe`/add_peer), metadata
-    conhecida (`.torrent`), descoberta desligada. Mede picker/deadline.
-  - **Descoberta**: só tracker / só DHT fria / só DHT quente / fontes pobres
-    estilo addon (sem tracker) / privado só-tracker.
-  - **Metadata**: magnet sem metadata, metadata pequena vs pack grande.
-- NAT: cenário com porta fechada (só saída) vs aberta, para quantificar o
-  ganho de alcançabilidade em vez de atribuí-lo à engine.
+- Peers in isolated containers/netns, one process per peer, roles:
+  complete seeds, partial leechers with a known availability matrix
+  (e.g. rare head, tail on only 1 peer, hole in the middle), slow/fast
+  peers, a peer that chokes after X s, churn (joins/leaves at scripted
+  times).
+- Network shaped with `tc netem`/`tbf` per peer: per-peer upload rate
+  (0.5 / 2 / 10 Mbps), RTT (5 / 50 / 150 ms), loss (0 / 0.5 / 2 %),
+  jitter. Pure loopback is forbidden as a decision scenario (too fast,
+  hides picker/timeout).
+- Local tracker (UDP+HTTP) and local/controlled-bootstrap DHT; discovery
+  scenarios separate from picker scenarios:
+  - **Isolated picker**: injected peer list (`x.pe`/add_peer), known
+    metadata (`.torrent`), discovery off. Measures picker/deadline.
+  - **Discovery**: tracker only / cold DHT only / warm DHT only /
+    addon-style poor sources (no tracker) / private tracker-only.
+  - **Metadata**: magnet without metadata, small metadata vs large pack.
+- NAT: closed-port scenario (outbound only) vs open, to quantify the
+  reachability gain instead of attributing it to the engine.
 
-### 8.3 Clientes sob teste (mesma carga, mesmo driver)
+### 8.3 Clients under test (same load, same driver)
 
-Um **driver de player virtual** único comanda todos: probe head→tail→head,
-consumo sequencial à taxa do bitrate, threshold inicial (2 s de mídia),
-seeks roteirizados (10 % / 50 % / 90 %, e volta), pausa/resume. Quem não
-tem a peça quando o relógio virtual chega nela registra stall.
+A single **virtual player driver** commands everyone: head→tail→head
+probe, sequential consumption at the bitrate rate, initial threshold
+(2 s of media), scripted seeks (10 % / 50 % / 90 %, and back),
+pause/resume. Whoever does not have the piece when the virtual clock
+reaches it records a stall.
 
-| Cliente | Como entra | Modos |
+| Client | How it enters | Modes |
 |---|---|---|
-| libtorrent (harness externo ao repo, binário pinado) | deadlines do nosso picker via `set_piece_deadline` | deadline / sequencial / rarest (controle) |
-| rqbit/librqbit (versão pinada) | stream Range da lib/HTTP, `only_files` = arquivo alvo | default / peer_limit variado |
-| qBittorrent-nox (versão pinada) | WebAPI, arquivo priorizado, leitura do arquivo parcial | sequencial+first/last / rarest |
-| Stremio server (se disponível) | HTTP Range como player real | Default / Ultra Fast (referência) |
-| telaneutra (futuro) | `RangeReader` in-process | picker atual / picker tunado |
+| libtorrent (harness external to the repo, pinned binary) | our picker's deadlines via `set_piece_deadline` | deadline / sequential / rarest (control) |
+| rqbit/librqbit (pinned version) | library/HTTP Range stream, `only_files` = target file | default / varied peer_limit |
+| qBittorrent-nox (pinned version) | WebAPI, prioritized file, reading the partial file | sequential+first/last / rarest |
+| Stremio server (if available) | HTTP Range as the real player | Default / Ultra Fast (reference) |
+| telaneutra (future) | in-process `RangeReader` | current picker / tuned picker |
 
-Justiça da comparação: mesmo `fileIdx` e só esse arquivo selecionado, cache
-frio (diretórios novos) salvo cenário warm explícito, mesmo teto de upload,
-mesma porta/NAT, mesmo conjunto inicial de peers, relógio monotônico do
-harness. Onde a interface difere (HTTP Range vs leitura direta), medir os
-dois modos e reportar o custo do hop separadamente — não esconder no TTFF.
+Fairness of the comparison: same `fileIdx` and only that file selected,
+cold cache (new directories) unless an explicit warm scenario, same
+upload ceiling, same port/NAT, same initial peer set, the harness's
+monotonic clock. Where the interface differs (HTTP Range vs direct
+reading), measure both modes and report the hop cost separately — do not
+hide it in TTFF.
 
-### 8.4 Cenários (matriz mínima)
+### 8.4 Scenarios (minimum matrix)
 
-1. Swarm saudável: 20 seeds × 2 Mbps, RTT 50 ms, peça 1 MiB, 20 Mbps.
-2. Swarm fino: 3 seeds × 1 Mbps + 10 leechers parciais (bitrate 5 Mbps).
-3. Head raro/lento: peça 0 só num peer de 0,5 Mbps; resto rápido.
-4. Peça grande: 4 MiB, bitrate 50 Mbps (4K), 50 peers.
-5. Descoberta fria: magnet, sem tracker, DHT fria vs quente.
-6. Metadata grande: pack 8 arquivos, magnet.
-7. Seek: tocar 60 s, seek 50 %, tocar 60 s, seek 90 %, voltar a 10 %.
-8. Stall/recovery: seeds somem por 20 s no meio; churn contínuo.
-9. Cache quente: segundo play imediato; play após restart (fastresume).
-10. Perfil limitado: teto 29 Mbps + 55 conexões (réplica do Default) em
-    qualquer engine — prova o efeito do perfil isolado da engine.
+1. Healthy swarm: 20 seeds × 2 Mbps, RTT 50 ms, 1 MiB piece, 20 Mbps.
+2. Thin swarm: 3 seeds × 1 Mbps + 10 partial leechers (5 Mbps bitrate).
+3. Rare/slow head: piece 0 only on a 0.5 Mbps peer; the rest fast.
+4. Large piece: 4 MiB, 50 Mbps bitrate (4K), 50 peers.
+5. Cold discovery: magnet, no tracker, cold vs warm DHT.
+6. Large metadata: 8-file pack, magnet.
+7. Seek: play 60 s, seek 50 %, play 60 s, seek 90 %, back to 10 %.
+8. Stall/recovery: seeds vanish for 20 s midway; continuous churn.
+9. Warm cache: immediate second play; play after restart (fastresume).
+10. Limited profile: 29 Mbps ceiling + 55 connections (Default replica)
+    on any engine — proves the profile effect isolated from the engine.
 
-### 8.5 Métricas (definições fechadas)
+### 8.5 Metrics (closed definitions)
 
-- **TTFF por estágio** t0–t12 (§1), com t12 = primeiro frame do player
-  virtual (threshold atingido + demux pronto). Reportar p50/p95 e falhas
-  (timeout 120 s = censurado, contado, nunca descartado).
-- **Seek latency**: comando → primeiro byte do novo ponto; → frame
-  (threshold de rebuffer); por alvo de seek.
-- **Stalls**: contagem, duração total, maior stall, stalls/hora de mídia,
-  buffered-ahead p5 durante reprodução.
-- **Eficiência**: goodput útil, bytes redundantes (duplicação/cancelados),
-  bytes de outros arquivos (vazamento `fileIdx`), upload total.
-- **Descoberta**: tempo até 1/5/20 peers conectados e unchoked, por fonte
-  (tracker/DHT/PEX/LSD/cache) e transporte (TCP/µTP).
-- **Custo**: CPU média/pico, RSS, bytes escritos em disco, conexões
-  tentadas/aceitas. Binário/tamanho da engine reportado à parte.
-- Saída: JSONL por execução (config completa + seed + versões + timestamps
-  por estágio) + resumo agregado gerado por script; gráfico só a partir do
-  JSONL, nunca número digitado à mão.
+- **TTFF per stage** t0–t12 (§1), with t12 = the virtual player's first
+  frame (threshold reached + demux ready). Report p50/p95 and failures
+  (120 s timeout = censored, counted, never discarded).
+- **Seek latency**: command → first byte of the new point; → frame
+  (rebuffer threshold); per seek target.
+- **Stalls**: count, total duration, largest stall, stalls/media hour,
+  buffered-ahead p5 during playback.
+- **Efficiency**: useful goodput, redundant bytes
+  (duplication/cancelled), bytes from other files (`fileIdx` leakage),
+  total upload.
+- **Discovery**: time to 1/5/20 connected and unchoked peers, per source
+  (tracker/DHT/PEX/LSD/cache) and transport (TCP/µTP).
+- **Cost**: mean/peak CPU, RSS, bytes written to disk, attempted/accepted
+  connections. Engine binary/size reported separately.
+- Output: JSONL per run (full config + seed + versions + per-stage
+  timestamps) + aggregate summary generated by script; charts only from
+  the JSONL, never a hand-typed number.
 
-### 8.6 Estatística e reprodutibilidade
+### 8.6 Statistics and reproducibility
 
-- ≥30 repetições por célula principal (ou até IC bootstrap do p50 de TTFF
-  < 10 % do valor), ordem randomizada/ABBA entre clientes para cancelar
-  deriva da máquina, seeds pareadas entre clientes (mesmo roteiro de
-  churn/netem).
-- Versões pinadas (engine, qBittorrent, rqbit, ffmpeg, kernel/netem),
-  configs em arquivo versionado, um comando reproduz a matriz e outro gera
-  o relatório. Ambiente de referência descrito (CPU, RAM, disco, SO).
-- Comparação por mediana/p95 com IC; “ganhou” exige IC sem sobreposição ou
-  teste pareado — diferença de média com cauda enorme não decide.
-- Ameaças à validade declaradas no relatório: mesmo host para seeds e
-  cliente (CPU compartilhada), netem aproxima rede real, seeds que
-  unchokam todos escondem reciprocidade (por isso cenário com choke
-  tit-for-tat), mídia sintética tem keyframes/bitrate mais regulares que
-  release real (por isso a mídia CC secundária).
+- ≥30 repetitions per main cell (or until the bootstrap CI of the TTFF
+  p50 is < 10 % of the value), randomized/ABBA order between clients to
+  cancel machine drift, seeds paired between clients (same churn/netem
+  script).
+- Pinned versions (engine, qBittorrent, rqbit, ffmpeg, kernel/netem),
+  configs in a versioned file, one command reproduces the matrix and
+  another generates the report. Reference environment described (CPU,
+  RAM, disk, OS).
+- Comparison by median/p95 with CI; "won" requires a non-overlapping CI
+  or a paired test — a mean difference with a huge tail does not decide.
+- Threats to validity declared in the report: same host for seeds and
+  client (shared CPU), netem approximates a real network, seeds that
+  unchoke everyone hide reciprocity (hence a tit-for-tat choke scenario),
+  synthetic media has more regular keyframes/bitrate than a real release
+  (hence the secondary CC media).
 
-### 8.7 Gates de aceitação propostos (para o telaneutra)
+### 8.7 Proposed acceptance gates (for telaneutra)
 
-Contra o melhor entre libtorrent-deadline e qBittorrent-sequencial, no
-swarm controlado:
+Against the best of libtorrent-deadline and sequential qBittorrent, in
+the controlled swarm:
 
-- TTFF p50 ≤ melhor referência; p95 ≤ 1,25× melhor referência.
-- Seek p95 ≤ 1,25× melhor referência; zero stall em cenário saudável após
-  o start; stall total ≤ referência no cenário fino.
-- Bytes redundantes ≤ 5 % do útil; vazamento para outros arquivos = 0.
-- Sem teto de perfil: goodput sustentado ≥ 2× bitrate quando o swarm
-  oferece, em qualquer perfil default.
-- Se rqbit sem deadlines expostos ficar >25 % atrás no p95 de TTFF/seek
-  nos cenários 3/4/7, a decisão é libtorrent (ou hook upstream no rqbit)
-  — registrada com os JSONL, não por preferência de linguagem.
+- TTFF p50 ≤ best reference; p95 ≤ 1.25× best reference.
+- Seek p95 ≤ 1.25× best reference; zero stalls in the healthy scenario
+  after start; total stall ≤ reference in the thin scenario.
+- Redundant bytes ≤ 5 % of useful; leakage to other files = 0.
+- No profile ceiling: sustained goodput ≥ 2× bitrate when the swarm
+  offers it, in any default profile.
+- If rqbit without exposed deadlines falls >25 % behind on TTFF/seek p95
+  in scenarios 3/4/7, the decision is libtorrent (or an upstream hook in
+  rqbit) — recorded with the JSONL, not by language preference.
 
-## 9. Diagnóstico rápido de um caso real “Stremio lento, qBittorrent rápido”
+## 9. Quick diagnosis of a real "slow Stremio, fast qBittorrent" case
 
-1. Perfil do Stremio é Default? Download colado em ~29 Mbps confirma o teto.
-   Trocar para Ultra Fast e cache ≥10 GiB muda o quê?
-2. Mesmo `infoHash` **e** mesmo `fileIdx`? O addon entregou `sources` com
-   trackers, ou só infoHash? No qBittorrent foi magnet completo/`.torrent`?
-3. Quantos peers conectados/unchoked em cada um no mesmo minuto? Porta do
-   qBittorrent aberta e a do streaming server fechada?
-4. O qBittorrent já tinha metadata/peças (resume) e o Stremio começou frio?
-5. É transcode no Stremio (formato não web-ready) vs decode direto local?
-6. Peça grande (≥4 MiB) + bitrate alto + poucos seeds: TTFF mínimo físico
-   já é alto; nenhum cliente resolve, só prefetch/cache resolve.
-7. Torrent privado: cliente de streaming aprovado no tracker?
+1. Is Stremio's profile Default? A download glued to ~29 Mbps confirms
+   the ceiling. What does switching to Ultra Fast and cache ≥10 GiB
+   change?
+2. Same `infoHash` **and** same `fileIdx`? Did the addon deliver
+   `sources` with trackers, or only an infoHash? In qBittorrent was it a
+   full magnet/`.torrent`?
+3. How many connected/unchoked peers in each in the same minute? Is
+   qBittorrent's port open and the streaming server's closed?
+4. Did qBittorrent already have metadata/pieces (resume) and Stremio
+   start cold?
+5. Is it transcode in Stremio (non-web-ready format) vs local direct
+   decode?
+6. Large piece (≥4 MiB) + high bitrate + few seeds: the physical minimum
+   TTFF is already high; no client fixes it, only prefetch/cache does.
+7. Private torrent: is the streaming client approved on the tracker?
 
-## 10. O que não foi verificado
+## 10. What was not verified
 
-- Internals atuais do streaming server fechado do Stremio (picker exato,
-  racing, verify on/off, timeouts de limpeza): inferidos de settings
-  publicados, protocolo de addon e da linhagem enginefs/`torrent-stream`;
-  medir como caixa-preta no benchmark.
-- Valores exatos atuais dos perfis Fast/Ultra Fast e do Default em todas as
-  plataformas (TV pode diferir): confirmar na versão alvo antes de citar
-  como spec.
-- API de prioridades/deadlines do librqbit na versão que seria pinada,
-  suporte a v2 e termos de licença para redistribuição.
-- Bindings Rust de libtorrent mantidos o bastante para pin/fork fino, e
-  custo de binário/build por plataforma.
+- Current internals of Stremio's closed streaming server (exact picker,
+  racing, verify on/off, cleanup timeouts): inferred from published
+  settings, the addon protocol and the enginefs/`torrent-stream`
+  lineage; measure as a black box in the benchmark.
+- Exact current values of the Fast/Ultra Fast and Default profiles on
+  all platforms (TV may differ): confirm on the target version before
+  citing as spec.
+- librqbit's priority/deadline API in the version that would be pinned,
+  v2 support and license terms for redistribution.
+- Rust libtorrent bindings maintained enough for a thin pin/fork, and
+  binary/build cost per platform.
 
-## Referências
+## References
 
-- libtorrent, *Streaming implementation* (sequencial vs time-critical,
-  download queue time, timeouts adaptativos, zero-sum):
+- libtorrent, *Streaming implementation* (sequential vs time-critical,
+  download queue time, adaptive timeouts, zero-sum):
   https://www.libtorrent.org/streaming.html
-- libtorrent, `torrent_flags.hpp` (“Sequential mode is not ideal for
-  streaming media. For that, see set_piece_deadline() instead”):
+- libtorrent, `torrent_flags.hpp` ("Sequential mode is not ideal for
+  streaming media. For that, see set_piece_deadline() instead"):
   https://www.libtorrent.org/include/libtorrent/torrent_flags.hpp
-- Stremio (blog oficial), *Modify BitTorrent settings* (soft limit para
-  descoberta; hard limit é o teto):
+- Stremio (official blog), *Modify BitTorrent settings* (soft limit
+  stops discovery; hard limit is the ceiling):
   https://blog.stremio.com/modify-bittorrent-settings/
-- stremio-core, fixture de settings do streaming server (perfil default:
-  55 conexões, soft 2621440, hard 3670016, min peers 5):
+- stremio-core, streaming server settings fixture (default profile:
+  55 connections, soft 2621440, hard 3670016, min peers 5):
   https://stremio.github.io/stremio-core/src/stremio_core/types/streaming_server/response.rs.html
-- Stremio Addon SDK, *Stream Object* (`infoHash`, `fileIdx` ausente =
-  maior arquivo, `sources` tracker/DHT):
+- Stremio Addon SDK, *Stream Object* (`infoHash`, absent `fileIdx` =
+  largest file, tracker/DHT `sources`):
   https://stremio.github.io/stremio-addon-sdk/api/responses/stream.html
-- rqbit (docs.rs, features/BEPs/streaming; sequencial como única opção):
+- rqbit (docs.rs, features/BEPs/streaming; sequential as the only option):
   https://docs.rs/crate/rqbit/9.0.0-rc.0
 - librqbit, `SessionOptions` (DHT, trackers, listen/connect, peer_limit,
   fastresume): https://docs.rs/librqbit/latest/librqbit/struct.SessionOptions.html
-- qBittorrent defaults reportados/conferidos (500/100 conexões, DHT/PEX/LSD,
-  TCP+µTP): https://www.androidhire.com/guide-to-qbittorrent-best-settings
-- BEP index (5 DHT, 9 metadata, 11 PEX, 14 LSD, 27 privado, 29 µTP):
+- qBittorrent reported/checked defaults (500/100 connections,
+  DHT/PEX/LSD, TCP+µTP): https://www.androidhire.com/guide-to-qbittorrent-best-settings
+- BEP index (5 DHT, 9 metadata, 11 PEX, 14 LSD, 27 private, 29 µTP):
   https://bittorrent.org/beps/bep_0000.html
-- Mídia legal de teste (Big Buck Bunny/Sintel, CC BY 3.0, torrents
-  WebTorrent): https://wiki.pulsedmedia.com/wiki/Streaming_Your_First_Film_with_Jellyfin_on_a_Seedbox
+- Legal test media (Big Buck Bunny/Sintel, CC BY 3.0, WebTorrent
+  torrents): https://wiki.pulsedmedia.com/wiki/Streaming_Your_First_Film_with_Jellyfin_on_a_Seedbox

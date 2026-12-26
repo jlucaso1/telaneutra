@@ -25,3 +25,12 @@ commit.
 cargo test --workspace
 cargo run -p telaneutra-ui
 ```
+
+## Languages
+
+The codebase and docs are English. The UI defaults to English and
+can switch to Portuguese in Settings. Localization is
+zero-dependency typed static tables in
+`crates/telaneutra-ui/src/i18n.rs`: adding a language is one enum
+variant plus one complete table, and the compiler rejects missing
+strings.

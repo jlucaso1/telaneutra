@@ -255,13 +255,13 @@ pub fn preview_choices() -> Vec<StreamChoice> {
 #[must_use]
 pub fn preview_detail() -> crate::app::WorkDetail {
     crate::app::WorkDetail {
-        title: "Duna: Parte Dois".to_owned(),
+        title: "Dune: Part Two".to_owned(),
         release_info: Some("2024".to_owned()),
         runtime: Some("2h 46min".to_owned()),
         rating: Some(8.6),
         genres: vec![
-            "Ficção científica".to_owned(),
-            "Aventura".to_owned(),
+            "Science fiction".to_owned(),
+            "Adventure".to_owned(),
             "Drama".to_owned(),
         ],
         cast: vec![
@@ -272,7 +272,7 @@ pub fn preview_detail() -> crate::app::WorkDetail {
         ],
         director: vec!["Denis Villeneuve".to_owned()],
         summary: Some(
-            "Paul Atreides se une a Chani e aos Fremen em uma jornada de vinganca              contra os conspiradores que destruiram sua familia, dividido entre              o amor de sua vida e o destino do universo conhecido."
+            "Paul Atreides unites with Chani and the Fremen on a journey of revenge              against the conspirators who destroyed his family, torn between              the love of his life and the fate of the known universe."
                 .to_owned(),
         ),
         background: None,

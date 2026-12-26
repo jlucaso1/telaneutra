@@ -68,12 +68,12 @@ fn clicking_a_setting_row_toggles_it_and_emits_save() {
     click(&mut app, &mut pointer, nav_center(3)); // Settings
     let before = app.preferences().subtitles_enabled;
 
-    // Row 1 is the subtitles toggle.
+    // Row 2 is the subtitles toggle (language, theme, subtitles).
     let commands = {
-        let pos = row_center(&app, 1);
+        let pos = row_center(&app, 2);
         click(&mut app, &mut pointer, pos)
     };
-    assert_eq!(app.focus(), Focus::Content(1));
+    assert_eq!(app.focus(), Focus::Content(2));
     assert_eq!(app.preferences().subtitles_enabled, !before);
     assert!(
         matches!(commands.as_slice(), [Command::SavePreferences(_)]),
@@ -82,7 +82,7 @@ fn clicking_a_setting_row_toggles_it_and_emits_save() {
 
     // Clicking again toggles back.
     {
-        let pos = row_center(&app, 1);
+        let pos = row_center(&app, 2);
         click(&mut app, &mut pointer, pos)
     };
     assert_eq!(app.preferences().subtitles_enabled, before);
@@ -142,11 +142,11 @@ fn hover_alone_never_steals_focus_and_drag_off_does_not_activate() {
     click(&mut app, &mut pointer, nav_center(3));
     let before = app.preferences().subtitles_enabled;
     let layout = Layout::shell(SIZE, app.focus(), app.content_rows().len());
-    pointer.motion(layout, row_center(&app, 1));
+    pointer.motion(layout, row_center(&app, 2));
     for input in pointer.press(layout, Button::Primary, None) {
         app.handle_input(input);
     }
-    assert_eq!(app.focus(), Focus::Content(1));
+    assert_eq!(app.focus(), Focus::Content(2));
     pointer.motion(layout, [640., 40.]); // title bar, no target
     for input in pointer.release(layout, Button::Primary, None) {
         app.handle_input(input);
@@ -194,7 +194,7 @@ fn secondary_click_is_back() {
 #[test]
 fn clicking_a_stream_card_on_the_detail_page_opens_playback() {
     let mut app = App::streams_preview(
-        "Duna: Parte Dois (2024)",
+        "Dune: Part Two (2024)",
         telaneutra_ui::playback::preview_choices(),
         Some(telaneutra_ui::playback::preview_detail()),
     );
@@ -295,7 +295,7 @@ fn field_editing_selection_clipboard_commands_and_undo() {
 }
 
 #[test]
-fn password_never_copies_and_email_validation_speaks_portuguese() {
+fn password_never_copies_and_email_validation_speaks_english_by_default() {
     let mut app = App::new();
     // Nav: Home, Library, Addons, Settings, Login; Right enters.
     for input in [
@@ -314,7 +314,7 @@ fn password_never_copies_and_email_validation_speaks_portuguese() {
                 Focus::Content(index) => index,
                 Focus::Nav(_) => 0,
             })
-            .is_some_and(|view| view.placeholder && view.display.contains("Senha"))
+            .is_some_and(|view| view.placeholder && view.display.contains("Password"))
         {
             break;
         }
@@ -324,7 +324,10 @@ fn password_never_copies_and_email_validation_speaks_portuguese() {
     app.handle_input(Input::SelectAll);
     let commands = app.handle_input(Input::Copy);
     assert!(commands.is_empty(), "password must never reach clipboard");
-    assert_eq!(app.status(), Some("Copiar desativado no campo de senha"));
+    assert_eq!(
+        app.status(),
+        Some("Copying is disabled in the password field")
+    );
     let commands = app.handle_input(Input::Cut);
     assert!(commands.is_empty());
     let index = match app.focus() {

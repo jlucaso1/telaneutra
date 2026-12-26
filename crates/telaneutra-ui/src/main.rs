@@ -19,6 +19,7 @@ use risco::{
     Texture, TexturedBatch, with_window,
 };
 use telaneutra_ui::app::{Focus, RowKind, Screen};
+use telaneutra_ui::i18n::fill;
 use telaneutra_ui::layout::{Button, Layout, Pointer};
 use telaneutra_ui::playback::{PlaybackCommand, PlaybackConfig, PlaybackEvent};
 use telaneutra_ui::worker::WorkerConfig;
@@ -169,9 +170,11 @@ fn main() -> DrawResult {
                                         Some(text) => Input::InsertText(text),
                                         None => {
                                             app.handle_event(Event::Failed {
-                                                message:
-                                                    "Área de transferência vazia ou indisponível"
-                                                        .to_owned(),
+                                                message: app
+                                                    .locale()
+                                                    .strings()
+                                                    .clipboard_empty
+                                                    .to_owned(),
                                             });
                                             continue;
                                         }
@@ -301,7 +304,7 @@ fn route_command(
         Command::SetClipboard(text) => {
             if !clipboard.copy(&text) {
                 app.handle_event(Event::Failed {
-                    message: "Não foi possível acessar a área de transferência".to_owned(),
+                    message: app.locale().strings().clipboard_unavailable.to_owned(),
                 });
             }
         }
@@ -825,7 +828,7 @@ fn draw(
         let text_color = if color == ACCENT { BG } else { TEXT };
         font.draw(
             batch,
-            screen.label(),
+            screen.label(app.locale()),
             rect.x + 16.,
             rect.y + 15.,
             2.,
@@ -833,10 +836,10 @@ fn draw(
         )?;
     }
     let account = match app.login_phase() {
-        telaneutra_ui::app::LoginPhase::SignedIn { email } => {
-            email.clone().unwrap_or_else(|| "signed in".to_owned())
-        }
-        _ => "local only".to_owned(),
+        telaneutra_ui::app::LoginPhase::SignedIn { email } => email
+            .clone()
+            .unwrap_or_else(|| app.locale().strings().signed_in.to_owned()),
+        _ => app.locale().strings().local_only.to_owned(),
     };
     draw_line(
         batch,
@@ -852,7 +855,16 @@ fn draw(
     // Content column. Geometry and paging come from the same
     // Layout the pointer hit-tests against.
     let (x, width) = layout.content();
-    draw_line(batch, font, app.screen().label(), x, 26., 3., TEXT, width)?;
+    draw_line(
+        batch,
+        font,
+        app.screen().label(app.locale()),
+        x,
+        26.,
+        3.,
+        TEXT,
+        width,
+    )?;
     let focused = match app.focus() {
         Focus::Content(index) => Some(index),
         Focus::Nav(_) => None,
@@ -1035,7 +1047,7 @@ fn draw_detail(
     let title = detail
         .map(|detail| detail.title.clone())
         .or_else(|| streams.map(|state| state.title.clone()))
-        .unwrap_or_else(|| "Streams".to_owned());
+        .unwrap_or_else(|| app.locale().strings().streams.to_owned());
 
     // Backdrop gradient, top-lit, fading into the background.
     let (top_color, bottom_color) = backdrop_palette(&title);
@@ -1109,7 +1121,16 @@ fn draw_detail(
             y += 14.;
         }
         if !detail.director.is_empty() {
-            draw_line(batch, font, "Direção", pad, y, 1.25, MUTED, inner)?;
+            draw_line(
+                batch,
+                font,
+                app.locale().strings().director,
+                pad,
+                y,
+                1.25,
+                MUTED,
+                inner,
+            )?;
             y += 19.;
             for line in wrap(&detail.director.join(", "), 1.5, inner, 2) {
                 font.draw(batch, &line, pad, y, 1.5, TEXT)?;
@@ -1118,7 +1139,16 @@ fn draw_detail(
             y += 10.;
         }
         if !detail.cast.is_empty() {
-            draw_line(batch, font, "Elenco", pad, y, 1.25, MUTED, inner)?;
+            draw_line(
+                batch,
+                font,
+                app.locale().strings().cast,
+                pad,
+                y,
+                1.25,
+                MUTED,
+                inner,
+            )?;
             y += 19.;
             for line in wrap(&detail.cast.join(", "), 1.5, inner, 3) {
                 font.draw(batch, &line, pad, y, 1.5, TEXT)?;
@@ -1129,7 +1159,7 @@ fn draw_detail(
         draw_line(
             batch,
             font,
-            "Carregando detalhes…",
+            app.locale().strings().loading_details,
             pad,
             y,
             1.5,
@@ -1144,9 +1174,21 @@ fn draw_detail(
         Some(telaneutra_ui::StreamsPhase::Loaded { streams, .. }) => streams.len(),
         _ => 0,
     };
-    draw_line(batch, font, "Streams", x, 26., 3., TEXT, width)?;
+    draw_line(
+        batch,
+        font,
+        app.locale().strings().streams,
+        x,
+        26.,
+        3.,
+        TEXT,
+        width,
+    )?;
     if count > 0 {
-        let label = format!("{count} opções");
+        let label = fill(
+            app.locale().strings().stream_options,
+            &[("count", &count.to_string())],
+        );
         let label_w = text_width(&label, 1.5);
         draw_line(
             batch,
@@ -1201,7 +1243,10 @@ fn draw_detail(
         if let Some(choice) = choice {
             let mut right = String::new();
             if let Some(seeders) = choice.meta.seeders {
-                right.push_str(&format!("{seeders} seeds"));
+                right.push_str(&fill(
+                    app.locale().strings().seeds,
+                    &[("count", &seeders.to_string())],
+                ));
             }
             if let Some(size) = choice.meta.size_label() {
                 if !right.is_empty() {
@@ -1235,7 +1280,7 @@ fn draw_detail(
             title_max,
         )?;
         if let Some(choice) = choice {
-            let badges: Vec<_> = telaneutra_ui::stream_badges(choice)
+            let badges: Vec<_> = telaneutra_ui::stream_badges(choice, app.locale())
                 .into_iter()
                 .filter(|badge| {
                     badge.kind != telaneutra_ui::BadgeKind::Swarm
@@ -1271,7 +1316,16 @@ fn draw_detail(
     if let Some(status) = app.status() {
         draw_line(batch, font, status, x, h - 36., 1.5, ACCENT, width)?;
     } else {
-        draw_line(batch, font, "Esc voltar", x, h - 36., 1.25, MUTED, width)?;
+        draw_line(
+            batch,
+            font,
+            app.locale().strings().esc_back,
+            x,
+            h - 36.,
+            1.25,
+            MUTED,
+            width,
+        )?;
     }
     let _ = w;
     Ok(())
@@ -1293,7 +1347,7 @@ fn draw_playback(
     let title = app
         .playback()
         .map(|p| p.title.clone())
-        .unwrap_or_else(|| "Playback".to_owned());
+        .unwrap_or_else(|| app.locale().strings().playback.to_owned());
 
     // Top HUD bar.
     batch.rect(0., 0., w, 108., [8, 10, 16, 210])?;
@@ -1302,13 +1356,19 @@ fn draw_playback(
     let (state_line, metrics_line, torrent_line) = match snapshot {
         Some(snap) => {
             let state = format!(
-                "{}  {} / {}  buffered {:.1}s",
+                "{}  {} / {}  {}",
                 snap.state.name(),
                 clock(snap.position.as_secs_f64()),
                 snap.duration
                     .map(|d| clock(d.as_secs_f64()))
                     .unwrap_or_else(|| "--:--".to_owned()),
-                snap.buffered.as_nanos() as f64 / 1e9,
+                fill(
+                    app.locale().strings().buffered,
+                    &[(
+                        "seconds",
+                        &format!("{:.1}", snap.buffered.as_nanos() as f64 / 1e9),
+                    )],
+                ),
             );
             let ttff = snap
                 .metrics
@@ -1320,28 +1380,45 @@ fn draw_playback(
                 .backend
                 .map(|b| format!("{b:?}"))
                 .unwrap_or_else(|| "-".to_owned());
-            let metrics = format!(
-                "ttff {ttff}  stalls {} ({:.1}s)  frames {} dropped {}  {backend}",
-                snap.metrics.stalls,
-                snap.metrics.stall_duration.as_nanos() as f64 / 1e9,
-                snap.metrics.frames_presented,
-                snap.metrics.frames_dropped_late
-                    + snap.metrics.frames_dropped_by_presenter
-                    + snap.convert_errors,
+            let metrics = fill(
+                app.locale().strings().hud_metrics,
+                &[
+                    ("ttff", &ttff),
+                    ("stalls", &snap.metrics.stalls.to_string()),
+                    (
+                        "seconds",
+                        &format!("{:.1}", snap.metrics.stall_duration.as_nanos() as f64 / 1e9),
+                    ),
+                    ("frames", &snap.metrics.frames_presented.to_string()),
+                    (
+                        "dropped",
+                        &(snap.metrics.frames_dropped_late
+                            + snap.metrics.frames_dropped_by_presenter
+                            + snap.convert_errors)
+                            .to_string(),
+                    ),
+                    ("backend", &backend),
+                ],
             );
             let torrent = snap.torrent.map(|stats| {
-                format!(
-                    "peers {}  down {:.1} MB/s  {:.0}%  pieces {}/{}",
-                    stats.peers_connected,
-                    stats.download_bps as f64 / 1e6,
-                    stats.progress_fraction() * 100.0,
-                    stats.pieces_have,
-                    stats.pieces_total,
+                fill(
+                    app.locale().strings().hud_torrent,
+                    &[
+                        ("peers", &stats.peers_connected.to_string()),
+                        ("rate", &format!("{:.1}", stats.download_bps as f64 / 1e6)),
+                        ("pct", &format!("{:.0}", stats.progress_fraction() * 100.0)),
+                        ("have", &stats.pieces_have.to_string()),
+                        ("total", &stats.pieces_total.to_string()),
+                    ],
                 )
             });
             (state, metrics, torrent)
         }
-        None => ("opening...".to_owned(), "buffering".to_owned(), None),
+        None => (
+            app.locale().strings().opening.to_owned(),
+            app.locale().strings().buffering.to_owned(),
+            None,
+        ),
     };
     let state_line = truncate(&state_line, 1.5, w - 48.);
     font.draw(batch, &state_line, 24., 42., 1.5, ACCENT)?;
@@ -1371,10 +1448,11 @@ fn draw_playback(
             telaneutra_player::StateKind::Buffering | telaneutra_player::StateKind::Seeking
         )
     {
+        let strings = app.locale().strings();
         let label = if snap.state == telaneutra_player::StateKind::Seeking {
-            "Seeking..."
+            strings.seeking
         } else {
-            "Buffering..."
+            strings.buffering
         };
         let label_w = font.measure(label, 4.).map_or(0., |s| s.width);
         font.draw(batch, label, (w - label_w) / 2., h / 2. - 16., 4., TEXT)?;
@@ -1447,7 +1525,7 @@ fn draw_playback(
             font.draw(batch, &detail, rect.x + 12., rect.y + 42., 1.25, MUTED)?;
         }
     }
-    let hint = "Space play/pause  Left/Right seek  C subtitles  S stop  Esc back";
+    let hint = app.locale().strings().playback_hint;
     let hint = truncate(hint, 1.25, w - 48.);
     font.draw(batch, &hint, 24., h - 20., 1.25, MUTED)?;
     Ok(())
@@ -1551,7 +1629,7 @@ mod tests {
                     }
                 }
             };
-        // Nav: Home -> Biblioteca -> Addons, Right into the field.
+        // Nav: Home -> Library -> Addons, Right into the field.
         for key in [Key::DOWN, Key::DOWN, Key::RIGHT] {
             drive(
                 &mut app,
@@ -1595,7 +1673,7 @@ mod tests {
         for event in chord(Key::X) {
             drive(&mut app, &mut modifiers, &mut pointer, event);
         }
-        assert_eq!(app.content_rows()[0].label, "Cole a URL do addon (Ctrl+V)");
+        assert_eq!(app.content_rows()[0].label, "Paste the addon URL (Ctrl+V)");
         assert_eq!(
             fake.paste().as_deref(),
             Some("https://addons.example.com/manifest.json")
@@ -1632,7 +1710,7 @@ mod tests {
         for text in [
             "https://addons.example.com/a_b-c~d/manifest.json?x=1&y=2#frag",
             "user+tag@example.com",
-            "Biblioteca - coração, maçã",
+            "Library - heart, apple",
         ] {
             let mut batch = risco::Batch::default();
             font.draw(&mut batch, text, 0., 0., 2., TEXT).unwrap();
@@ -1656,7 +1734,7 @@ mod tests {
         };
         let font = BitmapFont::new(&glyphs::GLYPHS, Some('?')).unwrap();
         let app = App::streams_preview(
-            "Duna: Parte Dois (2024)",
+            "Dune: Part Two (2024)",
             telaneutra_ui::playback::preview_choices(),
             Some(telaneutra_ui::playback::preview_detail()),
         );

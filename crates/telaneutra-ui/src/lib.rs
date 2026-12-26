@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod i18n;
 pub mod layout;
 pub mod playback;
 pub mod stream_meta;
@@ -18,6 +19,7 @@ pub use app::{
     App, Badge, BadgeKind, CaretMove, Command, Event, FieldView, Focus, Input, PlaybackAction,
     PlaybackState, Row, RowKind, Screen, StreamsPhase, StreamsState, WorkDetail, stream_badges,
 };
+pub use i18n::{Locale, Strings};
 pub use playback::{
     ChoiceSource, EngineDeps, FrameMsg, OpenOptions, PlaybackCommand, PlaybackConfig,
     PlaybackEvent, Snapshot, StreamChoice,
