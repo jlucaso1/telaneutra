@@ -6,6 +6,8 @@ members = [
   "crates/vein-source",
   "crates/vein-video",
   "crates/vein-ui",
+  "crates/vein-account",
+  "crates/vein-decode",
 ]
 
 [workspace.package]
@@ -18,6 +20,7 @@ risco = { git = "https://github.com/jlucaso1/risco", rev = "094f58aea8f4effb6571
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json"] }
+libloading = "0.8"
 
 [profile.release]
 panic = "abort"

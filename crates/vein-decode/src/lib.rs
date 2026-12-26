@@ -1,0 +1,71 @@
+//! Decode-only FFmpeg binding for veinstream, loaded dynamically.
+//!
+//! Design rules, in order:
+//!
+//! * **No link-time FFmpeg.** `libavcodec`/`libavutil` are dlopen'ed at
+//!   runtime (via `libloading`, the only dependency besides
+//!   vein-video). The crate builds and tests with no FFmpeg headers,
+//!   pkg-config, or libraries present; a missing library is a typed
+//!   [`DecodeError::LibraryNotFound`] at load time, not a loader
+//!   failure at process start.
+//! * **LGPL only, enforced.** The probe reads
+//!   `avcodec_configuration()` and `avcodec_license()` and refuses
+//!   `--enable-gpl` / `--enable-nonfree` builds before any decoder
+//!   opens ([`DecodeError::LicenseRejected`]). A selective LGPL
+//!   decode-only build is the intended deployment; a distro GPL build
+//!   is rejected even though it would technically decode.
+//! * **Decode set, by name.** H.264, HEVC, AV1, and VP9 decoders are
+//!   looked up by name (`h264`/`hevc`/`av1`/`vp9`), never by numeric
+//!   codec id, and a build missing one reports
+//!   [`DecodeError::DecoderNotFound`] instead of failing obscurely.
+//! * **Frames land in vein-video types.** NV12/P010 copy directly,
+//!   `yuv420p` maps to I420, planar 10-bit converts to P010; anything
+//!   else is [`DecodeError::UnsupportedPixelFormat`] naming the
+//!   format. Planes are copied into one owned, 64-byte-aligned
+//!   [`vein_video::FrameLayout`] allocation.
+//! * **Hwaccel is probed, declared, not faked.** Per-decoder
+//!   `AVCodecHWConfig` enumeration (VAAPI/Vulkan/D3D11VA/...) plus
+//!   optional device-context creation say what the build and machine
+//!   can do. Hardware decode itself is not wired up yet;
+//!   [`HwPreference::Prefer`] falls back to software explicitly and
+//!   [`HwPreference::Require`] fails typed, so no caller silently
+//!   believes it got GPU frames.
+//! * **ABI-gated struct prefixes.** Only the stable heads of
+//!   `AVFrame`/`AVPacket`/`AVCodecParameters` are read directly, and
+//!   only for known avcodec/avutil major pairs (FFmpeg 4.4–9.x);
+//!   anything else is [`DecodeError::UnsupportedVersion`].
+//!
+//! ```no_run
+//! use vein_decode::{DecoderConfig, Ffmpeg, Packet, ReceiveOutcome, SendOutcome};
+//! use vein_video::Codec;
+//!
+//! let ffmpeg = Ffmpeg::load()?; // typed refusal on GPL/nonfree/missing
+//! let mut decoder = ffmpeg.open(DecoderConfig::new(Codec::H264))?;
+//! match decoder.send(Some(Packet::new(&[0, 0, 0, 1])))? {
+//!     SendOutcome::Accepted => {}
+//!     SendOutcome::NeedReceiveFirst => { /* drain, then resend */ }
+//! }
+//! match decoder.receive()? {
+//!     ReceiveOutcome::Frame(frame) => println!("{:?}", frame.dimensions()),
+//!     ReceiveOutcome::NeedMoreInput => {}
+//!     ReceiveOutcome::EndOfStream => {}
+//! }
+//! # Ok::<(), vein_decode::DecodeError>(())
+//! ```
+
+#![warn(missing_docs)]
+
+mod decoder;
+mod error;
+mod probe;
+mod sys;
+
+pub use decoder::{
+    DecodedFrame, Decoder, DecoderConfig, Ffmpeg, HwPreference, Packet, ReceiveOutcome,
+    SendOutcome, probe_from, probe_system,
+};
+pub use error::{DecodeError, LicenseRejection};
+pub use probe::{
+    DECODE_SET, DecoderInfo, HwAccel, HwConfig, LicenseVerdict, ProbeReport, classify_license,
+    decoder_name,
+};
