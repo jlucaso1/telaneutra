@@ -229,6 +229,14 @@ pub enum Event {
         /// Per-addon failures / skipped unplayable streams.
         notes: Vec<String>,
     },
+    /// Detail header from addon meta. Stale results (another work
+    /// already opened) are ignored like stream results.
+    DetailLoaded {
+        /// Work the detail belongs to.
+        work_id: String,
+        /// Parsed detail header.
+        detail: WorkDetail,
+    },
     /// No addon could be queried at all.
     StreamsFailed {
         /// Work the failure belongs to.
@@ -350,6 +358,9 @@ pub struct StreamsState {
     pub work_id: String,
     /// Work title for the header.
     pub title: String,
+    /// Detail header, once addon meta arrives (streams render
+    /// first; detail fills in without blocking the list).
+    pub detail: Option<WorkDetail>,
     /// Loading, loaded choices, or failure.
     pub phase: StreamsPhase,
 }
@@ -368,6 +379,113 @@ pub enum StreamsPhase {
     },
     /// Query failed outright.
     Failed(String),
+}
+
+/// Detail header for the streams screen, from addon meta (the
+/// Stremio detail experience without its assets): backdrop/logo
+/// URLs are kept for the image pipeline, text fields render now.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WorkDetail {
+    /// Work title (logo text until a logo image can decode).
+    pub title: String,
+    /// Release year / range as the addon wrote it.
+    pub release_info: Option<String>,
+    /// Runtime as written (`2h 46min`).
+    pub runtime: Option<String>,
+    /// IMDb-style rating, when reported.
+    pub rating: Option<f64>,
+    /// Genres, addon order.
+    pub genres: Vec<String>,
+    /// Cast names, addon order.
+    pub cast: Vec<String>,
+    /// Directors, addon order.
+    pub director: Vec<String>,
+    /// Summary text (wrapped by the shell, never raw-drawn).
+    pub summary: Option<String>,
+    /// Backdrop image URL, when the addon provides one.
+    pub background: Option<String>,
+    /// Logo image URL, when provided.
+    pub logo: Option<String>,
+    /// Poster image URL, when provided.
+    pub poster: Option<String>,
+}
+
+/// One badge chip on a stream card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Badge {
+    /// Chip text (`1080p`, `1240 seeds`, `PT-BR`, ...).
+    pub label: String,
+    /// Visual tone / flag identity.
+    pub kind: BadgeKind,
+}
+
+/// Badge tone: quality and HDR stand out, languages carry a flag
+/// code the shell draws as colour blocks (no emoji font needed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeKind {
+    /// Resolution tier.
+    Quality,
+    /// HDR / Dolby Vision.
+    Hdr,
+    /// Codec / audio.
+    Format,
+    /// Seeders / size / source.
+    Swarm,
+    /// Language code chip (`PT-BR`, `EN`, ...).
+    Language(&'static str),
+    /// Dubbed/subtitled claim.
+    Voice,
+}
+
+/// Badges for one stream card, in reading order: quality, HDR,
+/// codec, audio, dubbed/subtitled, languages, seeders, size,
+/// source. Absent metadata renders no chip.
+#[must_use]
+pub fn stream_badges(choice: &StreamChoice) -> Vec<Badge> {
+    let meta = &choice.meta;
+    let mut badges: Vec<Badge> = Vec::new();
+    let mut seen_languages = std::collections::HashSet::new();
+    let mut push = |label: String, kind: BadgeKind| badges.push(Badge { label, kind });
+    if let Some(quality) = meta.quality {
+        push(quality.label().to_owned(), BadgeKind::Quality);
+    }
+    if let Some(hdr) = meta.hdr {
+        push(hdr.label().to_owned(), BadgeKind::Hdr);
+    }
+    if let Some(codec) = meta.codec {
+        push(codec.to_owned(), BadgeKind::Format);
+    }
+    if let Some(audio) = &meta.audio {
+        push(audio.clone(), BadgeKind::Format);
+    }
+    if meta.dubbed {
+        push("Dublado".to_owned(), BadgeKind::Voice);
+    }
+    if meta.subtitled {
+        push("Legendado".to_owned(), BadgeKind::Voice);
+    }
+    for code in meta
+        .audio_languages
+        .iter()
+        .chain(meta.subtitle_languages.iter())
+    {
+        // Language codes are deduped in the meta lists; audio and
+        // subtitle lists may repeat one, checked via a seen set
+        // the closure does not borrow.
+        if seen_languages.insert(code) {
+            push((*code).to_owned(), BadgeKind::Language(code));
+        }
+    }
+    if let Some(seeders) = meta.seeders {
+        push(format!("{seeders} seeds"), BadgeKind::Swarm);
+    }
+    if let Some(size) = meta.size_label() {
+        push(size, BadgeKind::Swarm);
+    }
+    if let Some(source) = &meta.source {
+        push(source.clone(), BadgeKind::Swarm);
+    }
+    badges
 }
 
 /// Playback screen state: title plus the engine's latest snapshot.
@@ -460,6 +578,32 @@ impl App {
             password_field: String::new(),
             login: LoginPhase::SignedOut,
         }
+    }
+
+    /// Stream list with ready choices, for headless screenshot and
+    /// layout proof without a worker or network. Not a user flow:
+    /// confirming a row still routes through the normal commands.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn streams_preview(
+        title: &str,
+        mut choices: Vec<StreamChoice>,
+        detail: Option<WorkDetail>,
+    ) -> Self {
+        let mut app = Self::new();
+        app.screen = Screen::Streams;
+        app.focus = Focus::Content(0);
+        crate::playback::sort_choices(&mut choices);
+        app.streams = Some(StreamsState {
+            work_id: "preview".to_owned(),
+            title: title.to_owned(),
+            detail,
+            phase: StreamsPhase::Loaded {
+                streams: choices,
+                notes: Vec::new(),
+            },
+        });
+        app
     }
 
     /// Current screen.
@@ -565,6 +709,24 @@ impl App {
     /// Content rows for the current screen, in focus order.
     #[must_use]
     pub fn content_rows(&self) -> Vec<Row> {
+        let mut rows = self.content_rows_raw();
+        // One line per row, always: addon/account text carries
+        // newlines and emoji, and a second drawn line overlaps the
+        // detail line below it (the Torrentio listing bug). Fields
+        // keep their typed text verbatim.
+        for row in &mut rows {
+            if !matches!(
+                row.kind,
+                RowKind::UrlField | RowKind::EmailField | RowKind::PasswordField
+            ) {
+                row.label = crate::stream_meta::clean_line(&row.label);
+                row.detail = crate::stream_meta::clean_line(&row.detail);
+            }
+        }
+        rows
+    }
+
+    fn content_rows_raw(&self) -> Vec<Row> {
         match self.screen {
             Screen::Home => self.work_rows(true),
             Screen::Library => self.work_rows(false),
@@ -839,7 +1001,11 @@ impl App {
                     .enumerate()
                     .map(|(index, choice)| Row {
                         label: choice.title.clone(),
-                        detail: format!("{} - {}", choice.kind_label(), choice.detail),
+                        detail: if choice.detail.is_empty() {
+                            choice.kind_label().to_owned()
+                        } else {
+                            choice.detail.clone()
+                        },
                         kind: RowKind::Stream(index),
                     })
                     .collect();
@@ -1162,6 +1328,7 @@ impl App {
                 self.streams = Some(StreamsState {
                     work_id: id.clone(),
                     title: row.label.clone(),
+                    detail: None,
                     phase: StreamsPhase::Loading,
                 });
                 self.screen = Screen::Streams;
@@ -1422,11 +1589,20 @@ impl App {
             Event::Failed { message } => {
                 self.status = Some(message);
             }
+            Event::DetailLoaded { work_id, detail } => {
+                if let Some(state) = &mut self.streams
+                    && state.work_id == work_id
+                {
+                    state.title = detail.title.clone();
+                    state.detail = Some(detail);
+                }
+            }
             Event::StreamsLoaded {
                 work_id,
-                streams,
+                mut streams,
                 notes,
             } => {
+                crate::playback::sort_choices(&mut streams);
                 if let Some(state) = &mut self.streams
                     && state.work_id == work_id
                 {
@@ -1902,6 +2078,7 @@ mod tests {
             streams: vec![StreamChoice {
                 title: "1080p".to_owned(),
                 detail: "movie.mkv".to_owned(),
+                meta: Default::default(),
                 source: ChoiceSource::Torrent {
                     info_hash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                     file_idx: None,
@@ -1912,11 +2089,7 @@ mod tests {
         });
         let rows = app.content_rows();
         assert_eq!(rows[0].label, "1080p");
-        assert!(
-            rows[0].detail.starts_with("torrent - "),
-            "{}",
-            rows[0].detail
-        );
+        assert_eq!(rows[0].detail, "movie.mkv");
         assert_eq!(rows[1].label, "OtherAddon: timeout");
 
         let commands = app.handle_input(Input::Confirm);

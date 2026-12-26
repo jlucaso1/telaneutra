@@ -11,11 +11,12 @@
 pub mod app;
 pub mod layout;
 pub mod playback;
+pub mod stream_meta;
 pub mod worker;
 
 pub use app::{
-    App, Command, Event, Focus, Input, PlaybackAction, PlaybackState, Row, RowKind, Screen,
-    StreamsPhase, StreamsState,
+    App, Badge, BadgeKind, Command, Event, Focus, Input, PlaybackAction, PlaybackState, Row,
+    RowKind, Screen, StreamsPhase, StreamsState, WorkDetail, stream_badges,
 };
 pub use playback::{
     ChoiceSource, EngineDeps, FrameMsg, OpenOptions, PlaybackCommand, PlaybackConfig,

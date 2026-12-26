@@ -28,15 +28,20 @@
 use crate::app::{Focus, Input, Screen};
 
 /// Sidebar width in buffer pixels.
-pub const SIDEBAR_W: f32 = 220.;
+pub const SIDEBAR_W: f32 = 208.;
 /// First nav item / content row top edge.
-pub const TOP: f32 = 96.;
+pub const TOP: f32 = 88.;
 /// Vertical pitch of nav items and content rows.
-pub const STEP: f32 = 64.;
+pub const STEP: f32 = 76.;
 /// Drawn nav item height (the hit slot is the full [`STEP`]).
-pub const NAV_H: f32 = 44.;
+pub const NAV_H: f32 = 48.;
 /// Drawn content row height (the hit slot is the full [`STEP`]).
-pub const ROW_H: f32 = STEP - 10.;
+pub const ROW_H: f32 = STEP - 12.;
+/// Stream-card pitch on the detail surface: title, badge line and
+/// filename each get their own line, never overlapping.
+pub const DETAIL_STEP: f32 = 92.;
+/// Drawn stream-card height on the detail surface.
+pub const DETAIL_ROW_H: f32 = DETAIL_STEP - 10.;
 /// Playback chip top edge offset from the window bottom.
 pub const CHIP_BOTTOM: f32 = 112.;
 /// Playback chip height.
@@ -77,6 +82,8 @@ impl Rect {
 enum Surface {
     /// Sidebar nav plus content column.
     Shell,
+    /// Work detail on the left, stream cards on the right.
+    Detail,
     /// Full-screen playback: action chips along the bottom.
     Playback,
 }
@@ -100,7 +107,22 @@ impl Layout {
     /// matching what the shell has always drawn.
     #[must_use]
     pub fn shell(size: [f32; 2], focus: Focus, rows: usize) -> Self {
-        let visible = (((size[1] - TOP - 56.) / STEP).floor() as usize).max(1);
+        Self::paged(size, focus, rows, Surface::Shell)
+    }
+
+    /// Detail layout: no sidebar, detail panel left, stream cards
+    /// right. Paging follows the content focus like the shell.
+    #[must_use]
+    pub fn detail(size: [f32; 2], focus: Focus, rows: usize) -> Self {
+        Self::paged(size, focus, rows, Surface::Detail)
+    }
+
+    fn paged(size: [f32; 2], focus: Focus, rows: usize, surface: Surface) -> Self {
+        let step = match surface {
+            Surface::Detail => DETAIL_STEP,
+            _ => STEP,
+        };
+        let visible = (((size[1] - TOP - 48.) / step).floor() as usize).max(1);
         let start = match focus {
             Focus::Content(index) => (index / visible) * visible,
             Focus::Nav(_) => 0,
@@ -110,7 +132,7 @@ impl Layout {
             rows,
             visible,
             start,
-            surface: Surface::Shell,
+            surface,
         }
     }
 
@@ -135,8 +157,38 @@ impl Layout {
     /// Content column left edge and width.
     #[must_use]
     pub fn content(self) -> (f32, f32) {
-        let x = SIDEBAR_W + 32.;
-        (x, (self.size[0] - x - 32.).max(0.))
+        match self.surface {
+            Surface::Detail => {
+                let x = self.detail_width() + 28.;
+                (x, (self.size[0] - x - 28.).max(0.))
+            }
+            _ => {
+                let x = SIDEBAR_W + 32.;
+                (x, (self.size[0] - x - 32.).max(0.))
+            }
+        }
+    }
+
+    /// Detail panel width: 38% of the window, bounded so stream
+    /// cards keep a usable column on small windows.
+    #[must_use]
+    pub fn detail_width(self) -> f32 {
+        (self.size[0] * 0.38).clamp(320., 520.)
+    }
+
+    /// Row pitch for this surface.
+    #[must_use]
+    pub const fn step(self) -> f32 {
+        match self.surface {
+            Surface::Detail => DETAIL_STEP,
+            _ => STEP,
+        }
+    }
+
+    /// Whether this is the detail (streams) surface.
+    #[must_use]
+    pub const fn is_detail(self) -> bool {
+        matches!(self.surface, Surface::Detail)
     }
 
     /// Rows per page in the content column.
@@ -172,9 +224,12 @@ impl Layout {
         let (x, w) = self.content();
         Some(Rect {
             x,
-            y: TOP + (index - self.start) as f32 * STEP,
+            y: TOP + (index - self.start) as f32 * self.step(),
             w,
-            h: ROW_H,
+            h: match self.surface {
+                Surface::Detail => DETAIL_ROW_H,
+                _ => ROW_H,
+            },
         })
     }
 
@@ -200,6 +255,15 @@ impl Layout {
             Surface::Playback => (0..self.rows)
                 .find(|&index| self.chip_rect(index).contains(position))
                 .map(Focus::Content),
+            Surface::Detail => {
+                let (x, w) = self.content();
+                if position[0] < x || position[0] >= x + w || position[1] < TOP {
+                    return None;
+                }
+                let offset = ((position[1] - TOP) / DETAIL_STEP).floor() as usize;
+                let index = self.start + offset;
+                (offset < self.visible && index < self.rows).then_some(Focus::Content(index))
+            }
             Surface::Shell => {
                 if position[0] < SIDEBAR_W {
                     let index = ((position[1] - TOP) / STEP).floor();
@@ -401,16 +465,30 @@ mod tests {
 
     #[test]
     fn paging_bounds_hits_to_the_visible_page() {
-        // 720px: (720-96-56)/64 = 8 visible rows.
+        // 720px: (720-88-48)/76 = 7 visible rows.
         let layout = Layout::shell(SIZE, Focus::Content(9), 20);
-        assert_eq!(layout.visible(), 8);
-        assert_eq!(layout.page_start(), 8);
-        assert!(layout.row_rect(7).is_none());
-        assert!(layout.row_rect(8).is_some());
+        assert_eq!(layout.visible(), 7);
+        assert_eq!(layout.page_start(), 7);
+        assert!(layout.row_rect(6).is_none());
+        assert!(layout.row_rect(7).is_some());
         assert_eq!(
             layout.hit(layout.row_rect(9).unwrap().center()),
             Some(Focus::Content(9))
         );
+    }
+
+    #[test]
+    fn detail_hits_stream_cards_only_on_the_right() {
+        let layout = Layout::detail(SIZE, Focus::Content(0), 5);
+        assert!(layout.is_detail());
+        for index in 0..5 {
+            let rect = layout.row_rect(index).unwrap();
+            assert!(rect.x > layout.detail_width(), "cards sit right of detail");
+            assert_eq!(layout.hit(rect.center()), Some(Focus::Content(index)));
+        }
+        // Detail panel and header miss: no nav on this surface.
+        assert_eq!(layout.hit([120., 300.]), None);
+        assert_eq!(layout.hit([900., 40.]), None);
     }
 
     #[test]

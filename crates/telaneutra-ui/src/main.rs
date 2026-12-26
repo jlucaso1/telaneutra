@@ -251,6 +251,8 @@ fn translate(event: InputEvent, app: &App, pointer: &mut Pointer, size: [i32; 2]
         let size = size.map(|n| n as f32);
         if app.screen() == Screen::Playback {
             Layout::playback(size, app.content_rows().len())
+        } else if app.screen() == Screen::Streams {
+            Layout::detail(size, app.focus(), app.content_rows().len())
         } else {
             Layout::shell(size, app.focus(), app.content_rows().len())
         }
@@ -346,42 +348,239 @@ fn cursor_shape(app: &App, pointer: &Pointer) -> CursorShape {
     }
 }
 
-fn truncate(font: BitmapFont<'_>, text: &str, scale: f32, max_width: f32) -> String {
-    if font.measure(text, scale).map_or(0., |s| s.width) <= max_width {
-        return text.to_owned();
+/// Fixed bitmap advance: every glyph is 5 cells + 1 gap, so width
+/// is exact arithmetic, no measuring pass per string.
+fn text_width(text: &str, scale: f32) -> f32 {
+    let chars = text.chars().count();
+    if chars == 0 {
+        0.
+    } else {
+        chars as f32 * 6. * scale - scale
     }
-    let mut out = String::new();
+}
+
+/// One-line display text: collapse whitespace, drop characters the
+/// bitmap table cannot draw (emoji became `?` confetti), fold a few
+/// Latin letters the table lacks to their base letter.
+fn sanitize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut space = false;
     for ch in text.chars() {
-        let candidate = format!("{out}{ch}...");
-        if font.measure(&candidate, scale).map_or(0., |s| s.width) > max_width {
-            break;
+        let ch = match ch {
+            'ñ' | 'Ñ' => 'n',
+            'ü' | 'Ü' => 'u',
+            'ö' | 'Ö' => 'o',
+            'ä' | 'Ä' => 'a',
+            'ë' | 'Ë' => 'e',
+            'ï' | 'Ï' => 'i',
+            'ß' => 's',
+            'ø' | 'Ø' => 'o',
+            'å' | 'Å' => 'a',
+            'æ' | 'Æ' => 'a',
+            'œ' | 'Œ' => 'o',
+            other => other,
+        };
+        if ch.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if glyphs::GLYPHS
+            .binary_search_by_key(&ch, |glyph| glyph.ch)
+            .is_err()
+        {
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
         }
         out.push(ch);
     }
-    format!("{out}...")
+    out
 }
 
-/// Accent outline around a hovered target.
-fn outline(batch: &mut risco::Batch, rect: telaneutra_ui::layout::Rect) -> DrawResult {
-    batch.rect(rect.x, rect.y, rect.w, 2., ACCENT)?;
-    batch.rect(rect.x, rect.y + rect.h - 2., rect.w, 2., ACCENT)?;
-    batch.rect(rect.x, rect.y, 2., rect.h, ACCENT)?;
-    batch.rect(rect.x + rect.w - 2., rect.y, 2., rect.h, ACCENT)
+/// Truncate to `max_width` with a single ellipsis glyph, cutting
+/// at a word boundary when one is near the end.
+fn truncate(text: &str, scale: f32, max_width: f32) -> String {
+    let text = sanitize(text);
+    if text_width(&text, scale) <= max_width {
+        return text;
+    }
+    let advance = 6. * scale;
+    let keep = ((max_width - advance) / advance).floor().max(0.) as usize;
+    let mut cut: String = text.chars().take(keep).collect();
+    if let Some(space) = cut.rfind(' ')
+        && space > keep * 2 / 3
+    {
+        cut.truncate(space);
+    }
+    format!("{}…", cut.trim_end())
+}
+
+/// Word-wrap sanitized text to `max_width`, at most `max_lines`
+/// lines; the last line ellipsizes when text remains.
+fn wrap(text: &str, scale: f32, max_width: f32, max_lines: usize) -> Vec<String> {
+    let text = sanitize(text);
+    let advance = 6. * scale;
+    let per_line = (max_width / advance).floor().max(1.) as usize;
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        if word.is_empty() {
+            continue;
+        }
+        let needed = if line.is_empty() {
+            word.chars().count()
+        } else {
+            line.chars().count() + 1 + word.chars().count()
+        };
+        if needed > per_line && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            if lines.len() == max_lines {
+                break;
+            }
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if lines.len() < max_lines && !line.is_empty() {
+        lines.push(line);
+    }
+    if let Some(last) = lines.last_mut()
+        && text_width(last, scale) > max_width
+    {
+        *last = truncate(last, scale, max_width);
+    }
+    lines
+}
+
+/// Draw one sanitized, ellipsized line; returns its drawn width.
+/// Coordinates, scale, colour and bound are the drawing primitive's
+/// whole contract, hence the argument count.
+#[allow(clippy::too_many_arguments)]
+fn draw_line(
+    batch: &mut risco::Batch,
+    font: BitmapFont<'_>,
+    text: &str,
+    x: f32,
+    y: f32,
+    scale: f32,
+    color: Color,
+    max_width: f32,
+) -> DrawResult<f32> {
+    let text = truncate(text, scale, max_width);
+    let width = text_width(&text, scale);
+    if !text.is_empty() {
+        font.draw(batch, &text, x, y, scale, color)?;
+    }
+    Ok(width)
+}
+
+/// Outline in a given colour/weight (cards, hover).
+fn outline_color(
+    batch: &mut risco::Batch,
+    rect: telaneutra_ui::layout::Rect,
+    weight: f32,
+    color: Color,
+) -> DrawResult {
+    batch.rect(rect.x, rect.y, rect.w, weight, color)?;
+    batch.rect(rect.x, rect.y + rect.h - weight, rect.w, weight, color)?;
+    batch.rect(rect.x, rect.y, weight, rect.h, color)?;
+    batch.rect(rect.x + rect.w - weight, rect.y, weight, rect.h, color)
+}
+
+const BORDER: Color = [42, 54, 76, 255];
+const CHIP_BG: Color = [30, 40, 58, 255];
+const HDR_BG: Color = [74, 52, 128, 255];
+const VOICE_BG: Color = [18, 74, 66, 255];
+
+/// Mini flag colour blocks for a language chip: identity without
+/// an emoji font or image assets.
+fn flag_blocks(batch: &mut risco::Batch, code: &str, x: f32, y: f32) -> DrawResult {
+    let stripes: &[Color] = match code {
+        "PT-BR" => &[[0, 156, 59, 255], [255, 223, 0, 255], [0, 39, 118, 255]],
+        "EN" => &[[178, 34, 52, 255], [245, 245, 245, 255], [60, 59, 110, 255]],
+        "ES" => &[[170, 21, 27, 255], [241, 191, 0, 255], [170, 21, 27, 255]],
+        "FR" => &[[0, 85, 164, 255], [245, 245, 245, 255], [239, 65, 53, 255]],
+        "DE" => &[[20, 20, 20, 255], [221, 0, 0, 255], [255, 206, 0, 255]],
+        "IT" => &[[0, 140, 69, 255], [245, 245, 245, 255], [205, 33, 42, 255]],
+        "JA" => &[
+            [245, 245, 245, 255],
+            [188, 0, 45, 255],
+            [245, 245, 245, 255],
+        ],
+        "KO" => &[[245, 245, 245, 255], [205, 46, 58, 255], [0, 71, 160, 255]],
+        _ => &[[90, 104, 128, 255]],
+    };
+    let stripe_h = 12. / stripes.len() as f32;
+    for (index, color) in stripes.iter().enumerate() {
+        batch.rect(x, y + index as f32 * stripe_h, 16., stripe_h, *color)?;
+    }
+    Ok(())
+}
+
+/// Draw badge chips left to right until `max_x`; returns x after
+/// the last chip. Overflow collapses into a `+n` chip.
+fn draw_badges(
+    batch: &mut risco::Batch,
+    font: BitmapFont<'_>,
+    badges: &[telaneutra_ui::Badge],
+    mut x: f32,
+    y: f32,
+    max_x: f32,
+) -> DrawResult<f32> {
+    const SCALE: f32 = 1.25;
+    for (index, badge) in badges.iter().enumerate() {
+        let flag = matches!(badge.kind, telaneutra_ui::BadgeKind::Language(_));
+        let label = sanitize(&badge.label);
+        let chip_w = text_width(&label, SCALE) + if flag { 34. } else { 18. };
+        if x + chip_w > max_x {
+            let more = format!("+{}", badges.len() - index);
+            let more_w = text_width(&more, SCALE) + 18.;
+            if x + more_w <= max_x {
+                batch.rect(x, y, more_w, 20., CHIP_BG)?;
+                font.draw(batch, &more, x + 9., y + 5., SCALE, MUTED)?;
+                x += more_w + 6.;
+            }
+            break;
+        }
+        let (bg, fg) = match badge.kind {
+            telaneutra_ui::BadgeKind::Quality => (ACCENT, BG),
+            telaneutra_ui::BadgeKind::Hdr => (HDR_BG, TEXT),
+            telaneutra_ui::BadgeKind::Voice => (VOICE_BG, TEXT),
+            _ => (CHIP_BG, TEXT),
+        };
+        batch.rect(x, y, chip_w, 20., bg)?;
+        let mut text_x = x + 9.;
+        if let telaneutra_ui::BadgeKind::Language(code) = badge.kind {
+            flag_blocks(batch, code, x + 7., y + 4.)?;
+            text_x = x + 28.;
+        }
+        font.draw(batch, &label, text_x, y + 5., SCALE, fg)?;
+        x += chip_w + 6.;
+    }
+    Ok(x)
 }
 
 fn draw(
     scene: &mut Scene,
-    [w, h]: [f32; 2],
+    size: [f32; 2],
     font: BitmapFont<'_>,
     app: &App,
     pointer: &Pointer,
 ) -> DrawResult {
+    if app.screen() == Screen::Streams {
+        return draw_detail(scene, size, font, app, pointer);
+    }
+    let [w, h] = size;
     scene.clear = BG;
     let batch = &mut scene.overlay;
     let rows = app.content_rows();
-    let layout = Layout::shell([w, h], app.focus(), rows.len());
+    let layout = Layout::shell(size, app.focus(), rows.len());
     batch.rect(0., 0., telaneutra_ui::layout::SIDEBAR_W, h, SIDEBAR)?;
-    font.draw(batch, "telaneutra", 24., 28., 3., ACCENT)?;
+    font.draw(batch, "telaneutra", 24., 26., 2., ACCENT)?;
 
     // Nav column.
     for (index, screen) in Screen::ALL.iter().enumerate() {
@@ -397,10 +596,17 @@ fn draw(
         };
         batch.rect(rect.x, rect.y, rect.w, rect.h, color)?;
         if pointer.hover() == Some(Focus::Nav(index)) && !focused {
-            outline(batch, rect)?;
+            outline_color(batch, rect, 1., ACCENT)?;
         }
         let text_color = if color == ACCENT { BG } else { TEXT };
-        font.draw(batch, screen.label(), 40., rect.y + 10., 3., text_color)?;
+        font.draw(
+            batch,
+            screen.label(),
+            rect.x + 16.,
+            rect.y + 15.,
+            2.,
+            text_color,
+        )?;
     }
     let account = match app.login_phase() {
         telaneutra_ui::app::LoginPhase::SignedIn { email } => {
@@ -408,18 +614,21 @@ fn draw(
         }
         _ => "local only".to_owned(),
     };
-    let account = truncate(font, &account, 2., telaneutra_ui::layout::SIDEBAR_W - 48.);
-    font.draw(batch, &account, 24., h - 40., 2., MUTED)?;
+    draw_line(
+        batch,
+        font,
+        &account,
+        24.,
+        h - 36.,
+        1.5,
+        MUTED,
+        telaneutra_ui::layout::SIDEBAR_W - 48.,
+    )?;
 
     // Content column. Geometry and paging come from the same
     // Layout the pointer hit-tests against.
     let (x, width) = layout.content();
-    let title = match (app.screen(), app.streams()) {
-        (Screen::Streams, Some(streams)) => streams.title.clone(),
-        _ => app.screen().label().to_owned(),
-    };
-    let title = truncate(font, &title, 4., width);
-    font.draw(batch, &title, x, 28., 4., TEXT)?;
+    draw_line(batch, font, app.screen().label(), x, 26., 3., TEXT, width)?;
     let focused = match app.focus() {
         Focus::Content(index) => Some(index),
         Focus::Nav(_) => None,
@@ -431,7 +640,6 @@ fn draw(
         .take(layout.visible())
     {
         let rect = layout.row_rect(offset).expect("visible row has a rect");
-        let y = rect.y;
         let is_focused = focused == Some(offset);
         let is_field = matches!(
             row.kind,
@@ -447,29 +655,359 @@ fn draw(
             PANEL
         };
         batch.rect(rect.x, rect.y, rect.w, rect.h, color)?;
+        outline_color(batch, rect, 1., BORDER)?;
         if pointer.hover() == Some(Focus::Content(offset)) && !is_focused {
-            outline(batch, rect)?;
+            outline_color(batch, rect, 1., ACCENT)?;
         }
         if is_focused {
-            batch.rect(rect.x, rect.y, 5., rect.h, ACCENT)?;
+            batch.rect(rect.x, rect.y, 4., rect.h, ACCENT)?;
         }
-        let label = truncate(font, &row.label, 3., width - 40.);
         let label_color = if color == ACCENT { BG } else { TEXT };
-        font.draw(batch, &label, x + 20., y + 8., 3., label_color)?;
+        let detail_color = if color == ACCENT { BG } else { MUTED };
+        // Settings carry their value as a right-aligned chip; the
+        // label then centres vertically in the card.
+        if matches!(row.kind, RowKind::Setting(_)) && !row.detail.is_empty() {
+            let chip_w = text_width(&sanitize(&row.detail), 1.25) + 20.;
+            let chip_x = rect.x + rect.w - chip_w - 16.;
+            batch.rect(chip_x, rect.y + 20., chip_w, 24., CHIP_BG)?;
+            draw_line(
+                batch,
+                font,
+                &row.detail,
+                chip_x + 10.,
+                rect.y + 26.,
+                1.25,
+                ACCENT,
+                chip_w - 16.,
+            )?;
+            draw_line(
+                batch,
+                font,
+                &row.label,
+                x + 20.,
+                rect.y + 22.,
+                2.,
+                label_color,
+                width - chip_w - 56.,
+            )?;
+            continue;
+        }
+        let label_w = draw_line(
+            batch,
+            font,
+            &row.label,
+            x + 20.,
+            rect.y + 11.,
+            2.,
+            label_color,
+            width - 40.,
+        )?;
         if is_focused && is_field {
-            let label_w = font.measure(&label, 3.).map_or(0., |s| s.width);
-            batch.rect(x + 24. + label_w, y + 10., 3., 20., ACCENT)?;
+            batch.rect(x + 24. + label_w, rect.y + 11., 3., 18., ACCENT)?;
         }
         if !row.detail.is_empty() {
-            let detail = truncate(font, &row.detail, 2., width - 40.);
-            font.draw(batch, &detail, x + 20., y + 36., 2., MUTED)?;
+            draw_line(
+                batch,
+                font,
+                &row.detail,
+                x + 20.,
+                rect.y + 38.,
+                1.5,
+                detail_color,
+                width - 40.,
+            )?;
         }
     }
 
     if let Some(status) = app.status() {
-        let status = truncate(font, status, 2., width);
-        font.draw(batch, &status, x, h - 40., 2., ACCENT)?;
+        draw_line(batch, font, status, x, h - 36., 1.5, ACCENT, width)?;
     }
+    let _ = w;
+    Ok(())
+}
+
+/// Deterministic backdrop palette from the title: a generated
+/// gradient stands in for the backdrop image until an image
+/// decoder lands, so the detail header never looks broken and no
+/// third-party asset ships with the app.
+fn backdrop_palette(title: &str) -> (Color, Color) {
+    let mut hash: u32 = 2_166_136_261;
+    for byte in title.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    let palettes: [(Color, Color); 6] = [
+        ([64, 32, 18, 255], [16, 12, 24, 255]),
+        ([18, 48, 64, 255], [10, 14, 28, 255]),
+        ([42, 18, 64, 255], [14, 10, 26, 255]),
+        ([16, 58, 44, 255], [10, 18, 22, 255]),
+        ([70, 44, 16, 255], [22, 14, 10, 255]),
+        ([24, 34, 78, 255], [10, 12, 30, 255]),
+    ];
+    palettes[(hash % 6) as usize]
+}
+
+/// Streams screen as a detail page: work header on the left
+/// (backdrop gradient, logo title, year/runtime/rating, genres,
+/// summary, cast), stream cards on the right with seeders/size
+/// right-aligned and badge/flag chips under the title.
+fn draw_detail(
+    scene: &mut Scene,
+    size: [f32; 2],
+    font: BitmapFont<'_>,
+    app: &App,
+    pointer: &Pointer,
+) -> DrawResult {
+    let [w, h] = size;
+    scene.clear = BG;
+    let batch = &mut scene.overlay;
+    let rows = app.content_rows();
+    let layout = Layout::detail(size, app.focus(), rows.len());
+    let detail_w = layout.detail_width();
+    let streams = app.streams();
+    let detail = streams.and_then(|state| state.detail.as_ref());
+    let title = detail
+        .map(|detail| detail.title.clone())
+        .or_else(|| streams.map(|state| state.title.clone()))
+        .unwrap_or_else(|| "Streams".to_owned());
+
+    // Backdrop gradient, top-lit, fading into the background.
+    let (top_color, bottom_color) = backdrop_palette(&title);
+    let bands = 48;
+    for band in 0..bands {
+        let t = band as f32 / bands as f32;
+        let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t) as u8;
+        batch.rect(
+            0.,
+            h * t,
+            detail_w,
+            h / bands as f32 + 1.,
+            [
+                mix(top_color[0], bottom_color[0]),
+                mix(top_color[1], bottom_color[1]),
+                mix(top_color[2], bottom_color[2]),
+                255,
+            ],
+        )?;
+    }
+    batch.rect(detail_w - 1., 0., 1., h, BORDER)?;
+
+    let pad = 28.;
+    let inner = detail_w - pad * 2.;
+    let mut y = (h * 0.30).max(36.);
+    // Logo title, up to two lines.
+    for line in wrap(&title, 3., inner, 2) {
+        font.draw(batch, &line, pad, y, 3., TEXT)?;
+        y += 34.;
+    }
+    y += 8.;
+    if let Some(detail) = detail {
+        let mut meta_line = String::new();
+        if let Some(release) = &detail.release_info {
+            meta_line.push_str(release);
+        }
+        if let Some(runtime) = &detail.runtime {
+            if !meta_line.is_empty() {
+                meta_line.push_str("  •  ");
+            }
+            meta_line.push_str(runtime);
+        }
+        if let Some(rating) = detail.rating {
+            if !meta_line.is_empty() {
+                meta_line.push_str("  •  ");
+            }
+            meta_line.push_str(&format!("★ {rating:.1}"));
+        }
+        if !meta_line.is_empty() {
+            draw_line(batch, font, &meta_line, pad, y, 1.5, ACCENT, inner)?;
+            y += 28.;
+        }
+        if !detail.genres.is_empty() {
+            draw_line(
+                batch,
+                font,
+                &detail.genres.join("  •  "),
+                pad,
+                y,
+                1.5,
+                MUTED,
+                inner,
+            )?;
+            y += 32.;
+        }
+        if let Some(summary) = &detail.summary {
+            for line in wrap(summary, 1.5, inner, 8) {
+                font.draw(batch, &line, pad, y, 1.5, TEXT)?;
+                y += 21.;
+            }
+            y += 14.;
+        }
+        if !detail.director.is_empty() {
+            draw_line(batch, font, "Direção", pad, y, 1.25, MUTED, inner)?;
+            y += 19.;
+            for line in wrap(&detail.director.join(", "), 1.5, inner, 2) {
+                font.draw(batch, &line, pad, y, 1.5, TEXT)?;
+                y += 21.;
+            }
+            y += 10.;
+        }
+        if !detail.cast.is_empty() {
+            draw_line(batch, font, "Elenco", pad, y, 1.25, MUTED, inner)?;
+            y += 19.;
+            for line in wrap(&detail.cast.join(", "), 1.5, inner, 3) {
+                font.draw(batch, &line, pad, y, 1.5, TEXT)?;
+                y += 21.;
+            }
+        }
+    } else {
+        draw_line(
+            batch,
+            font,
+            "Carregando detalhes…",
+            pad,
+            y,
+            1.5,
+            MUTED,
+            inner,
+        )?;
+    }
+
+    // Stream cards, right column.
+    let (x, width) = layout.content();
+    let count = match streams.map(|state| &state.phase) {
+        Some(telaneutra_ui::StreamsPhase::Loaded { streams, .. }) => streams.len(),
+        _ => 0,
+    };
+    draw_line(batch, font, "Streams", x, 26., 3., TEXT, width)?;
+    if count > 0 {
+        let label = format!("{count} opções");
+        let label_w = text_width(&label, 1.5);
+        draw_line(
+            batch,
+            font,
+            &label,
+            x + width - label_w,
+            34.,
+            1.5,
+            MUTED,
+            label_w + 4.,
+        )?;
+    }
+    let focused = match app.focus() {
+        Focus::Content(index) => Some(index),
+        Focus::Nav(_) => None,
+    };
+    let choices = match streams.map(|state| &state.phase) {
+        Some(telaneutra_ui::StreamsPhase::Loaded { streams, .. }) => Some(streams),
+        _ => None,
+    };
+    for (offset, row) in rows
+        .iter()
+        .enumerate()
+        .skip(layout.page_start())
+        .take(layout.visible())
+    {
+        let rect = layout.row_rect(offset).expect("visible row has a rect");
+        let is_focused = focused == Some(offset);
+        let color = if pointer.pressed() == Some(Focus::Content(offset)) {
+            ACCENT
+        } else if is_focused || pointer.hover() == Some(Focus::Content(offset)) {
+            PANEL_FOCUSED
+        } else {
+            PANEL
+        };
+        batch.rect(rect.x, rect.y, rect.w, rect.h, color)?;
+        outline_color(batch, rect, 1., BORDER)?;
+        if pointer.hover() == Some(Focus::Content(offset)) && !is_focused {
+            outline_color(batch, rect, 1., ACCENT)?;
+        }
+        if is_focused {
+            batch.rect(rect.x, rect.y, 4., rect.h, ACCENT)?;
+        }
+        let label_color = if color == ACCENT { BG } else { TEXT };
+        let detail_color = if color == ACCENT { BG } else { MUTED };
+        let choice = match row.kind {
+            RowKind::Stream(index) => choices.and_then(|list| list.get(index)),
+            _ => None,
+        };
+        // Seeders + size right-aligned on the title line.
+        let mut title_max = width - 40.;
+        if let Some(choice) = choice {
+            let mut right = String::new();
+            if let Some(seeders) = choice.meta.seeders {
+                right.push_str(&format!("{seeders} seeds"));
+            }
+            if let Some(size) = choice.meta.size_label() {
+                if !right.is_empty() {
+                    right.push_str("  •  ");
+                }
+                right.push_str(&size);
+            }
+            if !right.is_empty() {
+                let right_w = text_width(&right, 1.5);
+                draw_line(
+                    batch,
+                    font,
+                    &right,
+                    rect.x + rect.w - right_w - 18.,
+                    rect.y + 13.,
+                    1.5,
+                    if color == ACCENT { BG } else { ACCENT },
+                    right_w + 4.,
+                )?;
+                title_max -= right_w + 24.;
+            }
+        }
+        draw_line(
+            batch,
+            font,
+            &row.label,
+            x + 20.,
+            rect.y + 10.,
+            2.,
+            label_color,
+            title_max,
+        )?;
+        if let Some(choice) = choice {
+            let badges: Vec<_> = telaneutra_ui::stream_badges(choice)
+                .into_iter()
+                .filter(|badge| {
+                    badge.kind != telaneutra_ui::BadgeKind::Swarm
+                        || choice
+                            .meta
+                            .source
+                            .as_deref()
+                            .is_some_and(|source| badge.label == source)
+                })
+                .collect();
+            draw_badges(
+                batch,
+                font,
+                &badges,
+                x + 20.,
+                rect.y + 36.,
+                rect.x + rect.w - 16.,
+            )?;
+        }
+        if !row.detail.is_empty() {
+            draw_line(
+                batch,
+                font,
+                &row.detail,
+                x + 20.,
+                rect.y + 62.,
+                1.25,
+                detail_color,
+                width - 40.,
+            )?;
+        }
+    }
+    if let Some(status) = app.status() {
+        draw_line(batch, font, status, x, h - 36., 1.5, ACCENT, width)?;
+    } else {
+        draw_line(batch, font, "Esc voltar", x, h - 36., 1.25, MUTED, width)?;
+    }
+    let _ = w;
     Ok(())
 }
 
@@ -493,8 +1031,8 @@ fn draw_playback(
 
     // Top HUD bar.
     batch.rect(0., 0., w, 108., [8, 10, 16, 210])?;
-    let title = truncate(font, &title, 3., w - 48.);
-    font.draw(batch, &title, 24., 16., 3., TEXT)?;
+    let title = truncate(&title, 2., w - 48.);
+    font.draw(batch, &title, 24., 14., 2., TEXT)?;
     let (state_line, metrics_line, torrent_line) = match snapshot {
         Some(snap) => {
             let state = format!(
@@ -539,23 +1077,23 @@ fn draw_playback(
         }
         None => ("opening...".to_owned(), "buffering".to_owned(), None),
     };
-    let state_line = truncate(font, &state_line, 2., w - 48.);
-    font.draw(batch, &state_line, 24., 48., 2., ACCENT)?;
-    let metrics_line = truncate(font, &metrics_line, 2., w - 48.);
-    font.draw(batch, &metrics_line, 24., 72., 2., MUTED)?;
+    let state_line = truncate(&state_line, 1.5, w - 48.);
+    font.draw(batch, &state_line, 24., 42., 1.5, ACCENT)?;
+    let metrics_line = truncate(&metrics_line, 1.5, w - 48.);
+    font.draw(batch, &metrics_line, 24., 64., 1.5, MUTED)?;
     if let Some(torrent_line) = torrent_line {
-        let torrent_line = truncate(font, &torrent_line, 2., w - 48.);
-        font.draw(batch, &torrent_line, 24., 92., 2., MUTED)?;
+        let torrent_line = truncate(&torrent_line, 1.5, w - 48.);
+        font.draw(batch, &torrent_line, 24., 86., 1.5, MUTED)?;
     }
     if let Some(notice) = snapshot.and_then(|snap| snap.notice.as_deref()) {
-        let notice = truncate(font, notice, 2., w - 48.);
-        let notice_w = font.measure(&notice, 2.).map_or(0., |s| s.width);
+        let notice = truncate(notice, 1.5, w - 48.);
+        let notice_w = text_width(&notice, 1.5);
         font.draw(
             batch,
             &notice,
             (w - notice_w - 24.).max(24.),
-            16.,
-            2.,
+            14.,
+            1.5,
             ACCENT,
         )?;
     }
@@ -582,12 +1120,12 @@ fn draw_playback(
         let cue_h = lines.len() as f32 * 28. + 12.;
         let cue_y = h - 150. - cue_h;
         for (index, line) in lines.iter().enumerate() {
-            let line = truncate(font, line, 3., w - 96.);
-            let line_w = font.measure(&line, 3.).map_or(0., |s| s.width);
+            let line = truncate(line, 2., w - 96.);
+            let line_w = text_width(&line, 2.);
             let x = (w - line_w) / 2.;
             let y = cue_y + index as f32 * 28.;
             batch.rect(x - 10., y - 4., line_w + 20., 28., [0, 0, 0, 180])?;
-            font.draw(batch, &line, x, y, 3., TEXT)?;
+            font.draw(batch, &line, x, y, 2., TEXT)?;
         }
     }
 
@@ -630,22 +1168,22 @@ fn draw_playback(
         };
         batch.rect(rect.x, rect.y, rect.w, rect.h, color)?;
         if pointer.hover() == Some(Focus::Content(index)) && focused != Some(index) {
-            outline(batch, rect)?;
+            outline_color(batch, rect, 1., ACCENT)?;
         }
         if focused == Some(index) {
             batch.rect(rect.x, rect.y, rect.w, 5., ACCENT)?;
         }
-        let label = truncate(font, &row.label, 3., rect.w - 20.);
+        let label = truncate(&row.label, 2., rect.w - 20.);
         let label_color = if color == ACCENT { BG } else { TEXT };
-        font.draw(batch, &label, rect.x + 12., rect.y + 16., 3., label_color)?;
+        font.draw(batch, &label, rect.x + 12., rect.y + 14., 2., label_color)?;
         if !row.detail.is_empty() {
-            let detail = truncate(font, &row.detail, 2., rect.w - 20.);
-            font.draw(batch, &detail, rect.x + 12., rect.y + 48., 2., MUTED)?;
+            let detail = truncate(&row.detail, 1.25, rect.w - 20.);
+            font.draw(batch, &detail, rect.x + 12., rect.y + 42., 1.25, MUTED)?;
         }
     }
     let hint = "Space play/pause  Left/Right seek  C subtitles  S stop  Esc back";
-    let hint = truncate(font, hint, 2., w - 48.);
-    font.draw(batch, &hint, 24., h - 20., 2., MUTED)?;
+    let hint = truncate(hint, 1.25, w - 48.);
+    font.draw(batch, &hint, 24., h - 20., 1.25, MUTED)?;
     Ok(())
 }
 
@@ -741,5 +1279,37 @@ mod tests {
         let mut fallback = risco::Batch::default();
         font.draw(&mut fallback, "???", 0., 0., 1., TEXT).unwrap();
         assert_ne!(drawn.vertices(), fallback.vertices());
+    }
+
+    #[test]
+    fn streams_screenshot_headless() {
+        // Proof harness: TELANEUTRA_SCREENSHOT=/path/out.ppm renders the
+        // streams list through risco's CPU renderer, no window/GPU.
+        let Some(path) = std::env::var_os("TELANEUTRA_SCREENSHOT") else {
+            return;
+        };
+        let font = BitmapFont::new(&glyphs::GLYPHS, Some('?')).unwrap();
+        let app = App::streams_preview(
+            "Duna: Parte Dois (2024)",
+            telaneutra_ui::playback::preview_choices(),
+            Some(telaneutra_ui::playback::preview_detail()),
+        );
+        let pointer = Pointer::new();
+        let mut scene = Scene::default();
+        draw(&mut scene, [1280., 720.], font, &app, &pointer).unwrap();
+        let textured = TexturedBatch::default();
+        let mut offscreen = risco::Offscreen::new(1280, 720).unwrap();
+        offscreen
+            .draw_composition(&Composition {
+                clear: scene.clear,
+                camera: Camera::default(),
+                layers: [Layer::TexturedFlat(&textured), Layer::Flat(&scene.overlay)],
+            })
+            .unwrap();
+        let mut ppm = b"P6\n1280 720\n255\n".to_vec();
+        for px in offscreen.pixels().as_chunks::<4>().0 {
+            ppm.extend_from_slice(&px[..3]);
+        }
+        std::fs::write(path, ppm).unwrap();
     }
 }

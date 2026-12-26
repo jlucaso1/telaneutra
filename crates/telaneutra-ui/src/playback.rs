@@ -69,10 +69,14 @@ const PIECE_WAIT_MS: u64 = 1_500;
 /// both can carry tokens.
 #[derive(Clone)]
 pub struct StreamChoice {
-    /// Short label (addon name / quality).
+    /// Clean one-line release title (never raw addon text: that
+    /// carries newlines and emoji that drew over the next row).
     pub title: String,
-    /// Secondary label (file name, size, addon).
+    /// Secondary label (file name, cleaned to one line).
     pub detail: String,
+    /// Parsed quality/seeders/size/codec/audio/languages/HDR/source
+    /// for badges and sorting; see [`crate::stream_meta`].
+    pub meta: Box<crate::stream_meta::StreamMeta>,
     /// Where the bytes come from.
     pub source: ChoiceSource,
 }
@@ -145,19 +149,6 @@ pub fn choice_from_addon_stream(
     stream: &telaneutra_addon::Stream,
     addon_name: &str,
 ) -> Option<StreamChoice> {
-    let title = stream
-        .name
-        .clone()
-        .or_else(|| stream.title.clone())
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| "Stream".to_owned());
-    let mut detail = addon_name.to_owned();
-    if let Some(filename) = &stream.behavior_hints.filename {
-        detail = format!("{filename} - {detail}");
-    }
-    if let Some(size) = stream.behavior_hints.video_size {
-        detail = format!("{detail} - {:.1} GB", size as f64 / 1e9);
-    }
     let source =
         if let Some(info_hash) = stream.info_hash.as_deref().filter(|h| !h.trim().is_empty()) {
             ChoiceSource::Torrent {
@@ -169,11 +160,125 @@ pub fn choice_from_addon_stream(
             let url = stream.url.as_deref().filter(|u| !u.trim().is_empty())?;
             ChoiceSource::Url(url.trim().to_owned())
         };
+    let subtitle_langs: Vec<Option<String>> = stream
+        .subtitles
+        .iter()
+        .map(|sub| sub.lang.clone())
+        .collect();
+    let input = crate::stream_meta::MetaInput {
+        name: stream.name.as_deref(),
+        title: stream.title.as_deref(),
+        description: stream.description.as_deref(),
+        filename: stream.behavior_hints.filename.as_deref(),
+        video_size: stream.behavior_hints.video_size,
+        addon_name,
+        subtitle_langs: &subtitle_langs,
+    };
+    let title = crate::stream_meta::display_title(&input);
+    let detail = stream
+        .behavior_hints
+        .filename
+        .as_deref()
+        .map(crate::stream_meta::clean_line)
+        .filter(|name| !name.is_empty() && *name != title)
+        .unwrap_or_default();
     Some(StreamChoice {
         title,
         detail,
+        meta: Box::new(crate::stream_meta::parse(&input)),
         source,
     })
+}
+
+/// Sort choices for display: best quality, then healthiest swarm,
+/// then HDR, then smaller file. Stable, so equal keys keep the
+/// order addons returned (their own ranking is the tiebreak).
+pub fn sort_choices(choices: &mut [StreamChoice]) {
+    choices.sort_by_key(|choice| std::cmp::Reverse(choice.meta.sort_key()));
+}
+
+/// Torrentio-shaped choices for the headless screenshot harness.
+#[doc(hidden)]
+#[must_use]
+pub fn preview_choices() -> Vec<StreamChoice> {
+    let raw = [
+        (
+            "Torrentio\n1080p",
+            "Duna.Parte.Dois.2024.1080p.WEB-DL.DDP5.1.Atmos.H.264-FLUX.mkv",
+            "👤 1.240 💾 8.4 GB ⚙️ Torrentio",
+        ),
+        (
+            "Torrentio\n4K HDR",
+            "Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR10+.HEVC.DTS-HD.MA.5.1.mkv",
+            "👤 386 💾 24.7 GB ⚙️ Torrentio",
+        ),
+        (
+            "Torrentio\n720p",
+            "Duna.Parte.Dois.2024.720p.WEBRip.x264.Dublado.AAC.mkv",
+            "👤 92 💾 1.9 GB ⚙️ Torrentio",
+        ),
+        (
+            "Brazilian Dub\n1080p",
+            "Duna 2 (2024) 1080p Dual Audio PT-BR EN Legendado.mkv",
+            "👤 517 💾 6.1 GB ⚙️ Brazilian Dub",
+        ),
+        (
+            "Torrentio\n480p",
+            "Dune.Part.Two.2024.480p.HDRip.XviD.AC3.mkv",
+            "👤 41 💾 820 MB ⚙️ Torrentio",
+        ),
+    ];
+    raw.into_iter()
+        .map(|(name, filename, meta)| {
+            let stream = telaneutra_addon::Stream {
+                name: Some(name.to_owned()),
+                title: Some(format!("{filename}\n{meta}")),
+                description: None,
+                url: None,
+                yt_id: None,
+                info_hash: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+                file_idx: None,
+                sources: Vec::new(),
+                subtitles: Vec::new(),
+                behavior_hints: telaneutra_addon::StreamBehaviorHints {
+                    filename: Some(filename.to_owned()),
+                    ..Default::default()
+                },
+            };
+            choice_from_addon_stream(&stream, "Torrentio").expect("preview stream is playable")
+        })
+        .collect()
+}
+
+/// Detail header for the headless screenshot harness.
+#[doc(hidden)]
+#[must_use]
+pub fn preview_detail() -> crate::app::WorkDetail {
+    crate::app::WorkDetail {
+        title: "Duna: Parte Dois".to_owned(),
+        release_info: Some("2024".to_owned()),
+        runtime: Some("2h 46min".to_owned()),
+        rating: Some(8.6),
+        genres: vec![
+            "Ficção científica".to_owned(),
+            "Aventura".to_owned(),
+            "Drama".to_owned(),
+        ],
+        cast: vec![
+            "Timothee Chalamet".to_owned(),
+            "Zendaya".to_owned(),
+            "Rebecca Ferguson".to_owned(),
+            "Austin Butler".to_owned(),
+        ],
+        director: vec!["Denis Villeneuve".to_owned()],
+        summary: Some(
+            "Paul Atreides se une a Chani e aos Fremen em uma jornada de vinganca              contra os conspiradores que destruiram sua familia, dividido entre              o amor de sua vida e o destino do universo conhecido."
+                .to_owned(),
+        ),
+        background: None,
+        logo: None,
+        poster: None,
+    }
 }
 
 /// Playback preferences snapshot taken when a stream is opened, so a
@@ -947,8 +1052,12 @@ mod tests {
     fn addon_torrent_stream_becomes_choice_without_leaking_in_debug() {
         let choice = choice_from_addon_stream(&addon_stream(), "Addon").unwrap();
         assert_eq!(choice.kind_label(), "torrent");
-        assert!(choice.detail.contains("movie.mkv"));
-        assert!(choice.detail.contains("2.0 GB"));
+        assert_eq!(choice.title, "movie.mkv");
+        assert_eq!(choice.meta.size_label().as_deref(), Some("2.0 GB"));
+        assert_eq!(
+            choice.meta.quality,
+            Some(crate::stream_meta::Quality::Hd1080)
+        );
         let debug = format!("{choice:?}");
         assert!(!debug.contains("tracker.example"), "{debug}");
 

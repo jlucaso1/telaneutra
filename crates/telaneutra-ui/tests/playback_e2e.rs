@@ -315,6 +315,7 @@ fn torrent_mkv_plays_pauses_seeks_and_stops_headless() {
             choice: StreamChoice {
                 title: "testsrc torrent".to_owned(),
                 detail: "fake swarm".to_owned(),
+                meta: Default::default(),
                 source: ChoiceSource::Torrent {
                     info_hash: info_hash.to_hex(),
                     file_idx: None,
@@ -432,6 +433,7 @@ fn torrent_mkv_plays_pauses_seeks_and_stops_headless() {
             choice: StreamChoice {
                 title: "testsrc local".to_owned(),
                 detail: "memory reader".to_owned(),
+                meta: Default::default(),
                 source: ChoiceSource::Reader(Arc::new(MemoryReader::from(bytes))),
             },
             options: options(),
@@ -494,6 +496,7 @@ fn starved_source_stalls_and_recovers() {
             choice: StreamChoice {
                 title: "starving".to_owned(),
                 detail: "gated reader".to_owned(),
+                meta: Default::default(),
                 source: ChoiceSource::Reader(Arc::new(reader)),
             },
             options: options(),

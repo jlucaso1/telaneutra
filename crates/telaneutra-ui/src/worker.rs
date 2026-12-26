@@ -19,7 +19,7 @@ use telaneutra_account::{
 };
 use telaneutra_core::{Preferences, Title};
 
-use crate::app::{Command, Event};
+use crate::app::{Command, Event, WorkDetail};
 use crate::playback::choice_from_addon_stream;
 
 /// Paths the worker owns. The shell resolves platform dirs; the worker
@@ -162,7 +162,15 @@ fn run(
                 media_type,
                 addons,
             } => {
+                // Streams first: the list must not wait on meta.
+                // Detail fills the header in a second event.
                 emit(load_streams(&work_id, &media_type, &addons));
+                if let Some(detail) = load_detail(&media_type, &work_id, &addons) {
+                    emit(Event::DetailLoaded {
+                        work_id: work_id.clone(),
+                        detail,
+                    });
+                }
             }
             Command::Playback(_) => {
                 // Routed to the playback engine by the shell; reaching
@@ -244,6 +252,73 @@ fn load_streams(work_id: &str, media_type: &str, addons: &[telaneutra_core::Addo
         work_id: work_id.to_owned(),
         streams,
         notes,
+    }
+}
+
+/// Detail header from the richest addon meta answer. Addons that
+/// do not serve meta for this work simply do not contribute; no
+/// detail is a normal state (header falls back to the title).
+fn load_detail(
+    media_type: &str,
+    work_id: &str,
+    addons: &[telaneutra_core::AddonRef],
+) -> Option<WorkDetail> {
+    let mut best: Option<(usize, WorkDetail)> = None;
+    for reference in addons {
+        let Ok(client) = telaneutra_addon::AddonClient::new(
+            reference.expose_url(),
+            telaneutra_addon::ClientConfig::default(),
+        ) else {
+            continue;
+        };
+        let Ok(response) = client.meta(media_type, work_id) else {
+            continue;
+        };
+        let Some(meta) = response.meta else { continue };
+        let detail = detail_from_meta(meta);
+        let score = usize::from(detail.background.is_some()) * 4
+            + usize::from(detail.summary.is_some()) * 3
+            + usize::from(detail.logo.is_some()) * 2
+            + detail.genres.len().min(4)
+            + detail.cast.len().min(4)
+            + usize::from(detail.runtime.is_some())
+            + usize::from(detail.rating.is_some());
+        if best.as_ref().is_none_or(|(current, _)| score > *current) {
+            best = Some((score, detail));
+        }
+    }
+    best.map(|(_, detail)| detail)
+}
+
+/// Addon meta -> detail header. Text is cleaned to single lines
+/// and bounded: a hostile addon must not flood UI state.
+fn detail_from_meta(meta: telaneutra_addon::Meta) -> WorkDetail {
+    let clean = |text: Option<String>| {
+        text.map(|value| crate::stream_meta::clean_line(&value))
+            .filter(|value| !value.is_empty())
+    };
+    let list = |items: Vec<String>, cap: usize| {
+        items
+            .into_iter()
+            .map(|item| crate::stream_meta::clean_line(&item))
+            .filter(|item| !item.is_empty())
+            .take(cap)
+            .collect()
+    };
+    WorkDetail {
+        title: crate::stream_meta::clean_line(&meta.name),
+        release_info: clean(meta.release_info).or_else(|| meta.year.map(|year| year.to_string())),
+        runtime: clean(meta.runtime),
+        rating: meta
+            .imdb_rating
+            .filter(|rating| rating.is_finite() && *rating > 0.),
+        genres: list(meta.genres, 6),
+        cast: list(meta.cast, 8),
+        director: list(meta.director, 4),
+        summary: clean(meta.description).map(|text| text.chars().take(600).collect()),
+        background: clean(meta.background),
+        logo: clean(meta.logo),
+        poster: clean(meta.poster),
     }
 }
 

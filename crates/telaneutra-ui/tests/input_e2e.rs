@@ -190,3 +190,34 @@ fn secondary_click_is_back() {
     assert_eq!(app.focus(), Focus::Nav(3));
     assert_eq!(app.screen(), Screen::Settings);
 }
+
+#[test]
+fn clicking_a_stream_card_on_the_detail_page_opens_playback() {
+    let mut app = App::streams_preview(
+        "Duna: Parte Dois (2024)",
+        telaneutra_ui::playback::preview_choices(),
+        Some(telaneutra_ui::playback::preview_detail()),
+    );
+    // Sorted best-first: 4K card on top, seeders break quality ties.
+    let rows = app.content_rows();
+    assert!(rows[0].label.contains("2160p"), "{}", rows[0].label);
+    assert!(!rows.iter().any(|row| row.label.contains('\n')));
+    let mut pointer = Pointer::new();
+    let layout = Layout::detail(SIZE, app.focus(), rows.len());
+    let position = layout.row_rect(1).unwrap().center();
+    pointer.motion(layout, position);
+    for input in pointer.press(layout, Button::Primary, None) {
+        app.handle_input(input);
+    }
+    let mut commands = Vec::new();
+    for input in pointer.release(layout, Button::Primary, None) {
+        commands.extend(app.handle_input(input));
+    }
+    assert_eq!(app.screen(), Screen::Playback);
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::Playback(
+            telaneutra_ui::PlaybackCommand::Open { .. }
+        )]
+    ));
+}
