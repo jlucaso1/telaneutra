@@ -77,6 +77,12 @@ impl RqbitSession {
         config.cache.ensure_dir()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            // librqbit offloads DNS/disk to the blocking pool;
+            // the tokio default cap (512) lets thread count and
+            // malloc arenas balloon. Four is plenty for one
+            // streaming torrent.
+            .max_blocking_threads(4)
+            .thread_stack_size(512 * 1024)
             .enable_all()
             .build()
             .map_err(TorrentError::Cache)?;

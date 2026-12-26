@@ -416,11 +416,11 @@ fn translate(
     let layout = |app: &App| {
         let size = size.map(|n| n as f32);
         if app.screen() == Screen::Playback {
-            Layout::playback(size, app.content_rows().len())
+            Layout::playback(size, app.row_count())
         } else if app.screen() == Screen::Streams {
-            Layout::detail(size, app.focus(), app.content_rows().len())
+            Layout::detail(size, app.focus(), app.row_count())
         } else {
-            Layout::shell(size, app.focus(), app.content_rows().len())
+            Layout::shell(size, app.focus(), app.row_count())
         }
     };
     match event {
@@ -585,13 +585,14 @@ fn translate(
 /// where a click toggles pause), arrow elsewhere.
 fn cursor_shape(app: &App, pointer: &Pointer) -> CursorShape {
     match pointer.hover() {
-        Some(Focus::Content(index)) => match app.content_rows().get(index).map(|row| &row.kind) {
-            Some(RowKind::UrlField | RowKind::EmailField | RowKind::PasswordField) => {
+        Some(Focus::Content(index)) if index < app.row_count() => {
+            if app.is_field_row(index) {
                 CursorShape::Text
+            } else {
+                CursorShape::Pointer
             }
-            Some(_) => CursorShape::Pointer,
-            None => CursorShape::Default,
-        },
+        }
+        Some(Focus::Content(_)) => CursorShape::Default,
         Some(Focus::Nav(_)) => CursorShape::Pointer,
         None if app.screen() == Screen::Playback && pointer.position().is_some() => {
             CursorShape::Pointer
@@ -953,7 +954,7 @@ fn draw(
             )?;
             continue;
         }
-        if let Some(view) = app.field_view(offset) {
+        if let Some(view) = app.field_view_for(&row.kind, offset) {
             // Field: placeholder muted, selection highlighted,
             // caret at its real position, text windowed so the
             // caret never leaves the card.

@@ -533,12 +533,16 @@ impl<F: DecoderFactory> Engine<F> {
 
     fn run(&mut self, commands: &Receiver<PlaybackCommand>) {
         loop {
-            let timeout = if self.session.is_some() {
-                ACTIVE_TICK
+            // Block when idle: no session means no tick work, so
+            // there is nothing to wake for (zero idle CPU).
+            let received = if self.session.is_some() {
+                commands.recv_timeout(ACTIVE_TICK)
             } else {
-                Duration::from_millis(100)
+                commands
+                    .recv()
+                    .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
             };
-            match commands.recv_timeout(timeout) {
+            match received {
                 Ok(command) => {
                     if !self.handle(command) {
                         return;
@@ -625,6 +629,12 @@ impl<F: DecoderFactory> Engine<F> {
             }
             PlaybackCommand::Stop => {
                 self.close_session();
+                // Release the torrent engine (runtime, DHT, peer
+                // tasks) with the stream: idle must not keep
+                // dozens of threads and their stacks resident.
+                // The next open recreates it; fastresume on disk
+                // keeps that cheap.
+                self.torrent_session = None;
             }
             PlaybackCommand::PresentAck { seq, presented } => {
                 let now = self.now();

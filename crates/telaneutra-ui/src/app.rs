@@ -1081,8 +1081,16 @@ impl App {
     #[must_use]
     pub fn field_view(&self, row_index: usize) -> Option<FieldView> {
         let row = self.content_rows().into_iter().nth(row_index)?;
+        self.field_view_for(&row.kind, row_index)
+    }
+
+    /// [`App::field_view`] for a row the caller already holds:
+    /// drawing must not rebuild every row (all labels/details)
+    /// once per visible field per frame.
+    #[must_use]
+    pub fn field_view_for(&self, kind: &RowKind, row_index: usize) -> Option<FieldView> {
         let strings = self.strings();
-        let (field, placeholder, masked) = match row.kind {
+        let (field, placeholder, masked) = match kind {
             RowKind::UrlField => (&self.url_field, strings.paste_addon_url, false),
             RowKind::EmailField => (&self.email_field, strings.email_placeholder, false),
             RowKind::PasswordField => (&self.password_field, strings.password_placeholder, true),
@@ -1156,6 +1164,68 @@ impl App {
             }
         }
         rows
+    }
+
+    /// Row count without building any row text: layout and
+    /// pointer hit-testing run per input event and must not
+    /// allocate the whole list to learn its length. Must match
+    /// `content_rows().len()` (pinned by test).
+    #[must_use]
+    pub fn row_count(&self) -> usize {
+        match self.screen {
+            Screen::Home => self.work_row_count(true),
+            Screen::Library => self.work_row_count(false),
+            Screen::Addons => 2 + self.addons.len().max(1),
+            Screen::Settings => 6,
+            Screen::Login => match self.login {
+                LoginPhase::SignedIn { .. } | LoginPhase::WaitingLink { .. } => 2,
+                LoginPhase::SigningIn => 1,
+                LoginPhase::SignedOut => 4,
+            },
+            Screen::Streams => match &self.streams {
+                None => 1,
+                Some(streams) => match &streams.phase {
+                    StreamsPhase::Loading | StreamsPhase::Failed(_) => 1,
+                    StreamsPhase::Loaded { streams, notes } => streams.len().max(1) + notes.len(),
+                },
+            },
+            Screen::Playback => 5,
+        }
+    }
+
+    /// Whether a content row is a text field, without building
+    /// rows (cursor shape runs per frame).
+    #[must_use]
+    pub fn is_field_row(&self, index: usize) -> bool {
+        match self.screen {
+            Screen::Addons => index == 0,
+            Screen::Login => matches!(self.login, LoginPhase::SignedOut) && matches!(index, 1 | 2),
+            _ => false,
+        }
+    }
+
+    fn work_row_count(&self, continue_only: bool) -> usize {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut count = 0;
+        for item in &self.account_library {
+            if item.removed() || (continue_only && !item.is_continue_watching()) {
+                continue;
+            }
+            if let Some(id) = item.id() {
+                seen.push(id);
+                count += 1;
+            }
+        }
+        let local: Vec<&telaneutra_core::LibraryItem> = if continue_only {
+            self.library.continue_watching()
+        } else {
+            self.library.items().collect()
+        };
+        let local_new = local
+            .iter()
+            .filter(|item| !seen.contains(&item.id().as_str()))
+            .count();
+        (count + local_new).max(1)
     }
 
     fn content_rows_raw(&self) -> Vec<Row> {
@@ -2692,6 +2762,15 @@ mod tests {
             "Password (Ctrl+V pastes)",
             "field stayed cleared"
         );
+    }
+
+    #[test]
+    fn row_count_matches_content_rows_on_every_screen() {
+        let mut app = App::new();
+        for screen in Screen::ALL {
+            goto(&mut app, screen);
+            assert_eq!(app.row_count(), app.content_rows().len(), "{screen:?}");
+        }
     }
 
     #[test]

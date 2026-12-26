@@ -103,10 +103,20 @@ fn run(
             }
         }
 
-        let command = match commands.recv_timeout(Duration::from_millis(100)) {
-            Ok(command) => command,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        // Block when idle: polling only exists to notice a link
+        // login resolving, so without one there is nothing to
+        // wake for (zero idle CPU).
+        let command = if pending_link.is_some() {
+            match commands.recv_timeout(Duration::from_millis(100)) {
+                Ok(command) => command,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match commands.recv() {
+                Ok(command) => command,
+                Err(_) => break,
+            }
         };
         match command {
             Command::RestoreSession => match session.restore() {
