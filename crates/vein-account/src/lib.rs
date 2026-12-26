@@ -25,8 +25,13 @@
 //!   is derived ([`continue_watching`]), there is no separate endpoint.
 //!
 //! HTTP goes through ureq behind the [`Transport`] trait (TLS-only, no
-//! redirects, no environment proxy), so everything is testable with a
-//! scripted fake and no test performs a real login.
+//! redirects, no environment proxy, no default features beyond rustls),
+//! so everything is testable with a scripted fake and with a stateful
+//! fake account server on loopback (in-crate tests only; release builds
+//! have fixed endpoints). No test performs a real login.
+
+#[cfg(test)]
+mod e2e_tests;
 
 pub mod client;
 pub mod error;

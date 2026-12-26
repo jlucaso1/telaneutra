@@ -98,6 +98,8 @@ pub struct AuthOutcome {
 pub struct AccountClient {
     config: ClientConfig,
     transport: Arc<dyn Transport>,
+    api_url: String,
+    link_url: String,
 }
 
 impl std::fmt::Debug for AccountClient {
@@ -118,7 +120,27 @@ impl AccountClient {
     /// Client with an injected transport (tests use a scripted fake; no
     /// test ever performs a real login).
     pub fn with_transport(config: ClientConfig, transport: Arc<dyn Transport>) -> AccountClient {
-        AccountClient { config, transport }
+        AccountClient {
+            config,
+            transport,
+            api_url: API_URL.to_owned(),
+            link_url: LINK_API_URL.to_owned(),
+        }
+    }
+
+    /// Point the client at the in-crate fake account server. Test-only:
+    /// release builds have fixed endpoints, because a configurable account
+    /// endpoint is a credential-harvesting feature.
+    #[cfg(test)]
+    pub(crate) fn with_loopback_endpoints(config: ClientConfig, base: &str) -> AccountClient {
+        let transport =
+            UreqTransport::new_loopback_test(&config.user_agent, config.connect_timeout);
+        AccountClient {
+            config,
+            transport: Arc::new(transport),
+            api_url: base.to_owned(),
+            link_url: base.to_owned(),
+        }
     }
 
     // -- link / QR login (preferred: the password never touches us) ------
@@ -126,7 +148,7 @@ impl AccountClient {
     pub fn link_create(&self) -> Result<LinkCode> {
         let result = self.call(
             Method::Get,
-            &format!("{LINK_API_URL}/api/v2/create?type=Create"),
+            &format!("{}/api/v2/create?type=Create", self.link_url),
             None,
             "link create",
         )?;
@@ -160,7 +182,8 @@ impl AccountClient {
             });
         }
         let url = format!(
-            "{LINK_API_URL}/api/v2/read?type=Read&code={}",
+            "{}/api/v2/read?type=Read&code={}",
+            self.link_url,
             percent_encode(code)
         );
         match self.call(Method::Get, &url, None, "link read") {
@@ -407,7 +430,7 @@ impl AccountClient {
     fn api_call(&self, method: &str, body: Value, what: &'static str) -> Result<Value> {
         self.call(
             Method::Post,
-            &format!("{API_URL}/api/{method}"),
+            &format!("{}/api/{method}", self.api_url),
             Some(body),
             what,
         )
@@ -447,11 +470,24 @@ impl AccountClient {
                 })
             };
         }
-        let value: Value = serde_json::from_slice(&response.body).map_err(|err| Error::Schema {
-            what,
-            line: err.line(),
-            column: err.column(),
-        })?;
+        let value: Value = match serde_json::from_slice(&response.body) {
+            Ok(value) => value,
+            // A non-2xx without an envelope is an HTTP error whatever the
+            // body looks like (proxy HTML, plain text); only a 2xx with an
+            // unparseable body is a schema violation.
+            Err(_) if !(200..300).contains(&response.status) => {
+                return Err(Error::Http {
+                    status: response.status,
+                });
+            }
+            Err(err) => {
+                return Err(Error::Schema {
+                    what,
+                    line: err.line(),
+                    column: err.column(),
+                });
+            }
+        };
         if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
             let code = error.get("code").and_then(Value::as_i64);
             return Err(Error::from_api_code(code));
