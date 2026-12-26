@@ -10,7 +10,7 @@ use vein_video::{Codec, Dimensions, FrameLayout, PixelFormat};
 
 use crate::error::DecodeError;
 use crate::probe::{self, HwAccel, LicenseVerdict, ProbeReport};
-use crate::sys::{self, Loaded, PacketData, RawFrame};
+use crate::sys::{self, DownloadAction, HwOpenError, HwSession, Loaded, PacketData, RawFrame};
 
 /// Probe the system FFmpeg without refusing anything: the report says
 /// what was found, including a GPL/nonfree verdict. Errors only when
@@ -95,21 +95,79 @@ impl Ffmpeg {
 
 /// How to treat hardware acceleration when opening a decoder.
 ///
-/// Hardware decode itself is not wired up yet (frames would need the
-/// `AVCodecContext` hw fields, whose offsets are not part of the
-/// stable prefix this crate relies on). What exists today is the
-/// probe: declared configs per decoder plus device creation. The
-/// preference type makes the fallback explicit instead of silent, so
-/// wiring real hw decode later changes no call sites.
+/// VAAPI and Vulkan Video (and any accel the decoder declares with a
+/// device-context config) are wired for real: a device context is
+/// created, installed in the codec context, `get_format` chooses the
+/// GPU surface format, and each surface is downloaded explicitly to
+/// an NV12/P010 CPU frame (vein-video has no GPU lease type, so no
+/// zero-copy is pretended). Fallback is explicit and measured in
+/// [`Decoder::hw_stats`], never silent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HwPreference {
     /// Software decode, no questions asked.
     Software,
-    /// Prefer this hwaccel; fall back to software and say so in
-    /// [`Decoder::hw_fallback`].
+    /// Prefer this hwaccel; on any hw failure fall back to software
+    /// and say so in [`Decoder::hw_fallback`]/[`Decoder::hw_stats`].
     Prefer(HwAccel),
-    /// Require this hwaccel; fail typed while it is unwired.
+    /// Require this hwaccel; succeed only with real hw decode.
+    /// Open fails typed when the accel is undeclared, the device
+    /// cannot be created, or the ABI discovery fails closed; if
+    /// decoding later falls back to a software frame, `receive`
+    /// fails typed instead of delivering it.
     Require(HwAccel),
+}
+
+/// Why a preferred hwaccel fell back to software. Recorded in
+/// [`HwStats::fallback`]; the metric surface callers should count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HwFallback {
+    /// The decoder declares no device-context config for the accel.
+    NotDeclared,
+    /// Runtime ABI discovery or a hw symbol is unavailable; detail
+    /// says which. Software decode is unaffected.
+    Unsupported(String),
+    /// Creating the hw device failed (no GPU/driver/session).
+    DeviceFailed {
+        /// FFmpeg error code.
+        code: i32,
+        /// `av_strerror` text.
+        message: String,
+    },
+    /// Opening the decoder with the device installed failed.
+    OpenFailed {
+        /// FFmpeg error code.
+        code: i32,
+        /// `av_strerror` text.
+        message: String,
+    },
+    /// The hw surface format was never offered for this stream
+    /// (unsupported profile/resolution for the accel).
+    FormatNotOffered,
+    /// The hw format was offered, hwaccel initialisation failed, and
+    /// FFmpeg retried `get_format` without it.
+    HwInitFailed,
+}
+
+/// Hardware-decode accounting for one decoder. Counters are exact,
+/// not sampled: every delivered frame is counted as hw or software.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HwStats {
+    /// Accel asked for, if any.
+    pub accel: Option<HwAccel>,
+    /// A hw session is installed and has not fallen back.
+    pub active: bool,
+    /// Fallback reason, once fallen back (at open or mid-stream).
+    pub fallback: Option<HwFallback>,
+    /// GPU surfaces downloaded and delivered.
+    pub hw_frames: u64,
+    /// Software frames delivered (all frames for a software decoder;
+    /// fallback frames for a hw-preferring one).
+    pub software_frames: u64,
+    /// Surface downloads that failed typed.
+    pub download_failures: u64,
+    /// `get_format` invocations observed.
+    pub get_format_calls: u64,
 }
 
 /// Decoder opening parameters.
@@ -204,6 +262,9 @@ pub struct DecodedFrame {
     pub data: Vec<u8>,
     /// Presentation timestamp in stream ticks, when known.
     pub pts_ticks: Option<i64>,
+    /// Accel that decoded this frame on the GPU before the explicit
+    /// NV12/P010 download, or `None` for a software-decoded frame.
+    pub hw_accel: Option<HwAccel>,
 }
 
 impl DecodedFrame {
@@ -224,8 +285,12 @@ pub struct Decoder {
     loaded: Arc<Loaded>,
     ctx: *mut std::ffi::c_void,
     frame: *mut std::ffi::c_void,
+    /// Download destination for GPU surfaces, allocated lazily.
+    sw_frame: *mut std::ffi::c_void,
     codec: Codec,
-    hw_fallback: Option<HwAccel>,
+    require_hw: bool,
+    hw_session: Option<HwSession>,
+    stats: HwStats,
     /// PTS of packets sent but not yet presented, for validating the
     /// frame PTS read from the struct prefix. Bounded: entries older
     /// than the reorder window are dropped.
@@ -242,13 +307,6 @@ impl Decoder {
     fn open(loaded: Arc<Loaded>, config: DecoderConfig) -> Result<Self, DecodeError> {
         let name =
             probe::decoder_name(config.codec).ok_or(DecodeError::UnsupportedCodec(config.codec))?;
-        let hw_fallback = match config.hw {
-            HwPreference::Software => None,
-            HwPreference::Prefer(accel) => Some(accel),
-            HwPreference::Require(accel) => {
-                return Err(DecodeError::HwDecodeUnsupported { accel });
-            }
-        };
         let decoder = loaded.find_decoder(name);
         if decoder.is_null() {
             return Err(DecodeError::DecoderNotFound {
@@ -256,17 +314,64 @@ impl Decoder {
                 decoder_name: name,
             });
         }
-        let ctx = loaded
-            .open_context(decoder, config.extradata.as_deref())
-            .map_err(|(code, message)| DecodeError::OpenFailed {
-                codec: config.codec,
-                code,
-                message,
-            })?;
+        let mut stats = HwStats::default();
+        let mut require_hw = false;
+        let mut hw_session = None;
+        let ctx = match config.hw {
+            HwPreference::Software => None,
+            HwPreference::Prefer(accel) | HwPreference::Require(accel) => {
+                require_hw = matches!(config.hw, HwPreference::Require(_));
+                stats.accel = Some(accel);
+                match Self::open_hw(&loaded, decoder, &config, accel) {
+                    Ok((ctx, session)) => {
+                        stats.active = true;
+                        hw_session = Some(session);
+                        Some(ctx)
+                    }
+                    Err(fallback) => {
+                        if require_hw {
+                            return Err(match fallback {
+                                HwFallback::DeviceFailed { code, message } => {
+                                    DecodeError::HwDeviceFailed {
+                                        accel,
+                                        code,
+                                        message,
+                                    }
+                                }
+                                HwFallback::OpenFailed { code, message } => {
+                                    DecodeError::OpenFailed {
+                                        codec: config.codec,
+                                        code,
+                                        message,
+                                    }
+                                }
+                                _ => DecodeError::HwDecodeUnsupported { accel },
+                            });
+                        }
+                        stats.fallback = Some(fallback);
+                        None
+                    }
+                }
+            }
+        };
+        let ctx = match ctx {
+            Some(ctx) => ctx,
+            None => loaded
+                .open_context(decoder, config.extradata.as_deref())
+                .map_err(|(code, message)| DecodeError::OpenFailed {
+                    codec: config.codec,
+                    code,
+                    message,
+                })?,
+        };
         let frame = loaded.alloc_frame();
         if frame.is_null() {
+            let ctx_addr = ctx;
             let mut ctx = ctx;
             loaded.free_context(&mut ctx);
+            if let Some(session) = hw_session {
+                loaded.close_hw_session(ctx_addr, session);
+            }
             return Err(DecodeError::OpenFailed {
                 codec: config.codec,
                 code: 0,
@@ -277,11 +382,41 @@ impl Decoder {
             loaded,
             ctx,
             frame,
+            sw_frame: std::ptr::null_mut(),
             codec: config.codec,
-            hw_fallback,
+            require_hw,
+            hw_session,
+            stats,
             pending_pts: BTreeSet::new(),
             draining: false,
         })
+    }
+
+    /// Attempt the hw open; failure is a [`HwFallback`] reason, which
+    /// `Prefer` records and `Require` maps to a typed error.
+    fn open_hw(
+        loaded: &Loaded,
+        decoder: *const std::ffi::c_void,
+        config: &DecoderConfig,
+        accel: HwAccel,
+    ) -> Result<(*mut std::ffi::c_void, HwSession), HwFallback> {
+        let surface = loaded
+            .report
+            .decoder(config.codec)
+            .and_then(|info| {
+                info.hw_configs
+                    .iter()
+                    .find(|c| c.accel == accel && c.supports_device_ctx())
+            })
+            .map(|c| c.surface_format.clone())
+            .ok_or(HwFallback::NotDeclared)?;
+        loaded
+            .open_context_hw(decoder, config.extradata.as_deref(), accel, &surface)
+            .map_err(|e| match e {
+                HwOpenError::Unsupported(detail) => HwFallback::Unsupported(detail),
+                HwOpenError::Device { code, message } => HwFallback::DeviceFailed { code, message },
+                HwOpenError::Open { code, message } => HwFallback::OpenFailed { code, message },
+            })
     }
 
     /// Codec this decoder decodes.
@@ -290,9 +425,40 @@ impl Decoder {
     }
 
     /// The hwaccel that was preferred but fell back to software, if
-    /// any. `None` means software was asked for outright.
+    /// any (at open or mid-stream). `None` means software was asked
+    /// for outright, or hw decode is active.
     pub fn hw_fallback(&self) -> Option<HwAccel> {
-        self.hw_fallback
+        if self.stats.fallback.is_some() {
+            self.stats.accel
+        } else {
+            None
+        }
+    }
+
+    /// The accel actively decoding on the GPU, if any. `Some` only
+    /// while a hw session is installed and has not fallen back;
+    /// frames still prove it individually via
+    /// [`DecodedFrame::hw_accel`].
+    pub fn hw_active(&self) -> Option<HwAccel> {
+        if self.hw_session.is_some() && self.stats.fallback.is_none() {
+            self.stats.accel
+        } else {
+            None
+        }
+    }
+
+    /// Exact hw accounting: fallback reason and per-frame counters.
+    pub fn hw_stats(&self) -> HwStats {
+        let mut stats = self.stats.clone();
+        if let Some(session) = &self.hw_session {
+            let choice = session
+                .choice
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            stats.get_format_calls = choice.calls;
+        }
+        stats.active = self.hw_active().is_some();
+        stats
     }
 
     /// Send one packet, or `None` to start draining at end of stream.
@@ -342,12 +508,18 @@ impl Decoder {
     }
 
     /// Receive the next frame in presentation order.
+    ///
+    /// GPU surfaces are downloaded to NV12/P010 before delivery
+    /// ([`DecodedFrame::hw_accel`] says so). A software frame from a
+    /// `Require` decoder is a typed [`DecodeError::HwDecodeFailed`],
+    /// never a silent delivery; from a `Prefer` decoder it is
+    /// delivered and counted as a fallback frame.
     pub fn receive(&mut self) -> Result<ReceiveOutcome, DecodeError> {
         match self.loaded.receive_frame(self.ctx, self.frame) {
             Ok(()) => {
                 // SAFETY: frame holds a decoded picture until unref.
                 let raw = unsafe { sys::read_frame(self.frame) };
-                let result = self.map_frame(&raw);
+                let result = self.map_received(&raw);
                 self.loaded.unref_frame(self.frame);
                 result.map(|f| ReceiveOutcome::Frame(Box::new(f)))
             }
@@ -358,6 +530,145 @@ impl Decoder {
                 message: self.loaded.error_message(code),
             }),
         }
+    }
+
+    fn map_received(&mut self, raw: &RawFrame) -> Result<DecodedFrame, DecodeError> {
+        let name = self.loaded.pix_fmt_name(raw.format);
+        let is_surface = self
+            .hw_session
+            .as_ref()
+            .is_some_and(|session| session.surface_format == name);
+        if is_surface {
+            let accel = self.stats.accel.expect("hw session implies accel");
+            let frame = self.download(raw, accel)?;
+            self.stats.hw_frames += 1;
+            return Ok(frame);
+        }
+        if self.hw_session.is_some() {
+            // Software frame from a hw session: FFmpeg fell back.
+            // Record why from the callback state, then enforce the
+            // preference.
+            if self.stats.fallback.is_none() {
+                let offered = self
+                    .hw_session
+                    .as_ref()
+                    .map(|session| {
+                        session
+                            .choice
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .offered_hw
+                    })
+                    .unwrap_or(false);
+                self.stats.fallback = Some(if offered {
+                    HwFallback::HwInitFailed
+                } else {
+                    HwFallback::FormatNotOffered
+                });
+                self.stats.active = false;
+            }
+            if self.require_hw {
+                let accel = self.stats.accel.expect("hw session implies accel");
+                return Err(DecodeError::HwDecodeFailed {
+                    accel,
+                    message: format!(
+                        "decoder produced a software frame ({name});                          fallback: {:?}",
+                        self.stats.fallback
+                    ),
+                });
+            }
+        }
+        let frame = self.map_frame(raw, None)?;
+        self.stats.software_frames += 1;
+        Ok(frame)
+    }
+
+    /// Download one GPU surface to a CPU NV12/P010 frame.
+    fn download(&mut self, raw: &RawFrame, accel: HwAccel) -> Result<DecodedFrame, DecodeError> {
+        if self.sw_frame.is_null() {
+            self.sw_frame = self.loaded.alloc_frame();
+            if self.sw_frame.is_null() {
+                self.stats.download_failures += 1;
+                return Err(DecodeError::HwDownloadFailed {
+                    accel,
+                    code: 0,
+                    message: "av_frame_alloc for download returned null".into(),
+                });
+            }
+        }
+        let ten_bit = self
+            .hw_session
+            .as_ref()
+            .map(|session| {
+                session
+                    .choice
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .ten_bit
+            })
+            .unwrap_or(false);
+
+        // Native download first (NV12/P010 as the surface dictates).
+        let native = self.loaded.transfer_to_software(self.sw_frame, self.frame);
+        let result = match native {
+            Ok(()) => {
+                // SAFETY: sw_frame holds the downloaded picture.
+                let sw = unsafe { sys::read_frame(self.sw_frame) };
+                let name = self.loaded.pix_fmt_name(sw.format);
+                match sys::download_action(&name, ten_bit) {
+                    DownloadAction::Accept => self.map_frame(&sw, Some(accel)),
+                    DownloadAction::RetryPreset(preset) => self.download_preset(raw, accel, preset),
+                }
+            }
+            Err(_) => {
+                let preset = if ten_bit { "p010le" } else { "nv12" };
+                self.download_preset(raw, accel, preset)
+            }
+        };
+        self.loaded.unref_frame(self.sw_frame);
+        if result.is_err() {
+            self.stats.download_failures += 1;
+        }
+        result
+    }
+
+    /// Retry the download with a forced destination format. The
+    /// result must still map at full depth; anything else is a typed
+    /// download failure, not a truncated frame.
+    fn download_preset(
+        &mut self,
+        raw: &RawFrame,
+        accel: HwAccel,
+        preset: &'static str,
+    ) -> Result<DecodedFrame, DecodeError> {
+        self.loaded.unref_frame(self.sw_frame);
+        let Some(format) = self.loaded.pix_fmt_from_name(preset) else {
+            return Err(DecodeError::HwDownloadFailed {
+                accel,
+                code: 0,
+                message: format!("preset format {preset} unknown to this build"),
+            });
+        };
+        self.loaded
+            .preset_frame(self.sw_frame, format, raw.width, raw.height);
+        self.loaded
+            .transfer_to_software(self.sw_frame, self.frame)
+            .map_err(|code| DecodeError::HwDownloadFailed {
+                accel,
+                code,
+                message: self.loaded.error_message(code),
+            })?;
+        // SAFETY: sw_frame holds the downloaded picture.
+        let sw = unsafe { sys::read_frame(self.sw_frame) };
+        let name = self.loaded.pix_fmt_name(sw.format);
+        if name != preset {
+            return Err(DecodeError::HwDownloadFailed {
+                accel,
+                code: 0,
+                message: format!("download produced {name}, expected {preset}"),
+            });
+        }
+        self.map_frame(&sw, Some(accel))
     }
 
     /// Discard buffered state (seek). Also clears draining mode.
@@ -372,7 +683,11 @@ impl Decoder {
         self.draining
     }
 
-    fn map_frame(&mut self, raw: &RawFrame) -> Result<DecodedFrame, DecodeError> {
+    fn map_frame(
+        &mut self,
+        raw: &RawFrame,
+        hw_accel: Option<HwAccel>,
+    ) -> Result<DecodedFrame, DecodeError> {
         let dims = Dimensions::new(
             u32::try_from(raw.width).unwrap_or(0),
             u32::try_from(raw.height).unwrap_or(0),
@@ -412,6 +727,7 @@ impl Decoder {
             layout,
             data,
             pts_ticks,
+            hw_accel,
         })
     }
 }
@@ -419,7 +735,12 @@ impl Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         self.loaded.free_frame(&mut self.frame);
+        self.loaded.free_frame(&mut self.sw_frame);
+        let ctx_addr = self.ctx;
         self.loaded.free_context(&mut self.ctx);
+        if let Some(session) = self.hw_session.take() {
+            self.loaded.close_hw_session(ctx_addr, session);
+        }
     }
 }
 
