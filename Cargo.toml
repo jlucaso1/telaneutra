@@ -28,7 +28,7 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 # One TLS stack for the shipped binary: rustls with the aws-lc-rs
 # provider everywhere. librqbit already forces that provider into the
 # final binary (reqwest/rustls for https trackers, and its sha1-ring
-# feature is aws-lc-rs despite the name; see vein-torrent), so ureq
+# feature is aws-lc-rs despite the name; see telaneutra-torrent), so ureq
 # taking the same provider deletes the second crypto stack (ring)
 # instead of adding one. ureq's "rustls" feature is exactly that
 # provider plus the bundled WebPKI roots the transports relied on.
