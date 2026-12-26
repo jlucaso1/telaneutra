@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use librqbit::limits::LimitsConfig;
+use librqbit::ListenerOptions;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ManagedTorrent, Session, SessionOptions,
     TorrentStatsState, ValidatedTorrentMetaV1Info,
@@ -71,6 +72,17 @@ impl RqbitSession {
             .map_err(TorrentError::Cache)?;
         let options = SessionOptions {
             fastresume: true,
+            // Incoming peer connections: without a listener the
+            // session announces librqbit's fallback port (4240)
+            // where nothing listens, so inbound reachability is
+            // silently broken (found by the TTFF harness). Default
+            // options bind an ephemeral dual-stack TCP port and
+            // announce the real bound port; UPnP forwarding asks
+            // the router to map it.
+            listen: Some(ListenerOptions {
+                enable_upnp_port_forwarding: true,
+                ..ListenerOptions::default()
+            }),
             peer_limit: config.peer_limit,
             ratelimits: LimitsConfig {
                 download_bps: config.download_bps.and_then(NonZeroU32::new),

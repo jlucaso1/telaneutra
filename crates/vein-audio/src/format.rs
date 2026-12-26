@@ -230,12 +230,38 @@ pub fn sine_tone(
     let channels = format.samples_per_frame();
     let mut samples = Vec::with_capacity(frames * channels);
     for frame in 0..frames {
-        let phase =
-            2.0 * std::f64::consts::PI * frequency_hz * frame as f64 / format.sample_rate() as f64;
-        let value = (phase.sin() as f32) * amplitude;
+        // Deterministic sine, not libm: `f64::sin` differs in the
+        // last ulp between platforms, which flipped the pinned PCM
+        // hash on Windows CI. Plain IEEE arithmetic (Rust does not
+        // contract to FMA) is bit-identical everywhere.
+        let cycles = frequency_hz * frame as f64 / format.sample_rate() as f64;
+        let value = (sin_cycles(cycles) as f32) * amplitude;
         samples.extend(std::iter::repeat_n(value, channels));
     }
     PcmBuffer::new(format, samples, Some(Timestamp::ZERO))
+}
+
+/// `sin(2π·cycles)` by quadrant reduction + Taylor polynomial.
+/// Accurate to ~1e-12 in the reduced range; deterministic across
+/// platforms because it is only IEEE add/mul/div.
+fn sin_cycles(cycles: f64) -> f64 {
+    let frac = cycles - cycles.floor();
+    let quadrant = (frac * 4.0) as i32;
+    let x = (frac * 4.0 - quadrant as f64) * (std::f64::consts::FRAC_PI_2);
+    // sin(x) or cos(x) = sin(π/2 − x) on [0, π/2].
+    let x = if quadrant % 2 == 0 {
+        x
+    } else {
+        std::f64::consts::FRAC_PI_2 - x
+    };
+    let x2 = x * x;
+    let mut term = x;
+    let mut sum = x;
+    for n in 1..=8 {
+        term *= -x2 / ((2 * n) as f64 * (2 * n + 1) as f64);
+        sum += term;
+    }
+    if quadrant >= 2 { -sum } else { sum }
 }
 
 /// Root-mean-square level of interleaved samples (all channels
