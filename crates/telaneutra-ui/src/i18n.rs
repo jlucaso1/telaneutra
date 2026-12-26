@@ -318,6 +318,16 @@ pub struct Strings {
     pub hud_metrics: &'static str,
     /// `peers {peers}  down {rate} MB/s  {pct}%  pieces {have}/{total}`
     pub hud_torrent: &'static str,
+    /// `Download LGPL FFmpeg ({mb} MB) to enable playback`
+    pub ffmpeg_download: &'static str,
+    /// `Your system FFmpeg cannot be used; this verified build stays in telaneutra's cache`
+    pub ffmpeg_download_detail: &'static str,
+    /// `Downloading FFmpeg... {pct}%`
+    pub ffmpeg_downloading: &'static str,
+    /// `FFmpeg ready`
+    pub ffmpeg_ready: &'static str,
+    /// `FFmpeg download failed: {message}`
+    pub ffmpeg_download_failed: &'static str,
 }
 
 /// English table.
@@ -424,6 +434,11 @@ pub static EN: Strings = Strings {
     playback_hint: "Space play/pause  Left/Right seek  C subtitles  S stop  Esc back",
     hud_metrics: "ttff {ttff}  stalls {stalls} ({seconds}s)  frames {frames} dropped {dropped}  {backend}",
     hud_torrent: "peers {peers}  down {rate} MB/s  {pct}%  pieces {have}/{total}",
+    ffmpeg_download: "Download LGPL FFmpeg ({mb} MB) to enable playback",
+    ffmpeg_download_detail: "Your system FFmpeg cannot be used; this verified build stays in telaneutra's cache",
+    ffmpeg_downloading: "Downloading FFmpeg... {pct}%",
+    ffmpeg_ready: "FFmpeg ready",
+    ffmpeg_download_failed: "FFmpeg download failed: {message}",
 };
 
 /// Portuguese (Brazil) table.
@@ -530,6 +545,11 @@ pub static PT: Strings = Strings {
     playback_hint: "Espaço reproduz/pausa  Esq/Dir busca  C legendas  S para  Esc volta",
     hud_metrics: "ttff {ttff}  travadas {stalls} ({seconds}s)  quadros {frames} descartados {dropped}  {backend}",
     hud_torrent: "peers {peers}  down {rate} MB/s  {pct}%  peças {have}/{total}",
+    ffmpeg_download: "Baixar FFmpeg LGPL ({mb} MB) para reproduzir",
+    ffmpeg_download_detail: "O FFmpeg do seu sistema não pode ser usado; esta build verificada fica no cache do telaneutra",
+    ffmpeg_downloading: "Baixando FFmpeg... {pct}%",
+    ffmpeg_ready: "FFmpeg pronto",
+    ffmpeg_download_failed: "Falha ao baixar o FFmpeg: {message}",
 };
 
 #[cfg(test)]

@@ -222,6 +222,14 @@ pub fn avutil_candidates() -> Vec<String> {
     candidates("avutil", &[61, 60, 59, 58, 57, 56])
 }
 
+/// Candidate sonames for libswresample, newest first. FFmpeg 9
+/// libavcodec links it directly, so a provisioned build must carry
+/// it next to the avcodec/avutil pair or the loader resolves a
+/// system copy of possibly another build.
+pub fn swresample_candidates() -> Vec<String> {
+    candidates("swresample", &[7, 6, 5, 4, 3])
+}
+
 fn candidates(lib: &str, majors: &[u32]) -> Vec<String> {
     let mut out = Vec::new();
     for major in majors {

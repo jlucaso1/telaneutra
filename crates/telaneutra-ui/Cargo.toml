@@ -42,6 +42,12 @@ telaneutra-source = { path = "../telaneutra-source", default-features = false }
 telaneutra-torrent = { path = "../telaneutra-torrent", default-features = false }
 # Preferences persistence in the worker (telaneutra-core types are serde).
 serde_json = { workspace = true }
+# FFmpeg availability/provisioning surface for the download offer.
+# Already in the graph via telaneutra-player; no new package.
+telaneutra-decode = { path = "../telaneutra-decode", default-features = false }
+# HTTPS fetcher for the pinned FFmpeg build. Already in the graph
+# via telaneutra-addon/telaneutra-account/telaneutra-source.
+ureq = { workspace = true }
 
 [dev-dependencies]
 telaneutra-ui = { path = ".", features = ["preview"] }

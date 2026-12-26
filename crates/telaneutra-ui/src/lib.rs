@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod ffmpeg_provision;
 pub mod i18n;
 pub mod layout;
 pub mod playback;

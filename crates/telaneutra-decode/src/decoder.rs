@@ -44,10 +44,31 @@ impl std::fmt::Debug for Ffmpeg {
 }
 
 impl Ffmpeg {
-    /// Load the system FFmpeg, refusing GPL/nonfree builds and
-    /// unsupported ABI pairs with typed errors.
+    /// Load a usable FFmpeg, resolving in order: an explicit
+    /// `TELANEUTRA_AVCODEC_PATH`/`TELANEUTRA_AVUTIL_PATH` pin, a
+    /// previously provisioned selective LGPL build in the local
+    /// cache (see [`crate::provision`]), then the system libraries.
+    /// GPL/nonfree builds and unsupported ABI pairs are refused
+    /// with typed errors wherever they are found; when the system
+    /// build is the problem, the error message explains the remedy
+    /// instead of just refusing. Use [`crate::availability`] when
+    /// the caller wants to offer the download itself.
     pub fn load() -> Result<Self, DecodeError> {
-        Self::accept(sys::load_system()?)
+        match crate::availability() {
+            crate::Availability::Ready { source, .. } => match source {
+                crate::FfmpegSource::Cache(dir) => {
+                    let (codec, util) =
+                        crate::cached_pair_in(&dir).ok_or_else(|| DecodeError::LibraryLoad {
+                            path: dir,
+                            message: "cached FFmpeg libraries disappeared".to_owned(),
+                        })?;
+                    Self::load_from(&codec, &util)
+                }
+                // Env pin and system both resolve through load_system.
+                _ => Self::accept(sys::load_system()?),
+            },
+            crate::Availability::NeedsProvision { problem } => Err(problem.into_decode_error()),
+        }
     }
 
     /// Load specific library files (a bundled selective LGPL build),
@@ -515,11 +536,19 @@ impl Decoder {
     /// never a silent delivery; from a `Prefer` decoder it is
     /// delivered and counted as a fallback frame.
     pub fn receive(&mut self) -> Result<ReceiveOutcome, DecodeError> {
+        self.receive_into(&mut Vec::new())
+    }
+
+    /// Receive, copying planes into a caller-recycled buffer
+    /// instead of allocating one per frame. On a frame, `spare` is
+    /// emptied into it; otherwise `spare` keeps its capacity (its
+    /// contents may be partially overwritten on error).
+    pub fn receive_into(&mut self, spare: &mut Vec<u8>) -> Result<ReceiveOutcome, DecodeError> {
         match self.loaded.receive_frame(self.ctx, self.frame) {
             Ok(()) => {
                 // SAFETY: frame holds a decoded picture until unref.
                 let raw = unsafe { sys::read_frame(self.frame) };
-                let result = self.map_received(&raw);
+                let result = self.map_received(&raw, spare);
                 self.loaded.unref_frame(self.frame);
                 result.map(|f| ReceiveOutcome::Frame(Box::new(f)))
             }
@@ -532,7 +561,11 @@ impl Decoder {
         }
     }
 
-    fn map_received(&mut self, raw: &RawFrame) -> Result<DecodedFrame, DecodeError> {
+    fn map_received(
+        &mut self,
+        raw: &RawFrame,
+        spare: &mut Vec<u8>,
+    ) -> Result<DecodedFrame, DecodeError> {
         let name = self.loaded.pix_fmt_name(raw.format);
         let is_surface = self
             .hw_session
@@ -540,7 +573,7 @@ impl Decoder {
             .is_some_and(|session| session.surface_format == name);
         if is_surface {
             let accel = self.stats.accel.expect("hw session implies accel");
-            let frame = self.download(raw, accel)?;
+            let frame = self.download(raw, accel, spare)?;
             self.stats.hw_frames += 1;
             return Ok(frame);
         }
@@ -578,13 +611,18 @@ impl Decoder {
                 });
             }
         }
-        let frame = self.map_frame(raw, None)?;
+        let frame = self.map_frame(raw, None, spare)?;
         self.stats.software_frames += 1;
         Ok(frame)
     }
 
     /// Download one GPU surface to a CPU NV12/P010 frame.
-    fn download(&mut self, raw: &RawFrame, accel: HwAccel) -> Result<DecodedFrame, DecodeError> {
+    fn download(
+        &mut self,
+        raw: &RawFrame,
+        accel: HwAccel,
+        spare: &mut Vec<u8>,
+    ) -> Result<DecodedFrame, DecodeError> {
         if self.sw_frame.is_null() {
             self.sw_frame = self.loaded.alloc_frame();
             if self.sw_frame.is_null() {
@@ -616,13 +654,15 @@ impl Decoder {
                 let sw = unsafe { sys::read_frame(self.sw_frame) };
                 let name = self.loaded.pix_fmt_name(sw.format);
                 match sys::download_action(&name, ten_bit) {
-                    DownloadAction::Accept => self.map_frame(&sw, Some(accel)),
-                    DownloadAction::RetryPreset(preset) => self.download_preset(raw, accel, preset),
+                    DownloadAction::Accept => self.map_frame(&sw, Some(accel), spare),
+                    DownloadAction::RetryPreset(preset) => {
+                        self.download_preset(raw, accel, preset, spare)
+                    }
                 }
             }
             Err(_) => {
                 let preset = if ten_bit { "p010le" } else { "nv12" };
-                self.download_preset(raw, accel, preset)
+                self.download_preset(raw, accel, preset, spare)
             }
         };
         self.loaded.unref_frame(self.sw_frame);
@@ -640,6 +680,7 @@ impl Decoder {
         raw: &RawFrame,
         accel: HwAccel,
         preset: &'static str,
+        spare: &mut Vec<u8>,
     ) -> Result<DecodedFrame, DecodeError> {
         self.loaded.unref_frame(self.sw_frame);
         let Some(format) = self.loaded.pix_fmt_from_name(preset) else {
@@ -668,7 +709,7 @@ impl Decoder {
                 message: format!("download produced {name}, expected {preset}"),
             });
         }
-        self.map_frame(&sw, Some(accel))
+        self.map_frame(&sw, Some(accel), spare)
     }
 
     /// Discard buffered state (seek). Also clears draining mode.
@@ -687,6 +728,7 @@ impl Decoder {
         &mut self,
         raw: &RawFrame,
         hw_accel: Option<HwAccel>,
+        spare: &mut Vec<u8>,
     ) -> Result<DecodedFrame, DecodeError> {
         let dims = Dimensions::new(
             u32::try_from(raw.width).unwrap_or(0),
@@ -697,11 +739,13 @@ impl Decoder {
             message: format!("impossible frame geometry {}x{}", raw.width, raw.height),
         })?;
         let name = self.loaded.pix_fmt_name(raw.format);
-        let (format, data) =
-            copy_planes(&name, dims, raw).ok_or_else(|| DecodeError::UnsupportedPixelFormat {
+        let format = copy_planes(&name, dims, raw, spare).ok_or_else(|| {
+            DecodeError::UnsupportedPixelFormat {
                 name: name.clone(),
                 raw: raw.format,
-            })?;
+            }
+        })?;
+        let data = std::mem::take(spare);
         let layout =
             FrameLayout::compute(format, dims, 64).map_err(|e| DecodeError::ReceiveFailed {
                 code: 0,
@@ -756,13 +800,23 @@ fn copy_planes(
     format_name: &str,
     dims: Dimensions,
     raw: &RawFrame,
-) -> Option<(PixelFormat, Vec<u8>)> {
+    out: &mut Vec<u8>,
+) -> Option<PixelFormat> {
     match format_name {
-        "nv12" => Some((PixelFormat::Nv12, copy_semiplanar(dims, raw, 1)?)),
-        "p010le" => Some((PixelFormat::P010, copy_semiplanar(dims, raw, 2)?)),
-        "yuv420p" => Some((PixelFormat::I420, copy_i420(dims, raw)?)),
-        "yuv420p10le" => Some((PixelFormat::P010, convert_yuv420p10le_to_p010(dims, raw)?)),
+        "nv12" => copy_semiplanar(dims, raw, 1, out).map(|()| PixelFormat::Nv12),
+        "p010le" => copy_semiplanar(dims, raw, 2, out).map(|()| PixelFormat::P010),
+        "yuv420p" => copy_i420(dims, raw, out).map(|()| PixelFormat::I420),
+        "yuv420p10le" => convert_yuv420p10le_to_p010(dims, raw, out).map(|()| PixelFormat::P010),
         _ => None,
+    }
+}
+
+/// Size `out` for `layout`, reusing capacity. Same-length buffers
+/// are not zeroed: every plane row is overwritten by the copy and
+/// stride padding is never read downstream.
+fn prepare(out: &mut Vec<u8>, layout: FrameLayout) {
+    if out.len() != layout.total_len() {
+        out.resize(layout.total_len(), 0);
     }
 }
 
@@ -792,14 +846,19 @@ fn layout_or_none(format: PixelFormat, dims: Dimensions) -> Option<FrameLayout> 
     FrameLayout::compute(format, dims, 64).ok()
 }
 
-fn copy_semiplanar(dims: Dimensions, raw: &RawFrame, bytes_per_sample: usize) -> Option<Vec<u8>> {
+fn copy_semiplanar(
+    dims: Dimensions,
+    raw: &RawFrame,
+    bytes_per_sample: usize,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let format = if bytes_per_sample == 1 {
         PixelFormat::Nv12
     } else {
         PixelFormat::P010
     };
     let layout = layout_or_none(format, dims)?;
-    let mut out = vec![0u8; layout.total_len()];
+    prepare(out, layout);
     for plane in 0..2 {
         let pl = layout.plane(plane)?;
         let row_bytes = pl.width as usize * bytes_per_sample;
@@ -808,12 +867,12 @@ fn copy_semiplanar(dims: Dimensions, raw: &RawFrame, bytes_per_sample: usize) ->
             out[start..start + row_bytes].copy_from_slice(row);
         }
     }
-    Some(out)
+    Some(())
 }
 
-fn copy_i420(dims: Dimensions, raw: &RawFrame) -> Option<Vec<u8>> {
+fn copy_i420(dims: Dimensions, raw: &RawFrame, out: &mut Vec<u8>) -> Option<()> {
     let layout = layout_or_none(PixelFormat::I420, dims)?;
-    let mut out = vec![0u8; layout.total_len()];
+    prepare(out, layout);
     for plane in 0..3 {
         let pl = layout.plane(plane)?;
         for (y, row) in plane_rows(raw, plane, pl.width as usize, pl.height)?.enumerate() {
@@ -821,12 +880,12 @@ fn copy_i420(dims: Dimensions, raw: &RawFrame) -> Option<Vec<u8>> {
             out[start..start + pl.width as usize].copy_from_slice(row);
         }
     }
-    Some(out)
+    Some(())
 }
 
-fn convert_yuv420p10le_to_p010(dims: Dimensions, raw: &RawFrame) -> Option<Vec<u8>> {
+fn convert_yuv420p10le_to_p010(dims: Dimensions, raw: &RawFrame, out: &mut Vec<u8>) -> Option<()> {
     let layout = layout_or_none(PixelFormat::P010, dims)?;
-    let mut out = vec![0u8; layout.total_len()];
+    prepare(out, layout);
 
     // Luma: u16 LSB-aligned -> u16 MSB-aligned (<< 6).
     let luma = layout.plane(0)?;
@@ -841,12 +900,12 @@ fn convert_yuv420p10le_to_p010(dims: Dimensions, raw: &RawFrame) -> Option<Vec<u
     // Chroma: separate U/V planes -> interleaved UV pairs.
     let chroma = layout.plane(1)?;
     let (cw, ch) = (dims.chroma_width(), dims.chroma_height());
-    let u_rows: Vec<&[u8]> = plane_rows(raw, 1, cw as usize * 2, ch)?.collect();
-    let v_rows: Vec<&[u8]> = plane_rows(raw, 2, cw as usize * 2, ch)?.collect();
-    for y in 0..ch as usize {
+    let u_rows = plane_rows(raw, 1, cw as usize * 2, ch)?;
+    let v_rows = plane_rows(raw, 2, cw as usize * 2, ch)?;
+    for (y, (u_row, v_row)) in u_rows.zip(v_rows).enumerate() {
         let start = chroma.offset + y * chroma.stride;
         for x in 0..cw as usize {
-            for (i, src) in [u_rows[y], v_rows[y]].into_iter().enumerate() {
+            for (i, src) in [u_row, v_row].into_iter().enumerate() {
                 let sample = &src[x * 2..x * 2 + 2];
                 let v = u16::from_le_bytes([sample[0], sample[1]]) << 6;
                 let at = start + (x * 2 + i) * 2;
@@ -854,7 +913,7 @@ fn convert_yuv420p10le_to_p010(dims: Dimensions, raw: &RawFrame) -> Option<Vec<u
             }
         }
     }
-    Some(out)
+    Some(())
 }
 
 #[cfg(test)]
@@ -890,7 +949,10 @@ mod tests {
         let uv = [10, 11, 12, 13, 99, 99];
         let (raw, _keep) = raw_frame(4, 2, &[(&y, 6), (&uv, 6)]);
         let dims = Dimensions::new(4, 2).unwrap();
-        let (format, out) = copy_planes("nv12", dims, &raw).unwrap();
+        let mut out = Vec::with_capacity(4096);
+        let capacity = out.capacity();
+        let format = copy_planes("nv12", dims, &raw, &mut out).unwrap();
+        assert_eq!(out.capacity(), capacity, "spare buffer reused");
         assert_eq!(format, PixelFormat::Nv12);
         let layout = FrameLayout::compute(format, dims, 64).unwrap();
         assert_eq!(out.len(), layout.total_len());
@@ -915,7 +977,8 @@ mod tests {
         let v = 900u16.to_le_bytes();
         let (raw, _keep) = raw_frame(2, 2, &[(&y, 4), (&u, 2), (&v, 2)]);
         let dims = Dimensions::new(2, 2).unwrap();
-        let (format, out) = copy_planes("yuv420p10le", dims, &raw).unwrap();
+        let mut out = Vec::new();
+        let format = copy_planes("yuv420p10le", dims, &raw, &mut out).unwrap();
         assert_eq!(format, PixelFormat::P010);
         let layout = FrameLayout::compute(format, dims, 64).unwrap();
         let luma = layout.plane(0).unwrap();
@@ -935,8 +998,8 @@ mod tests {
         let y = [0u8; 16];
         let (raw, _keep) = raw_frame(4, 4, &[(&y, 4)]);
         let dims = Dimensions::new(4, 4).unwrap();
-        assert!(copy_planes("yuv422p", dims, &raw).is_none());
+        assert!(copy_planes("yuv422p", dims, &raw, &mut Vec::new()).is_none());
         // NV12 needs a chroma plane; missing pointer -> None, no panic.
-        assert!(copy_planes("nv12", dims, &raw).is_none());
+        assert!(copy_planes("nv12", dims, &raw, &mut Vec::new()).is_none());
     }
 }

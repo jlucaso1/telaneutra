@@ -13,3 +13,7 @@ description = "Decode-only FFmpeg (LGPL) binding loaded dynamically at runtime; 
 # headers, pkg-config, or the libraries present.
 libloading = { workspace = true }
 telaneutra-video = { path = "../telaneutra-video", default-features = false }
+
+# Deflate for extracting the Windows FFmpeg zip during
+# provisioning; already in the binary graph via ureq gzip.
+flate2 = { workspace = true }

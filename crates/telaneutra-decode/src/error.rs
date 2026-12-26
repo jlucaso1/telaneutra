@@ -168,7 +168,13 @@ impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::LibraryNotFound { tried } => {
-                write!(f, "FFmpeg libraries not found; tried: {}", tried.join(", "))
+                write!(
+                    f,
+                    "FFmpeg isn't installed on this system (tried: {}); \
+                     telaneutra can download a small LGPL build verified \
+                     by checksum into its own cache folder",
+                    tried.join(", ")
+                )
             }
             Self::LibraryLoad { path, message } => {
                 write!(f, "failed to load {}: {message}", path.display())
@@ -176,12 +182,14 @@ impl fmt::Display for DecodeError {
             Self::MissingSymbol { library, symbol } => {
                 write!(f, "{library} is missing required symbol {symbol}")
             }
-            Self::LicenseRejected {
-                reason, license, ..
-            } => write!(
+            Self::LicenseRejected { reason, .. } => write!(
                 f,
-                "refusing FFmpeg build: {reason} (license: {license}); \
-                 telaneutra-decode requires an LGPL decode build"
+                "the FFmpeg on this system is a {reason}, and telaneutra \
+                 only loads LGPL FFmpeg builds, so playback can't start \
+                 with it (most distributions ship FFmpeg this way); \
+                 telaneutra can download a small LGPL build verified by \
+                 checksum into its own cache folder, or use a compatible \
+                 build you already have"
             ),
             Self::UnsupportedVersion { avcodec, avutil } => write!(
                 f,

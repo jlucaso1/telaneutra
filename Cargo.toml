@@ -41,6 +41,10 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 # parse with serde_json themselves.
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 libloading = { version = "0.8", default-features = false }
+# Zip deflate for Windows FFmpeg provisioning only. Already in the
+# graph via ureq's gzip; rust_backend (miniz_oxide) keeps it pure
+# Rust with no C zlib.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [profile.release]
 panic = "abort"

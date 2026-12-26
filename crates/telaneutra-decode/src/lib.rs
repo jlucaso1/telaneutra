@@ -13,7 +13,12 @@
 //!   `--enable-gpl` / `--enable-nonfree` builds before any decoder
 //!   opens ([`DecodeError::LicenseRejected`]). A selective LGPL
 //!   decode-only build is the intended deployment; a distro GPL build
-//!   is rejected even though it would technically decode.
+//!   is rejected even though it would technically decode. That
+//!   refusal is not a dead end: [`availability`] diagnoses it in
+//!   plain language and [`provision`] downloads a selective LGPL
+//!   build — only with the user's consent, checksum-verified, into
+//!   a local cache that [`Ffmpeg::load`] then prefers over the
+//!   system libraries. Nothing GPL is bundled or downloaded.
 //! * **Decode set, by name.** H.264, HEVC, AV1, and VP9 decoders are
 //!   looked up by name (`h264`/`hevc`/`av1`/`vp9`), never by numeric
 //!   codec id, and a build missing one reports
@@ -63,6 +68,7 @@
 mod decoder;
 mod error;
 mod probe;
+mod provision;
 mod sys;
 
 pub use decoder::{
@@ -73,4 +79,9 @@ pub use error::{DecodeError, LicenseRejection};
 pub use probe::{
     DECODE_SET, DecoderInfo, HwAccel, HwConfig, LicenseVerdict, ProbeReport, classify_license,
     decoder_name,
+};
+pub use provision::{
+    ArchiveEntry, ArchiveFormat, ArchiveManifest, Artifact, Availability, Consent, Fetcher,
+    FfmpegSource, Manifest, Problem, ProvisionError, ProvisionOutcome, availability, cache_dir,
+    cache_root, cached_pair_in, provision, provision_archive, sha256_hex,
 };

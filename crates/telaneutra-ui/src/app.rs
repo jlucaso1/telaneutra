@@ -213,6 +213,11 @@ pub enum Command {
     /// clipboard (Wayland/X11/Windows FFI); the worker never sees
     /// this command.
     SetClipboard(String),
+    /// Probe whether a usable LGPL FFmpeg exists (pin/cache/system).
+    CheckFfmpeg,
+    /// Download the pinned LGPL FFmpeg build. Only ever sent from
+    /// the explicit download row: that confirm is the consent.
+    DownloadFfmpeg,
 }
 
 /// Results from the worker, applied to state on the UI thread.
@@ -309,6 +314,46 @@ pub enum Event {
         /// Failure message, secret-free.
         message: String,
     },
+    /// FFmpeg availability probe result.
+    FfmpegChecked {
+        /// A usable LGPL build exists.
+        ready: bool,
+        /// Pinned download size when not ready and a build exists
+        /// for this platform.
+        download_bytes: Option<u64>,
+    },
+    /// FFmpeg download progress, whole percent.
+    FfmpegProgress {
+        /// Percent downloaded.
+        pct: u8,
+    },
+    /// FFmpeg downloaded, verified and installed.
+    FfmpegDownloaded,
+    /// FFmpeg download/install failed.
+    FfmpegDownloadFailed {
+        /// Failure message, secret-free.
+        message: String,
+    },
+}
+
+/// Whether playback has a usable FFmpeg, and the download offer
+/// state when it does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfmpegOffer {
+    /// Not probed yet.
+    Unknown,
+    /// Usable LGPL build present.
+    Ready,
+    /// No usable build; offer the pinned download.
+    Needed {
+        /// Download size when a pinned build exists here.
+        download_bytes: Option<u64>,
+    },
+    /// Download in flight.
+    Downloading {
+        /// Percent downloaded.
+        pct: u8,
+    },
 }
 
 /// Where an installed addon in the list came from.
@@ -387,6 +432,8 @@ pub enum RowKind {
     LoginButton,
     /// Sign out.
     LogoutButton,
+    /// Download the pinned LGPL FFmpeg build (explicit consent).
+    FfmpegDownload,
 }
 
 /// Playback control rows, in focus order.
@@ -936,6 +983,8 @@ pub struct App {
     email_field: TextField,
     password_field: TextField,
     login: LoginPhase,
+    ffmpeg_offer: FfmpegOffer,
+    last_choice: Option<(StreamChoice, OpenOptions)>,
 }
 
 impl Default for App {
@@ -966,6 +1015,8 @@ impl App {
             email_field: TextField::default(),
             password_field: TextField::default(),
             login: LoginPhase::SignedOut,
+            ffmpeg_offer: FfmpegOffer::Unknown,
+            last_choice: None,
         }
     }
 
@@ -1159,8 +1210,12 @@ impl App {
                 row.kind,
                 RowKind::UrlField | RowKind::EmailField | RowKind::PasswordField
             ) {
-                row.label = crate::stream_meta::clean_line(&row.label);
-                row.detail = crate::stream_meta::clean_line(&row.detail);
+                if !crate::stream_meta::is_clean_line(&row.label) {
+                    row.label = crate::stream_meta::clean_line(&row.label);
+                }
+                if !crate::stream_meta::is_clean_line(&row.detail) {
+                    row.detail = crate::stream_meta::clean_line(&row.detail);
+                }
             }
         }
         rows
@@ -1182,13 +1237,24 @@ impl App {
                 LoginPhase::SigningIn => 1,
                 LoginPhase::SignedOut => 4,
             },
-            Screen::Streams => match &self.streams {
-                None => 1,
-                Some(streams) => match &streams.phase {
-                    StreamsPhase::Loading | StreamsPhase::Failed(_) => 1,
-                    StreamsPhase::Loaded { streams, notes } => streams.len().max(1) + notes.len(),
-                },
-            },
+            Screen::Streams => {
+                let offer = usize::from(matches!(
+                    self.ffmpeg_offer,
+                    FfmpegOffer::Needed { .. } | FfmpegOffer::Downloading { .. }
+                ));
+                match &self.streams {
+                    None => 1,
+                    Some(streams) => {
+                        offer
+                            + match &streams.phase {
+                                StreamsPhase::Loading | StreamsPhase::Failed(_) => 1,
+                                StreamsPhase::Loaded { streams, notes } => {
+                                    streams.len().max(1) + notes.len()
+                                }
+                            }
+                    }
+                }
+            }
             Screen::Playback => 5,
         }
     }
@@ -1514,7 +1580,27 @@ impl App {
                 kind: RowKind::Info,
             }];
         };
-        match &streams.phase {
+        let mut offer_rows: Vec<Row> = Vec::new();
+        match self.ffmpeg_offer {
+            FfmpegOffer::Needed { download_bytes } => {
+                let mb =
+                    download_bytes.map_or_else(|| "?".to_owned(), |b| (b / 1_000_000).to_string());
+                offer_rows.push(Row {
+                    label: fill(strings.ffmpeg_download, &[("mb", &mb)]),
+                    detail: strings.ffmpeg_download_detail.to_owned(),
+                    kind: RowKind::FfmpegDownload,
+                });
+            }
+            FfmpegOffer::Downloading { pct } => {
+                offer_rows.push(Row {
+                    label: fill(strings.ffmpeg_downloading, &[("pct", &pct.to_string())]),
+                    detail: strings.ffmpeg_download_detail.to_owned(),
+                    kind: RowKind::Info,
+                });
+            }
+            FfmpegOffer::Unknown | FfmpegOffer::Ready => {}
+        }
+        let mut rows = match &streams.phase {
             StreamsPhase::Loading => vec![Row {
                 label: fill(strings.loading_streams, &[("title", &streams.title)]),
                 detail: strings.asking_addons.to_owned(),
@@ -1558,7 +1644,9 @@ impl App {
                 }
                 rows
             }
-        }
+        };
+        offer_rows.append(&mut rows);
+        offer_rows
     }
 
     fn playback_rows(&self) -> Vec<Row> {
@@ -2132,6 +2220,7 @@ impl App {
                     ),
                     hardware: self.preferences.hardware_decoding,
                 };
+                self.last_choice = Some((choice.clone(), options.clone()));
                 self.playback = Some(PlaybackState {
                     title: choice.title.clone(),
                     snapshot: None,
@@ -2190,6 +2279,14 @@ impl App {
                 Vec::new()
             }
             RowKind::PasswordField | RowKind::LoginButton => self.submit_password_login(),
+            RowKind::FfmpegDownload => {
+                if matches!(self.ffmpeg_offer, FfmpegOffer::Needed { .. }) {
+                    self.ffmpeg_offer = FfmpegOffer::Downloading { pct: 0 };
+                    vec![Command::DownloadFfmpeg]
+                } else {
+                    Vec::new()
+                }
+            }
             RowKind::LogoutButton => {
                 self.status = Some(self.strings().signing_out.to_owned());
                 vec![Command::Logout]
@@ -2451,12 +2548,60 @@ impl App {
                     self.playback = None;
                     if self.streams.is_some() {
                         self.screen = Screen::Streams;
+                        // The download row is first when FFmpeg is
+                        // the blocker; focus lands on the remedy.
                         self.focus = Focus::Content(0);
                     } else {
                         self.screen = self.return_screen;
                         self.focus = Focus::Nav(self.return_screen.index());
                     }
                 }
+            }
+            Event::FfmpegChecked {
+                ready,
+                download_bytes,
+            } => {
+                self.ffmpeg_offer = if ready {
+                    FfmpegOffer::Ready
+                } else {
+                    FfmpegOffer::Needed { download_bytes }
+                };
+            }
+            Event::FfmpegProgress { pct } => {
+                if matches!(self.ffmpeg_offer, FfmpegOffer::Downloading { .. }) {
+                    self.ffmpeg_offer = FfmpegOffer::Downloading { pct };
+                    self.status = Some(fill(
+                        self.strings().ffmpeg_downloading,
+                        &[("pct", &pct.to_string())],
+                    ));
+                }
+            }
+            Event::FfmpegDownloaded => {
+                self.ffmpeg_offer = FfmpegOffer::Ready;
+                self.status = Some(self.strings().ffmpeg_ready.to_owned());
+                // Reopen the stream the user already picked: the
+                // download was the only thing between them and it.
+                if self.screen == Screen::Streams
+                    && let Some((choice, options)) = self.last_choice.clone()
+                {
+                    self.playback = Some(PlaybackState {
+                        title: choice.title.clone(),
+                        snapshot: None,
+                    });
+                    self.screen = Screen::Playback;
+                    self.focus = Focus::Content(0);
+                    return vec![Command::Playback(PlaybackCommand::Open { choice, options })];
+                }
+            }
+            Event::FfmpegDownloadFailed { message } => {
+                self.ffmpeg_offer = FfmpegOffer::Needed {
+                    download_bytes: crate::ffmpeg_provision::pinned_manifest()
+                        .map(|manifest| manifest.archive_bytes),
+                };
+                self.status = Some(fill(
+                    self.strings().ffmpeg_download_failed,
+                    &[("message", &message)],
+                ));
             }
         }
         self.clamp_focus();

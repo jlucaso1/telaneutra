@@ -10,6 +10,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
@@ -32,6 +33,20 @@ pub struct WorkerConfig {
     pub preferences_path: PathBuf,
 }
 
+/// Messages the worker loop blocks on: shell commands (forwarded)
+/// plus the link-login thread's completion notice, so the loop
+/// never polls for a login resolving.
+enum WorkerMessage {
+    Command(Command),
+    LinkResolved,
+}
+
+/// Shared slot for the internal sender. The forwarder clears it
+/// when the shell drops its command sender, which closes the
+/// internal channel and ends the worker; link threads only clone
+/// the sender out at notice time, so they cannot keep it open.
+type NotifySlot = Arc<Mutex<Option<Sender<WorkerMessage>>>>;
+
 /// Spawn the worker. `wake` runs on the worker thread after each event
 /// is queued (the shell passes risco's `RedrawHandle::request_redraw`).
 /// Dropping the command sender ends the worker.
@@ -40,10 +55,35 @@ pub fn spawn(
     wake: impl Fn() + Send + Sync + 'static,
 ) -> (Sender<Command>, Receiver<Event>) {
     let (command_tx, command_rx) = channel::<Command>();
+    let (internal_tx, internal_rx) = channel::<WorkerMessage>();
     let (event_tx, event_rx) = channel::<Event>();
+    let notify: NotifySlot = Arc::new(Mutex::new(Some(internal_tx)));
+    let forward_notify = Arc::clone(&notify);
+    std::thread::Builder::new()
+        .name("telaneutra-worker-forward".to_owned())
+        .spawn(move || {
+            while let Ok(command) = command_rx.recv() {
+                let sender = forward_notify
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .clone();
+                match sender {
+                    Some(sender) => {
+                        if sender.send(WorkerMessage::Command(command)).is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            // Shell gone: close the internal channel so the worker
+            // exits instead of blocking on a sender we retain.
+            *forward_notify.lock().unwrap_or_else(|err| err.into_inner()) = None;
+        })
+        .expect("spawn worker forwarder thread");
     std::thread::Builder::new()
         .name("telaneutra-worker".to_owned())
-        .spawn(move || run(config, command_rx, event_tx, wake))
+        .spawn(move || run(config, internal_rx, notify, event_tx, wake))
         .expect("spawn worker thread");
     (command_tx, event_rx)
 }
@@ -55,7 +95,8 @@ struct PendingLink {
 
 fn run(
     config: WorkerConfig,
-    commands: Receiver<Command>,
+    commands: Receiver<WorkerMessage>,
+    notify: NotifySlot,
     events: Sender<Event>,
     wake: impl Fn() + Send + Sync + 'static,
 ) {
@@ -72,51 +113,46 @@ fn run(
     let mut pending_link: Option<PendingLink> = None;
 
     loop {
-        // Finish a link login whose poll thread resolved.
-        if let Some(pending) = &pending_link {
-            match pending.result.try_recv() {
-                Ok(Ok(auth_key)) => {
-                    pending_link = None;
-                    match session.login_link(auth_key) {
-                        Ok(outcome) => emit(signed_in_event(
-                            &session,
-                            outcome
-                                .pull_error
-                                .map(|e| format!("first pull failed: {e}")),
-                        )),
-                        Err(error) => emit(Event::LoginFailed {
-                            message: error.to_string(),
-                        }),
+        // Block until a command or the link thread's completion
+        // notice: zero wakeups while idle or while a link login
+        // polls on its sub-thread (was 10/s for up to 10 minutes).
+        let command = match commands.recv() {
+            Ok(WorkerMessage::Command(command)) => command,
+            Ok(WorkerMessage::LinkResolved) => {
+                if let Some(pending) = &pending_link {
+                    match pending.result.try_recv() {
+                        Ok(Ok(auth_key)) => {
+                            pending_link = None;
+                            match session.login_link(auth_key) {
+                                Ok(outcome) => emit(signed_in_event(
+                                    &session,
+                                    outcome
+                                        .pull_error
+                                        .map(|e| format!("first pull failed: {e}")),
+                                )),
+                                Err(error) => emit(Event::LoginFailed {
+                                    message: error.to_string(),
+                                }),
+                            }
+                        }
+                        Ok(Err(message)) => {
+                            pending_link = None;
+                            emit(Event::LoginFailed { message });
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            pending_link = None;
+                            emit(Event::LoginFailed {
+                                message: "link login thread ended".to_owned(),
+                            });
+                        }
+                        // A stale notice from a cancelled login;
+                        // the current one has not resolved yet.
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     }
                 }
-                Ok(Err(message)) => {
-                    pending_link = None;
-                    emit(Event::LoginFailed { message });
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    pending_link = None;
-                    emit(Event::LoginFailed {
-                        message: "link login thread ended".to_owned(),
-                    });
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                continue;
             }
-        }
-
-        // Block when idle: polling only exists to notice a link
-        // login resolving, so without one there is nothing to
-        // wake for (zero idle CPU).
-        let command = if pending_link.is_some() {
-            match commands.recv_timeout(Duration::from_millis(100)) {
-                Ok(command) => command,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            match commands.recv() {
-                Ok(command) => command,
-                Err(_) => break,
-            }
+            Err(_) => break,
         };
         match command {
             Command::RestoreSession => match session.restore() {
@@ -143,7 +179,11 @@ fn run(
                 if let Some(pending) = pending_link.take() {
                     pending.cancel.store(true, Ordering::Relaxed);
                 }
-                pending_link = Some(start_link_login(events.clone(), Arc::clone(&wake)));
+                pending_link = Some(start_link_login(
+                    events.clone(),
+                    Arc::clone(&wake),
+                    Arc::clone(&notify),
+                ));
             }
             Command::CancelLinkLogin => {
                 if let Some(pending) = pending_link.take() {
@@ -195,6 +235,42 @@ fn run(
                 emit(Event::Failed {
                     message: "playback command reached the worker".to_owned(),
                 });
+            }
+            Command::CheckFfmpeg => {
+                let (ready, download_bytes) = match telaneutra_decode::availability() {
+                    telaneutra_decode::Availability::Ready { .. } => (true, None),
+                    _ => (
+                        false,
+                        crate::ffmpeg_provision::pinned_manifest()
+                            .map(|manifest| manifest.archive_bytes),
+                    ),
+                };
+                emit(Event::FfmpegChecked {
+                    ready,
+                    download_bytes,
+                });
+            }
+            Command::DownloadFfmpeg => {
+                // Progress events only on whole-percent change:
+                // the download is tens of MiB and the UI redraws
+                // per event.
+                let mut last_pct: Option<u8> = None;
+                let result =
+                    crate::ffmpeg_provision::download_pinned_ffmpeg(&mut |downloaded, total| {
+                        let pct = downloaded
+                            .saturating_mul(100)
+                            .checked_div(total)
+                            .unwrap_or(0)
+                            .min(100) as u8;
+                        if last_pct != Some(pct) {
+                            last_pct = Some(pct);
+                            emit(Event::FfmpegProgress { pct });
+                        }
+                    });
+                match result {
+                    Ok(_) => emit(Event::FfmpegDownloaded),
+                    Err(message) => emit(Event::FfmpegDownloadFailed { message }),
+                }
             }
             Command::SavePreferences(preferences) => {
                 match save_preferences(&config.preferences_path, &preferences) {
@@ -392,7 +468,11 @@ fn install_addon(reference: telaneutra_core::AddonRef, signed_in: bool) -> Event
 /// Link poll sub-thread: create the code, report it, then poll with a
 /// deadline. Uses its own stateless client; the auth key returns to
 /// the main worker, which owns the session.
-fn start_link_login(events: Sender<Event>, wake: Arc<dyn Fn() + Send + Sync>) -> PendingLink {
+fn start_link_login(
+    events: Sender<Event>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    notify: NotifySlot,
+) -> PendingLink {
     let (result_tx, result_rx) = channel::<Result<AuthKey, String>>();
     let cancel = Arc::new(AtomicBool::new(false));
     let thread_cancel = Arc::clone(&cancel);
@@ -422,6 +502,10 @@ fn start_link_login(events: Sender<Event>, wake: Arc<dyn Fn() + Send + Sync>) ->
                     .map_err(|e| e.to_string())
             })();
             let _ = result_tx.send(outcome);
+            let sender = notify.lock().unwrap_or_else(|err| err.into_inner()).clone();
+            if let Some(sender) = sender {
+                let _ = sender.send(WorkerMessage::LinkResolved);
+            }
         })
         .expect("spawn link login thread");
     PendingLink {

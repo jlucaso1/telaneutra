@@ -2791,6 +2791,7 @@ dependencies = [
 name = "telaneutra-decode"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "libloading",
  "telaneutra-video",
 ]
@@ -2831,11 +2832,13 @@ dependencies = [
  "telaneutra-account",
  "telaneutra-addon",
  "telaneutra-core",
+ "telaneutra-decode",
  "telaneutra-player",
  "telaneutra-source",
  "telaneutra-torrent",
  "telaneutra-ui",
  "telaneutra-video",
+ "ureq",
 ]
 
 [[package]]

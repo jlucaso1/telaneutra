@@ -140,6 +140,9 @@ struct HwConfigRaw {
 pub struct Loaded {
     _avcodec_lib: Library,
     _avutil_lib: Library,
+    /// Sibling dependencies preloaded from the avcodec directory
+    /// (libswresample on FFmpeg 9), kept alive with the pair.
+    _sibling_libs: Vec<Library>,
     pub report: ProbeReport,
 
     avcodec_find_decoder_by_name: FindDecoderByNameFn,
@@ -186,8 +189,22 @@ pub fn load_from(avcodec_path: &Path, avutil_path: &Path) -> Result<Arc<Loaded>,
     // avutil first: libavcodec depends on it, and loading the exact
     // avutil the caller picked keeps the pair consistent.
     let avutil_lib = open_library(avutil_path)?;
+    // FFmpeg 9 libavcodec links libswresample directly. When the
+    // build carries it next to libavcodec (a provisioned cache),
+    // load that exact copy first so the loader satisfies the
+    // dependency from the same build instead of a system copy.
+    let mut sibling_libs = Vec::new();
+    if let Some(dir) = avcodec_path.parent() {
+        for name in probe::swresample_candidates() {
+            let candidate = dir.join(&name);
+            if candidate.is_file() {
+                sibling_libs.push(open_library(&candidate)?);
+                break;
+            }
+        }
+    }
     let avcodec_lib = open_library(avcodec_path)?;
-    load_from_libraries(avcodec_lib, avutil_lib)
+    load_from_libraries(avcodec_lib, avutil_lib, sibling_libs)
 }
 
 /// Load and probe FFmpeg from the system search path.
@@ -205,7 +222,7 @@ pub fn load_system() -> Result<Arc<Loaded>, DecodeError> {
     let mut tried = Vec::new();
     let avutil_lib = first_loadable(&probe::avutil_candidates(), &mut tried)?;
     let avcodec_lib = first_loadable(&probe::avcodec_candidates(), &mut tried)?;
-    load_from_libraries(avcodec_lib, avutil_lib)
+    load_from_libraries(avcodec_lib, avutil_lib, Vec::new())
 }
 
 fn open_library(path: &Path) -> Result<Library, DecodeError> {
@@ -259,6 +276,7 @@ macro_rules! opt_sym {
 fn load_from_libraries(
     avcodec_lib: Library,
     avutil_lib: Library,
+    sibling_libs: Vec<Library>,
 ) -> Result<Arc<Loaded>, DecodeError> {
     let avcodec_version: VersionFn = sym!(avcodec_lib, "libavcodec", "avcodec_version", VersionFn);
     let avcodec_configuration: StrFn =
@@ -399,6 +417,7 @@ fn load_from_libraries(
         av_get_pix_fmt: opt_sym!(avutil_lib, "av_get_pix_fmt", GetPixFmtFn),
         _avcodec_lib: avcodec_lib,
         _avutil_lib: avutil_lib,
+        _sibling_libs: sibling_libs,
     }))
 }
 
