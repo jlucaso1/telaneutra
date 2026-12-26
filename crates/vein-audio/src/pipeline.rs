@@ -146,6 +146,11 @@ impl<O: AudioOutput> AudioPipeline<O> {
         &self.output
     }
 
+    /// The output, mutably (fake-device tick, device controls).
+    pub const fn output_mut(&mut self) -> &mut O {
+        &mut self.output
+    }
+
     /// Consume the pipeline, returning the output.
     pub fn into_output(self) -> O {
         self.output
@@ -350,8 +355,15 @@ impl<O: AudioOutput> AudioPipeline<O> {
         self.stats.frames_written += media_written as u64;
         self.stats.silence_frames += silence_written as u64;
 
+        // Prefer the device's own position counter (PipeWire
+        // graph ticks, WASAPI IAudioClock, loopback fake): drift
+        // measured at the crystal, not inferred from pumping.
+        // Write accounting remains the fallback for ALSA/null.
         let sync = if written > 0 {
-            Some(self.clock.observe(now, self.output.latency_frames()))
+            Some(match self.output.device_clock() {
+                Some(sample) => self.clock.observe_device(sample),
+                None => self.clock.observe(now, self.output.latency_frames()),
+            })
         } else {
             None
         };
