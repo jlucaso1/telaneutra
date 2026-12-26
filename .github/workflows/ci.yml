@@ -19,3 +19,31 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  pipewire-loopback:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PipeWire daemon and session manager
+        run: sudo apt-get update && sudo apt-get install -y pipewire wireplumber dbus
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-13
+      - name: Build loopback test and device example
+        run: cargo build -p vein-audio --test device_loopback --example device
+      - name: Run against a dummy sink
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          dbus-run-session -- bash -euo pipefail -c '
+            pipewire & PW=$!
+            sleep 2
+            wireplumber & WP=$!
+            sleep 2
+            pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=vein-dummy media.class=Audio/Sink object.linger=true audio.position=[FL FR] node.always-process=true }"
+            sleep 2
+            VEIN_AUDIO_PW_LOOPBACK=1 cargo test -p vein-audio --test device_loopback pipewire_real_loopback_or_typed_refusal -- --exact --nocapture
+            ./target/debug/examples/device pipewire
+            ./target/debug/examples/device pipewire ac3
+            kill $WP $PW
+          '
