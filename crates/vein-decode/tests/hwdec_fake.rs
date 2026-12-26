@@ -295,19 +295,6 @@ fn fake_libs() -> Option<(PathBuf, PathBuf)> {
     .clone()
 }
 
-const SCENARIO_VARS: &[&str] = &[
-    "FAKE_GPL",
-    "FAKE_HW_DEVICE_FAIL",
-    "FAKE_HW_NOT_DECLARED",
-    "FAKE_HW_NOT_OFFERED",
-    "FAKE_HW_INIT_FAIL",
-    "FAKE_HW_OPEN_FAIL",
-    "FAKE_HW_VULKAN",
-    "FAKE_TRANSFER_FAIL",
-    "FAKE_TRANSFER_NATIVE_BGRA",
-    "FAKE_ABI_BROKEN",
-];
-
 /// Set exactly the given scenario vars. Single-threaded test, and
 /// the fake reads them at call time in this same process.
 fn scenario(vars: &[&str]) {
