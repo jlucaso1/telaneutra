@@ -1,0 +1,98 @@
+//! Torrent engine boundary.
+//!
+//! This crate deliberately does **not** depend on a torrent engine yet
+//! (librqbit is the planned adapter). Everything above the engine —
+//! picking, deadlines, sparse reads, caching — is written against this
+//! trait, and the adapter's only job is to honour the contract below.
+//!
+//! Contract for implementors:
+//! - Only **hash-verified** pieces are ever exposed via
+//!   [`TorrentEngine::take_verified_piece`]. Unverified bytes must not
+//!   leak to readers under any circumstance.
+//! - Deadlines in [`PieceRequest`] are advisory priorities: earlier
+//!   deadline = fetch sooner; [`crate::picker::NO_DEADLINE`] = background.
+//! - `duplicate: true` asks for an extra copy of an already-requested
+//!   piece (endgame-style duplication, critical zone only — the picker
+//!   guarantees this; adapters may still ignore duplicates they cannot
+//!   service).
+//! - Cancellation is best-effort: after `cancel_generation`, requests from
+//!   that generation should be dropped/deprioritised, but a piece that
+//!   arrives anyway is harmless (it is verified and may be cached).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::error::Result;
+use crate::picker::PieceRequest;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentFile {
+    pub path: String,
+    pub len: u64,
+    /// Byte offset of this file inside the torrent's concatenated stream.
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentMetadata {
+    pub piece_len: u32,
+    pub total_len: u64,
+    pub piece_count: u32,
+    pub files: Vec<TorrentFile>,
+}
+
+impl TorrentMetadata {
+    /// Exact byte length of a piece (the last piece may be short).
+    /// `None` for an out-of-range piece.
+    pub fn piece_size(&self, piece: u32) -> Option<usize> {
+        if piece >= self.piece_count || self.piece_len == 0 {
+            return None;
+        }
+        let start = piece as u64 * self.piece_len as u64;
+        let remaining = self.total_len.saturating_sub(start);
+        Some(remaining.min(self.piece_len as u64) as usize)
+    }
+}
+
+pub trait TorrentEngine: Send + Sync {
+    fn metadata(&self) -> TorrentMetadata;
+
+    /// Per-piece peer counts for rarest-first background picking, if known.
+    fn availability(&self) -> Option<Vec<u32>> {
+        None
+    }
+
+    /// Issue (or re-prioritise) piece requests under `generation`. A seek
+    /// bumps the generation; see `cancel_generation`.
+    fn request(&self, requests: &[PieceRequest], generation: u64) -> Result<()>;
+
+    /// Drop/deprioritise everything requested under `generation`.
+    fn cancel_generation(&self, generation: u64);
+
+    /// Take a verified piece if present. Must return the full piece
+    /// (length per [`TorrentMetadata::piece_size`]); `SparseReader`
+    /// re-validates the length and rejects mismatches as corruption.
+    fn take_verified_piece(&self, piece: u32) -> Option<Arc<[u8]>>;
+
+    /// Block up to `timeout` waiting for `piece` to become available.
+    /// Returns true if it *may* now be takeable (spurious wakeups allowed).
+    fn wait_piece(&self, piece: u32, timeout: Duration) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn piece_size_last_piece_short() {
+        let md = TorrentMetadata {
+            piece_len: 1_000,
+            total_len: 2_500,
+            piece_count: 3,
+            files: vec![],
+        };
+        assert_eq!(md.piece_size(0), Some(1_000));
+        assert_eq!(md.piece_size(2), Some(500));
+        assert_eq!(md.piece_size(3), None);
+    }
+}
