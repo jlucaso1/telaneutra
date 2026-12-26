@@ -18,7 +18,10 @@ license = "MIT"
 repository = "https://github.com/jlucaso1/veinstream"
 
 [workspace.dependencies]
-risco = { git = "https://github.com/jlucaso1/risco", rev = "094f58aea8f4effb6571d1b26ad133e66ce39944", default-features = false, features = ["app", "soft-present", "wake"] }
+# Only what the shell uses: window/input, textured layers for video
+# frames, bitmap text, redraw wake. The `app` preset also pulled
+# mesh3d/paint/vector and soft-present, none of which vein-ui calls.
+risco = { git = "https://github.com/jlucaso1/risco", rev = "094f58aea8f4effb6571d1b26ad133e66ce39944", default-features = false, features = ["window", "input", "textures", "text", "wake"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json"] }
