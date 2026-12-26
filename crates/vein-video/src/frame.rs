@@ -29,8 +29,8 @@ use crate::time::{TimeDelta, Timestamp};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Unique frame identifier within a pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -650,16 +650,8 @@ impl FrameLease<Acquired> {
     /// immutable; the only way forward is [`FrameLease::complete`],
     /// which requires the returned [`FenceSignal`] to be signaled
     /// first (presenter/GPU no longer reading the frame).
-    pub fn submit(
-        mut self,
-        request: PresentRequest,
-    ) -> (FrameLease<Submitted>, FenceSignal) {
-        let id = FenceId(
-            self.inner
-                .pool
-                .next_fence
-                .fetch_add(1, Ordering::AcqRel),
-        );
+    pub fn submit(mut self, request: PresentRequest) -> (FrameLease<Submitted>, FenceSignal) {
+        let id = FenceId(self.inner.pool.next_fence.fetch_add(1, Ordering::AcqRel));
         let state = Arc::new(FenceState {
             id,
             signaled: AtomicBool::new(false),
@@ -975,5 +967,4 @@ mod tests {
             "presenter may still read it: buffer discarded, not reused"
         );
     }
-
 }

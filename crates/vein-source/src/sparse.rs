@@ -318,11 +318,7 @@ impl SparseReader {
                     Some(PieceRequest {
                         piece: flight.piece,
                         zone,
-                        deadline_ms: picker::deadline_ms(
-                            flight.piece,
-                            &input,
-                            &self.config.picker,
-                        ),
+                        deadline_ms: picker::deadline_ms(flight.piece, &input, &self.config.picker),
                         duplicate: false,
                     })
                 })

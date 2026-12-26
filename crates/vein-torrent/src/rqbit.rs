@@ -408,10 +408,31 @@ impl RqbitEngine {
         // Anchor task owns the FileStreams (their type is not nameable
         // outside librqbit) and keeps them positioned at the zone
         // anchors; dropping a stream withdraws its priority window.
+        // It always keeps at least one stream, parked at EOF (empty
+        // queue, no dilution) when no anchor is wanted: with the
+        // selection narrowed to stream-only the torrent reads as
+        // "finished" to librqbit, and with no active stream it
+        // disconnects seeders, forcing a reconnect on the next seek.
+        let file_len = metadata
+            .files
+            .get(file_index)
+            .map(|file| file.len)
+            .unwrap_or(0);
         let anchor_managed = managed.clone();
         runtime.spawn(async move {
             let mut streams = Vec::new();
+            // Park the keepalive stream before any narrowing can
+            // make the torrent look finished.
+            if let Ok(mut stream) = anchor_managed.clone().stream(file_index).await {
+                let _ = stream.seek(SeekFrom::Start(file_len)).await;
+                streams.push(stream);
+            }
             while let Some(positions) = anchor_rx.recv().await {
+                let positions = if positions.is_empty() {
+                    vec![file_len]
+                } else {
+                    positions
+                };
                 while streams.len() > positions.len() {
                     streams.pop();
                 }
@@ -637,10 +658,7 @@ mod tests {
         // 32 MiB window; background never anchors.
         assert_eq!(
             anchor_positions(&requests, &metadata, &file),
-            vec![
-                20 * 1024 * 1024 - 512 * 1024,
-                40 * 1024 * 1024 - 512 * 1024,
-            ]
+            vec![20 * 1024 * 1024 - 512 * 1024, 40 * 1024 * 1024 - 512 * 1024,]
         );
     }
 

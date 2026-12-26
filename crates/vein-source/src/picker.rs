@@ -621,9 +621,7 @@ mod tests {
         wide.max_inflight = 200;
         let inp = input(&have, &flying, 0);
         assert!(
-            pick(&inp, &wide)
-                .iter()
-                .all(|r| r.zone != Zone::Background),
+            pick(&inp, &wide).iter().all(|r| r.zone != Zone::Background),
             "in-flight window pieces still compete for bandwidth"
         );
         // Once the window is have, background fills surplus slots.
