@@ -228,7 +228,7 @@ fn sinc(x: f64) -> f64 {
         1.0
     } else {
         let pi_x = std::f64::consts::PI * x;
-        pi_x.sin() / pi_x
+        crate::det::sin(pi_x) / pi_x
     }
 }
 
@@ -238,7 +238,7 @@ fn blackman(x: f64) -> f64 {
         0.0
     } else {
         let pi_x = std::f64::consts::PI * x;
-        0.42 + 0.5 * pi_x.cos() + 0.08 * (2.0 * pi_x).cos()
+        0.42 + 0.5 * crate::det::cos(pi_x) + 0.08 * crate::det::cos(2.0 * pi_x)
     }
 }
 

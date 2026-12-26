@@ -29,7 +29,7 @@ impl Volume {
             sample_rate
         };
         // 5 ms time constant: alpha = 1 - exp(-1 / (rate * 0.005)).
-        let alpha = 1.0 - (-1.0f64 / (rate as f64 * 0.005)).exp();
+        let alpha = 1.0 - crate::det::exp_small(-1.0 / (rate as f64 * 0.005));
         Self {
             gain: 1.0,
             muted: false,

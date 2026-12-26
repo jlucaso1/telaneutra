@@ -82,7 +82,7 @@ fn synthetic_tone_pcm_hash_and_rms() {
 }
 
 /// FNV-1a over the tone proof output; see test above.
-const TONE_HASH: u64 = 0x2e07_8847_a19f_2795;
+const TONE_HASH: u64 = 0xdbe5_dc38_e9cd_7061;
 
 #[test]
 fn identity_pipeline_is_bit_exact_and_mute_silences() {

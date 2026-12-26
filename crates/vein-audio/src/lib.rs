@@ -59,6 +59,8 @@
 
 #![warn(missing_docs)]
 
+mod det;
+
 pub mod clock;
 pub mod error;
 pub mod ffmpeg;
