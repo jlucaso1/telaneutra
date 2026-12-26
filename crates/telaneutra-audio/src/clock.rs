@@ -1,0 +1,184 @@
+//! Master-clock feed: rendered-frame accounting that drives
+//! telaneutra-video's [`AudioMasterClock`].
+//!
+//! Audio is the master clock: video follows where the audio device
+//! actually is, not where the host monotonic clock thinks it should
+//! be. The pipeline reports frames accepted by the output; this feed
+//! subtracts device latency to get the rendered media position,
+//! hands observations to the clock (which estimates drift in ppm),
+//! and exposes the resampler slew that compensates that drift.
+//!
+//! The host feeds the resulting media time to the player
+//! (`observe_audio(now, feed.rendered_pts())` in telaneutra-player terms,
+//! or `feed.media_time_at(now)` for scheduling).
+
+use telaneutra_video::clock::{AudioMasterClock, SyncReport};
+use telaneutra_video::time::{MonotonicInstant, TimeDelta, Timestamp};
+
+use crate::format::StreamFormat;
+use crate::resample::MAX_ADJUST_PPM;
+
+/// Rendered-position accounting + drift estimation for one output
+/// stream.
+#[derive(Debug, Clone)]
+pub struct MasterClockFeed {
+    clock: AudioMasterClock,
+    format: StreamFormat,
+    stream_start_pts: Timestamp,
+    /// Media frames accepted by the output since (re)anchor.
+    frames_written: u64,
+    /// Silence frames synthesized on underrun since (re)anchor. The
+    /// device rendered them, but they are not media position.
+    silence_frames: u64,
+}
+
+impl MasterClockFeed {
+    /// Start a feed for an output in `format`, whose first frame
+    /// carries media timestamp `stream_start_pts` at monotonic
+    /// instant `now`.
+    pub fn new(format: StreamFormat, stream_start_pts: Timestamp, now: MonotonicInstant) -> Self {
+        Self {
+            clock: AudioMasterClock::new(format.sample_rate(), stream_start_pts, now),
+            format,
+            stream_start_pts,
+            frames_written: 0,
+            silence_frames: 0,
+        }
+    }
+
+    /// Output format this feed accounts in.
+    pub const fn format(&self) -> StreamFormat {
+        self.format
+    }
+
+    /// Report media frames accepted by the output.
+    pub fn on_written(&mut self, frames: usize) {
+        self.frames_written += frames as u64;
+    }
+
+    /// Report silence frames the consumer synthesized on underrun.
+    /// They advance the device but not the media position, so they
+    /// are accounted separately and never inflate rendered pts.
+    pub fn on_silence(&mut self, frames: usize) {
+        self.silence_frames += frames as u64;
+    }
+
+    /// Media frames accepted by the output since (re)anchor.
+    pub const fn frames_written(&self) -> u64 {
+        self.frames_written
+    }
+
+    /// Silence frames since (re)anchor.
+    pub const fn silence_frames(&self) -> u64 {
+        self.silence_frames
+    }
+
+    /// Media timestamp the device has rendered up to, given
+    /// `latency_frames` still queued in it. Latency is clamped to
+    /// frames written: the device cannot be behind the stream
+    /// start. (Queued silence vs media mix inside the device is not
+    /// observable through the output trait; latency is treated as
+    /// media, the standard approximation, exact when underruns are
+    /// rare.)
+    pub fn rendered_pts(&self, latency_frames: u64) -> Timestamp {
+        let rendered = self
+            .frames_written
+            .saturating_sub(latency_frames.min(self.frames_written));
+        self.stream_start_pts + TimeDelta::from_nanos(self.format.frames_to_nanos(rendered))
+    }
+
+    /// Feed one observation to the master clock at monotonic `now`,
+    /// using the output's current `latency_frames`. Returns the
+    /// clock's report (error, drift estimate, slew vs snap).
+    pub fn observe(&mut self, now: MonotonicInstant, latency_frames: u64) -> SyncReport {
+        let rendered = self.rendered_pts(latency_frames);
+        self.clock.observe(now, rendered)
+    }
+
+    /// Current drift estimate in ppm. Positive means the device
+    /// renders media fast relative to the host monotonic clock.
+    pub const fn drift_ppm(&self) -> i32 {
+        self.clock.drift_ppm()
+    }
+
+    /// Resampler slew that compensates the estimated drift: a
+    /// fast-consuming device (+ppm) needs proportionally more
+    /// output frames per input frame to hold ring level and sync.
+    /// Clamped to the resampler's accepted range.
+    pub fn suggested_adjust_ppm(&self) -> i32 {
+        self.drift_ppm().clamp(-MAX_ADJUST_PPM, MAX_ADJUST_PPM)
+    }
+
+    /// Media time at monotonic instant `now`, drift applied: what
+    /// video scheduling should follow.
+    pub fn media_time_at(&self, now: MonotonicInstant) -> Timestamp {
+        self.clock.media_time_at(now)
+    }
+
+    /// Re-anchor at a seek or stream switch: counters reset, drift
+    /// estimate kept (the hardware did not change).
+    pub fn reanchor(&mut self, stream_start_pts: Timestamp, now: MonotonicInstant) {
+        self.stream_start_pts = stream_start_pts;
+        self.frames_written = 0;
+        self.silence_frames = 0;
+        self.clock.reanchor(stream_start_pts, now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mono_ms(ms: i64) -> MonotonicInstant {
+        MonotonicInstant::from_nanos(ms * 1_000_000)
+    }
+
+    #[test]
+    fn rendered_pts_subtracts_latency_and_ignores_silence() {
+        let mut feed = MasterClockFeed::new(
+            StreamFormat::stereo_48k(),
+            Timestamp::from_secs(10),
+            mono_ms(0),
+        );
+        feed.on_written(48_000);
+        feed.on_silence(4_800);
+        assert_eq!(feed.rendered_pts(0), Timestamp::from_secs(11));
+        assert_eq!(feed.rendered_pts(4_800), Timestamp::from_millis(10_900));
+        // Latency beyond written clamps at stream start.
+        assert_eq!(feed.rendered_pts(999_999), Timestamp::from_secs(10));
+    }
+
+    #[test]
+    fn drift_estimate_converges_and_suggests_slew() {
+        // Device renders +300 ppm fast: every 250 ms of monotonic
+        // time it consumes 250 ms * 1.0003 of media.
+        let format = StreamFormat::stereo_48k();
+        let mut feed = MasterClockFeed::new(format, Timestamp::ZERO, mono_ms(0));
+        let mut report = feed.observe(mono_ms(0), 0);
+        for step in 1..=80i64 {
+            // Frames rendered by step*250ms at +300 ppm.
+            let target_frames = (step as f64 * 0.250 * 48_000.0 * 1.0003) as u64;
+            let already = feed.frames_written();
+            feed.on_written((target_frames - already) as usize);
+            report = feed.observe(mono_ms(step * 250), 0);
+        }
+        assert!(
+            (report.drift_ppm - 300).abs() <= 40,
+            "drift {} ppm, expected ~300",
+            report.drift_ppm
+        );
+        assert_eq!(feed.suggested_adjust_ppm(), feed.drift_ppm());
+        assert!(feed.suggested_adjust_ppm() > 0);
+    }
+
+    #[test]
+    fn reanchor_resets_counters_keeps_drift() {
+        let mut feed =
+            MasterClockFeed::new(StreamFormat::stereo_48k(), Timestamp::ZERO, mono_ms(0));
+        feed.on_written(48_000);
+        feed.observe(mono_ms(1_000), 0);
+        feed.reanchor(Timestamp::from_secs(60), mono_ms(1_000));
+        assert_eq!(feed.frames_written(), 0);
+        assert_eq!(feed.rendered_pts(0), Timestamp::from_secs(60));
+    }
+}

@@ -1,21 +1,27 @@
-# veinstream
+# telaneutra
 
-Fast, local-first media player. No content and no third-party addons are
-bundled, curated or promoted: addons are installed only from URLs the user
-provides. Rendering uses [risco](https://github.com/jlucaso1/risco), pinned
-by commit.
+Fast, local-first media player. The name is Portuguese for "neutral
+screen": no content and no third-party addons are bundled, curated or
+promoted — addons are installed only from URLs the user provides.
+Rendering uses [risco](https://github.com/jlucaso1/risco), pinned by
+commit.
 
 ## Layout
 
-- `vein-core` — typed domain model, library, preferences
-- `vein-addon` — addon protocol client, containment, account sync
-- `vein-source` — source resolution, torrent/debrid streaming readers
-- `vein-video` — frame contracts, demux, decode, presentation pacing
-- `vein-ui` — risco shell
+- `telaneutra-core` — typed domain model, library, preferences
+- `telaneutra-addon` — addon protocol client and containment
+- `telaneutra-account` — account sign-in, session, sync
+- `telaneutra-source` — source resolution, streaming range readers
+- `telaneutra-torrent` — torrent session behind a trait
+- `telaneutra-video` — frame contracts, demux, presentation pacing
+- `telaneutra-decode` — dynamic FFmpeg video decode
+- `telaneutra-audio` — dynamic FFmpeg audio decode and output
+- `telaneutra-player` — playback pipeline glue
+- `telaneutra-ui` — risco shell; builds the `telaneutra` binary
 
 ## Build
 
 ```sh
 cargo test --workspace
-cargo run -p vein-ui
+cargo run -p telaneutra-ui
 ```

@@ -1,7 +1,7 @@
-# Stremio account research for veinstream
+# Stremio account research for telaneutra
 
 Date: 2026-12-26. Scope: login/account compatibility for an alternative,
-local-first client (`jlucaso1/veinstream`, risco UI). Research only; no
+local-first client (`jlucaso1/telaneutra`, risco UI). Research only; no
 account was used and no live login was attempted.
 
 ## Executive conclusion
@@ -22,8 +22,8 @@ account was used and no live login was attempted.
    an **undocumented compatibility surface that can change or be blocked**.
 3. **Preferred login UX: official link/QR flow first, email+password second.**
    The link flow (`link.stremio.com`) lets the user authenticate on an
-   official Stremio page and veinstream only receives an `authKey`. This
-   avoids veinstream ever handling a password, which is the strongest
+   official Stremio page and telaneutra only receives an `authKey`. This
+   avoids telaneutra ever handling a password, which is the strongest
    security and trust posture for an unofficial client. Email+password
    (`POST /api/login`) is what official clients do and is simple, but an
    unofficial app asking for a Stremio password is inherently phishing-shaped;
@@ -37,7 +37,7 @@ account was used and no live login was attempted.
 5. **What syncs through the account: addons + library (incl. progress).**
    What does **not** sync through the account API in `stremio-core`:
    client `Settings` (language, subtitle/audio prefs, streaming-server URL,
-   player options). Those live in the local `Profile` storage. veinstream
+   player options). Those live in the local `Profile` storage. telaneutra
    preferences must be local; do not promise cross-device settings sync.
 6. **The two ways to break a user's account are both write-path bugs:**
    `addonCollectionSet` replaces the **entire** collection (a partial or
@@ -52,14 +52,14 @@ account was used and no live login was attempted.
 |---|---|---|
 | Addon protocol (`manifest.json`, catalog/meta/stream/subtitles) | **Official, documented, intended for third parties** | Addon SDK + protocol spec; ToS §1.3 describes community addons via "open-source SDK / protocol" |
 | `stremio-core` crate (types, Ctx model, sync logic) | **Official open source, MIT, reuse invited** | README: "integrates into any codebase"; goals include flexibility/correctness |
-| `stremio-web` UI | Official open source, **GPL-2.0** | Copying UI code makes the result GPL-2.0; do not copy into MIT veinstream |
+| `stremio-web` UI | Official open source, **GPL-2.0** | Copying UI code makes the result GPL-2.0; do not copy into MIT telaneutra |
 | Account API at `api.strem.io` | **Undocumented; visible in official source** | Endpoints in `stremio-core/src/types/api/request.rs`; legacy JS `stremio-api-client` README documents the same methods, but it is stale (npm 1.6.0, 2020) |
 | Link login at `link.stremio.com` | Official flow used by TV apps; API undocumented, visible in core | `LinkRequest`/`LinkCodeResponse`/`LinkAuthKey` in core; user-facing code entry is a normal Stremio feature |
 | Error codes, rate limits, session lifetime | **Not documented** | Only secondary/community mappings found; treat as unstable |
-| Apple/Facebook sign-in | Partially in core (`authWithFacebook`, `facebook` flag); no Apple variant in `AuthRequest` at research time | Do not promise Apple/Facebook login in veinstream v1; link flow covers those accounts because auth happens on Stremio's page |
+| Apple/Facebook sign-in | Partially in core (`authWithFacebook`, `facebook` flag); no Apple variant in `AuthRequest` at research time | Do not promise Apple/Facebook login in telaneutra v1; link flow covers those accounts because auth happens on Stremio's page |
 
 Naming/trademark: "Stremio" is the provider's product name (ToS §7.10–7.11
-claim IP in sites/apps, while noting GPL release of the software). veinstream
+claim IP in sites/apps, while noting GPL release of the software). telaneutra
 should describe itself as an **unofficial client compatible with a Stremio
 account**, not use Stremio logos/branding, and not imply endorsement. This
 report is not legal advice.
@@ -92,7 +92,7 @@ Relevant methods (`APIRequest` + `DatastoreRequest` in `request.rs`):
 | `datastoreMeta` | `authKey`, `collection: "libraryItem"` | `[[id, mtimeMs], …]` |
 | `datastoreGet` | `authKey`, `collection`, `ids: [..]`, `all: bool` | `[LibraryItem]` (invalid items skipped by core) |
 | `datastorePut` | `authKey`, `collection`, `changes: [LibraryItem]` | success |
-| `dataExport`, `events`, `seekLog`, `getSkipGaps`, `getModal`, `getNotification` | various | Out of scope; `getSkipGaps` is premium/supporter-gated. Do not send analytics `events` from veinstream. |
+| `dataExport`, `events`, `seekLog`, `getSkipGaps`, `getModal`, `getNotification` | various | Out of scope; `getSkipGaps` is premium/supporter-gated. Do not send analytics `events` from telaneutra. |
 
 `User` fields in core: `_id`, `email`, `fbId?`, `avatar?`, `lastModified`,
 `dateRegistered`, `trakt?`, `premiumExpire?`, `gdprConsent`. Unknown fields
@@ -108,7 +108,7 @@ add fields (e.g. supporter profiles) without notice.
   not mark "logged in" until addons/library pull has at least been attempted,
   and never push anything during initial login.
 - **Register:** `register` requires explicit GDPR consent flags. If
-  veinstream offers registration at all, it needs real consent UI linking
+  telaneutra offers registration at all, it needs real consent UI linking
   ToS/privacy and `marketing` as a separate opt-in. Recommendation: **do not
   implement register in v1**; link out to Stremio's own registration, then
   link/login. Account creation is where ToS acceptance, abuse controls and
@@ -122,23 +122,23 @@ add fields (e.g. supporter profiles) without notice.
   v2 + `LINK_API_URL`; corroborated by third-party clients. Poll gently,
   e.g. every 2–3 s with a timeout of a few minutes, stop on cancel.)
   This is the same mechanism TV apps expose to users, and the password
-  never touches veinstream. It also works for Facebook/Apple-created
+  never touches telaneutra. It also works for Facebook/Apple-created
   accounts, which password login may not (Stremio help: Facebook-created
   accounts may need to set a password via the reset flow before email login
   works).
 - **Password reset:** no reset method in core `AuthRequest`. Stremio help
   documents a web flow (enter email + any password on the sign-in page,
-  follow the reset link, email link sets a new password). veinstream should
+  follow the reset link, email link sets a new password). telaneutra should
   link to the official sign-in/reset pages, never implement reset itself.
 - **2FA:** no 2FA/TOTP variant, field, or help article found in primary
   sources. Assume **Stremio accounts have no 2FA**; the email inbox is the
   recovery factor. The link flow inherits whatever protection the user's
   browser session/email has. Do not invent a 2FA prompt.
 - **Guest mode:** core default `Profile { auth: None, addons: OFFICIAL_ADDONS,
-  settings: default }`. veinstream should be fully usable logged-out with
+  settings: default }`. telaneutra should be fully usable logged-out with
   user-provided addon URLs, consistent with its README (no bundled/promoted
   addons). Note: official addons (Cinemeta etc.) are Stremio services;
-  whether veinstream pre-installs any is a product/legal decision, not an
+  whether telaneutra pre-installs any is a product/legal decision, not an
   account requirement.
 
 ### Session semantics
@@ -155,10 +155,10 @@ add fields (e.g. supporter profiles) without notice.
   → generic message + keep local data), never as exhaustive logic.
 - Core redacts secrets in `Debug`: `AuthRequest` password/token fields and
   `AuthResponse.key` / `LinkAuthKey.auth_key` print as `<SENSITIVE>`.
-  veinstream types must do the same (custom `Debug`, no derived `Debug` on
+  telaneutra types must do the same (custom `Debug`, no derived `Debug` on
   credential-bearing structs, no `Display` for the key).
 - Logout: core dispatches `Logout`, clears profile/library locally, and has
-  a `delete_session` path calling API `logout`. veinstream: best-effort API
+  a `delete_session` path calling API `logout`. telaneutra: best-effort API
   logout, then always delete the keychain entry and local account cache,
   even if the network call fails. Warn that other devices stay logged in
   (no documented "logout everywhere").
@@ -183,18 +183,18 @@ addons). Consequences:
 - `flags.official/protected` come from trusted collections; core only
   assigns flags to known official addons when loading a manifest. When
   pushing a collection back, preserve descriptors **verbatim** (manifest,
-  transportUrl, flags, order) for addons veinstream did not change.
+  transportUrl, flags, order) for addons telaneutra did not change.
   Re-serializing through a lossy local model (dropping unknown manifest
   fields, null-vs-absent differences) can corrupt the collection for
   official clients. If not using stremio-core types, keep the raw JSON
   `Value` per descriptor and only construct new descriptors for addons the
-  user installs in veinstream.
+  user installs in telaneutra.
 - Installing by URL: fetch `manifest.json`, validate minimally (id, name,
   version, resources, types, catalogs), then append a descriptor and push
   the whole collection. Uninstall/upgrade likewise mutate the pulled list.
   Addon protocol details (resources catalog/meta/stream/subtitles, extra
   args, CORS, legacy `/stremio/v1` transport) are in the official protocol
-  spec; HTTP transport is the only one veinstream needs initially.
+  spec; HTTP transport is the only one telaneutra needs initially.
 - **Lock guard:** core `Profile.addons_locked` exists precisely to avoid
   overwriting the account collection when the initial addon fetch failed
   and the client fell back to official defaults. Mirror it: if
@@ -255,7 +255,7 @@ Semantics that matter (from core `library_item.rs` / `update_library.rs`):
   where possible, never fabricate future `_mtime`, and bump `_mtime` only
   when a field actually changed (core checks `eq_no_mtime` first).
 - On login, core replaces the local library bucket with the account's items
-  (guest library does not silently merge into the account). veinstream
+  (guest library does not silently merge into the account). telaneutra
   should do the same, or explicitly ask before merging guest progress —
   silently pushing a guest library into a freshly logged-in account is a
   data-corruption surprise. Keep per-account local caches keyed by user
@@ -270,10 +270,10 @@ frame-rate matching, etc.) lives in the **local** profile storage
 `saveUser` only carries the `User` object (email/avatar/consent/trakt/
 premium), not settings. Therefore:
 
-- veinstream preferences are local-only. Optionally seed first-run defaults
+- telaneutra preferences are local-only. Optionally seed first-run defaults
   from nothing (there is nothing to import) — do not claim settings sync.
 - Do not call `saveUser` in v1. It is a full-object write of account fields
-  veinstream does not own; a stale `User` snapshot could clobber consent,
+  telaneutra does not own; a stale `User` snapshot could clobber consent,
   avatar, trakt or premium fields changed elsewhere. `getUser` is read-only
   and sufficient (display email/avatar, supporter/premium expiry if shown).
 - Trakt is a separate integration (`User.trakt`, install-trakt-addon flow
@@ -303,7 +303,7 @@ Guards for any write:
    overwriting. For addons, re-pull and re-apply install/uninstall onto
    the fresh list; compare `lastModified` to detect concurrent edits.
 5. **Debounce + single-flight.** Coalesce progress writes (core: ~90 s
-   during playback; veinstream can do pause/stop/seek + periodic),
+   during playback; telaneutra can do pause/stop/seek + periodic),
    serialize all account writes through one queue, exponential backoff on
    5xx/network errors, no retry storm on auth errors.
 6. **Fail closed.** On envelope error, malformed response, or session
@@ -312,7 +312,7 @@ Guards for any write:
    re-login for session errors. Never fall back to pushing defaults.
 7. **No destructive bulk ops.** No "reset library/addons", no pushing an
    empty collection, sanity-check counts (refuse a push that would drop
-   >N addons/items unless the user explicitly removed them in veinstream).
+   >N addons/items unless the user explicitly removed them in telaneutra).
 8. **Account isolation.** Local caches keyed by user `_id`; logout or
    account switch cannot leak items/addons/keys into another account or
    guest profile.
@@ -324,11 +324,11 @@ Guards for any write:
   practical; clear the UI field on submit.
 - **Store `authKey` in the OS keychain** (Secret Service / kwallet on
   Linux, Keychain on macOS, Credential Manager on Windows) under a
-  veinstream-specific service name, keyed by user `_id`/email. Fallback if
+  telaneutra-specific service name, keyed by user `_id`/email. Fallback if
   no keychain: file with `0600` in the app data dir, clearly documented —
   never plaintext in a world-readable config, never in the repo/workspace.
   Note core itself just persists `Profile` (incl. auth key) through the
-  platform `Env` storage; veinstream can do better than the reference.
+  platform `Env` storage; telaneutra can do better than the reference.
 - **Never log** passwords, `authKey`, link codes, full transport URLs,
   stream URLs, or raw login/addon-collection response bodies. Redact in
   `Debug` impls and in the HTTP layer (log method + host + status +
@@ -345,7 +345,7 @@ Guards for any write:
   account (unofficial client)", explain the password goes directly to
   Stremio and is not stored, prefer link/QR, and never ask for credentials
   anywhere except the dedicated sign-in screen. Support burden note: users
-  will blame veinstream for Stremio outages/password resets; link to
+  will blame telaneutra for Stremio outages/password resets; link to
   official help.
 - **Token refresh:** none exists. On session-invalid, delete the stored
   key, keep local library/addon cache read-only, prompt re-login. Do not
@@ -363,7 +363,7 @@ Guards for any write:
   disclose username/password to third parties — a local client that sends
   the password only to Stremio is arguably the user's own agent, but a
   hosted/proxied login would clearly violate it; this is another reason to
-  prefer link flow and never proxy credentials through any veinstream
+  prefer link flow and never proxy credentials through any telaneutra
   server. §5.4.1 prohibits monitoring/copying/extracting information from
   Stremio by automated means (aimed at scraping the catalogue/database);
   syncing the user's own library/addons at human-client cadence is a
@@ -381,11 +381,11 @@ Guards for any write:
   scraping, is the lowest-risk profile available. Still, tell users plainly:
   unofficial client, use at your own risk, keep a backup of addon URLs.
 - **Supporter/premium features** (profiles, skip intro/outro via
-  `getSkipGaps`, downloads) are server-gated; veinstream must not attempt
+  `getSkipGaps`, downloads) are server-gated; telaneutra must not attempt
   to unlock or emulate entitlement checks. Reading `premiumExpire` for
   display is fine.
 
-## 9. Recommendation for veinstream implementation
+## 9. Recommendation for telaneutra implementation
 
 1. Depend on `stremio-core` (pin a release/tag, MIT) for types + `Ctx`
    sync if its `Env`/model composition fits risco's loop; otherwise vendor
@@ -393,7 +393,7 @@ Guards for any write:
    §6 sync plan. Decide by spike: core brings futures/Elm runtime weight;
    types-only is the smaller commitment. Either way, do not copy
    `stremio-web` (GPL-2.0) code or assets.
-2. `vein-addon` account module: typed `AuthKey` (redacted `Debug`,
+2. `telaneutra-addon` account module: typed `AuthKey` (redacted `Debug`,
    zeroize-on-drop where practical), envelope parser, link-flow client,
    password login, `getUser`, addon pull, library plan/pull/push — all
    behind a trait so tests use fixtures/fakes, no network in unit tests.

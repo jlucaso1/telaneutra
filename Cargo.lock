@@ -2800,6 +2800,96 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
+name = "telaneutra-account"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "telaneutra-addon"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "telaneutra-audio"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "telaneutra-video",
+]
+
+[[package]]
+name = "telaneutra-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "telaneutra-decode"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "telaneutra-video",
+]
+
+[[package]]
+name = "telaneutra-player"
+version = "0.1.0"
+dependencies = [
+ "telaneutra-decode",
+ "telaneutra-source",
+ "telaneutra-video",
+]
+
+[[package]]
+name = "telaneutra-source"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "telaneutra-torrent"
+version = "0.1.0"
+dependencies = [
+ "librqbit",
+ "telaneutra-source",
+ "tokio",
+]
+
+[[package]]
+name = "telaneutra-ui"
+version = "0.1.0"
+dependencies = [
+ "risco",
+ "serde_json",
+ "telaneutra-account",
+ "telaneutra-addon",
+ "telaneutra-core",
+ "telaneutra-player",
+ "telaneutra-source",
+ "telaneutra-torrent",
+ "telaneutra-video",
+]
+
+[[package]]
+name = "telaneutra-video"
+version = "0.1.0"
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3155,96 +3245,6 @@ dependencies = [
  "js-sys",
  "wasm-bindgen",
 ]
-
-[[package]]
-name = "vein-account"
-version = "0.1.0"
-dependencies = [
- "rustls",
- "serde_json",
- "ureq",
-]
-
-[[package]]
-name = "vein-addon"
-version = "0.1.0"
-dependencies = [
- "rustls",
- "serde",
- "serde_json",
- "ureq",
-]
-
-[[package]]
-name = "vein-audio"
-version = "0.1.0"
-dependencies = [
- "libloading",
- "vein-video",
-]
-
-[[package]]
-name = "vein-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "vein-decode"
-version = "0.1.0"
-dependencies = [
- "libloading",
- "vein-video",
-]
-
-[[package]]
-name = "vein-player"
-version = "0.1.0"
-dependencies = [
- "vein-decode",
- "vein-source",
- "vein-video",
-]
-
-[[package]]
-name = "vein-source"
-version = "0.1.0"
-dependencies = [
- "rustls",
- "serde",
- "serde_json",
- "ureq",
-]
-
-[[package]]
-name = "vein-torrent"
-version = "0.1.0"
-dependencies = [
- "librqbit",
- "tokio",
- "vein-source",
-]
-
-[[package]]
-name = "vein-ui"
-version = "0.1.0"
-dependencies = [
- "risco",
- "serde_json",
- "vein-account",
- "vein-addon",
- "vein-core",
- "vein-player",
- "vein-source",
- "vein-torrent",
- "vein-video",
-]
-
-[[package]]
-name = "vein-video"
-version = "0.1.0"
 
 [[package]]
 name = "version_check"

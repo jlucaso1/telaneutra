@@ -38,11 +38,11 @@ o instrumento para transformar as hipóteses em decisão de engine/tuning.
    *time-critical com deadlines por peça* (`set_piece_deadline`): os blocos
    mais urgentes ocupam os melhores slots de fila de todos os peers, com
    timeout adaptativo e duplicação (busy requests) quando uma peça atrasa.
-   O picker que já existe em `crates/vein-source/src/picker.rs` (zonas
+   O picker que já existe em `crates/telaneutra-source/src/picker.rs` (zonas
    head/tail/critical/lookahead/background + deadlines por bitrate) está na
    direção certa; o que falta é a engine honrar deadlines de verdade — e é
    exatamente aí que libtorrent e rqbit diferem (ver §5).
-5. **A solução superior do veinstream não é “mais conexões”**, é remover
+5. **A solução superior do telaneutra não é “mais conexões”**, é remover
    estágios: sessão quente e persistente, descoberta paralela de todas as
    fontes, prefetch especulativo orçado (metadata + head/tail) antes do
    clique, leitura in-process sem hop HTTP loopback, picker por deadline com
@@ -205,7 +205,7 @@ Corolários práticos:
   cliente sem resume paga o hash inteiro a cada abertura.
 - Cache de peças em RAM vs disco: servir o player de RAM elimina seek de
   disco e cópias; mas RAM é o recurso escasso em TV. O desenho atual do
-  vein-source (LRU byte-capped, head/tail pinned, 64 MiB default) é o
+  telaneutra-source (LRU byte-capped, head/tail pinned, 64 MiB default) é o
   compromisso certo para desktop; TV pede cap menor e spill para disco.
 
 ### 2.5 Prefetch, streaming server e player
@@ -225,7 +225,7 @@ Corolários práticos:
   probe + primeiro segmento HLS, e seek vira re-transcode. Comparar com
   qBittorrent+mpv local (decode direto) é injusto com o torrent.
 - **Prefetch especulativo** é a alavanca que o Stremio não usa e o
-  veinstream pode: na tela de detalhe/hover, já resolver metadata e baixar
+  telaneutra pode: na tela de detalhe/hover, já resolver metadata e baixar
   head/tail dos 1–3 streams mais prováveis, com orçamento e cancelamento.
   TTFF percebido pode cair para ~tempo de demux+buffer se o clique confirma
   a previsão. Custo: banda/disco desperdiçados e exposição no swarm antes do
@@ -301,7 +301,7 @@ TV) sendo comparado com um cliente de download sem teto.
 5. libtorrent: picker, timeouts adaptativos, peer turnover, µTP+TCP,
    fastresume, cache de disco maduros há 15+ anos.
 
-Conclusão: o alvo do veinstream não é “bater o número de MB/s do
+Conclusão: o alvo do telaneutra não é “bater o número de MB/s do
 qBittorrent”, é **TTFF/seek/stall melhores que o Stremio no mesmo swarm e
 não piores que um libtorrent bem dirigido por deadlines** — com o
 qBittorrent sequencial como referência de sanidade, não como teto teórico.
@@ -328,7 +328,7 @@ qBittorrent sequencial como referência de sanidade, não como teto teórico.
   tracker (15), privado (27), µTP (29), file selection em magnet (53);
   `SessionOptions` expõe DHT, trackers, listen, connect, `peer_limit`,
   fastresume, rate limits. Alinha com o comentário atual em
-  `crates/vein-source/src/torrent.rs` (“librqbit is the planned adapter”).
+  `crates/telaneutra-source/src/torrent.rs` (“librqbit is the planned adapter”).
 - Contra/limites a verificar na versão pinada: download **sequencial é o
   default e a única opção** declarada; não há API pública de deadline por
   peça comparável ao libtorrent — a priorização de streaming é interna
@@ -347,7 +347,7 @@ qBittorrent sequencial como referência de sanidade, não como teto teórico.
 
 - libtorrent + UI + defaults de download. No benchmark entra headless
   (`qbittorrent-nox`, WebAPI) em dois modos: sequencial+first/last (o que o
-  usuário faria) e rarest-first (controle de throughput). Se o veinstream
+  usuário faria) e rarest-first (controle de throughput). Se o telaneutra
   com deadlines não bater o qBittorrent sequencial em TTFF/seek no swarm
   controlado, a política está errada — não a engine.
 
@@ -358,7 +358,7 @@ qBittorrent sequencial como referência de sanidade, não como teto teórico.
   Não é candidata; é a linha de base que o usuário sente. Internals atuais
   são fechados: tratar como caixa-preta medida, não como spec.
 
-## 5. O que o vein-source já tem (e o que falta na borda)
+## 5. O que o telaneutra-source já tem (e o que falta na borda)
 
 Já existe, em arquivos ainda não necessariamente ligados no `lib.rs`:
 
@@ -397,7 +397,7 @@ Críticas que o benchmark deve confirmar/refutar:
    possíveis. Proposta de extensão do contrato está em §6.3 — desenho, não
    edição de crate.
 
-## 6. Solução superior do veinstream
+## 6. Solução superior do telaneutra
 
 Princípio: **remover estágios e esperas, não só acelerar o download.**
 
@@ -557,7 +557,7 @@ tem a peça quando o relógio virtual chega nela registra stall.
 | rqbit/librqbit (versão pinada) | stream Range da lib/HTTP, `only_files` = arquivo alvo | default / peer_limit variado |
 | qBittorrent-nox (versão pinada) | WebAPI, arquivo priorizado, leitura do arquivo parcial | sequencial+first/last / rarest |
 | Stremio server (se disponível) | HTTP Range como player real | Default / Ultra Fast (referência) |
-| veinstream (futuro) | `RangeReader` in-process | picker atual / picker tunado |
+| telaneutra (futuro) | `RangeReader` in-process | picker atual / picker tunado |
 
 Justiça da comparação: mesmo `fileIdx` e só esse arquivo selecionado, cache
 frio (diretórios novos) salvo cenário warm explícito, mesmo teto de upload,
@@ -615,7 +615,7 @@ dois modos e reportar o custo do hop separadamente — não esconder no TTFF.
   tit-for-tat), mídia sintética tem keyframes/bitrate mais regulares que
   release real (por isso a mídia CC secundária).
 
-### 8.7 Gates de aceitação propostos (para o veinstream)
+### 8.7 Gates de aceitação propostos (para o telaneutra)
 
 Contra o melhor entre libtorrent-deadline e qBittorrent-sequencial, no
 swarm controlado:

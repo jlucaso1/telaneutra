@@ -1,0 +1,2262 @@
+//! The player: typestate playback over a synchronous, host-driven
+//! pump.
+//!
+//! ```text
+//! Idle --open--> Buffering --pump: buffered >= threshold--> Playing
+//!                   ^  ^                                    |  |
+//!                   |  +---- stall (source starved) --------+  |
+//!                   |                                          v
+//! Seeking --pump: first frame--> Buffering(Seek)            Paused
+//!    ^                                                         |
+//!    +-------------- seek (from Buffering/Playing/Paused) -----+
+//! any state --stop / end of stream--> Idle
+//! ```
+//!
+//! States are types: `Player<Idle, ..>` has no `seek`, `Player<Playing,
+//! ..>` has no `open`, and every transition consumes the player, so
+//! illegal sequences do not compile. [`AnyPlayer`] is the dynamic
+//! facade for UI code that holds the player across state changes; it
+//! is a thin match over the same typestate core, not a second
+//! implementation.
+//!
+//! The host drives everything with an injected monotonic clock:
+//! call `pump(now)` to demux/decode ahead of the playhead (bounded by
+//! the buffer target in seconds and a step budget), `on_vsync(now)`
+//! per display refresh to get a [`PresentTicket`], present it, and
+//! close the loop with `complete_present`. No threads, no hidden
+//! timers: TTFF, seek latency, and stall duration are exact functions
+//! of the instants the host passes in, which is what makes the fake
+//! tests deterministic.
+//!
+//! Audio is the master clock ([`telaneutra_video::AudioMasterClock`]): the
+//! host audio path reports rendered position through
+//! `observe_audio`, and video scheduling follows it. Audio packets
+//! are demuxed and counted here; decoding them is the host's domain.
+
+use std::collections::VecDeque;
+use std::marker::PhantomData;
+
+use telaneutra_source::RangeReader as SourceRangeReader;
+use telaneutra_video::VsyncScheduler;
+use telaneutra_video::clock::{AudioMasterClock, SyncAction, SyncReport};
+use telaneutra_video::color::ColorDescription;
+use telaneutra_video::frame::{
+    Acquired, FrameDescriptor, FrameLease, FramePool, ReferenceKind, ReleaseReceipt, Submitted,
+};
+use telaneutra_video::matroska::{Cluster, MatroskaDemuxer, TrackType};
+use telaneutra_video::present::{PresentFeedback, PresentOutcome, PresentRequest};
+use telaneutra_video::reader::RangeReader as DemuxRangeReader;
+use telaneutra_video::scheduler::VsyncAction;
+use telaneutra_video::time::{MonotonicInstant, TimeDelta, Timestamp};
+
+use crate::config::PlayerConfig;
+use crate::config::SubtitlePolicy;
+use crate::decoder::{
+    DecodeBackend, DecodeFailure, DecodedFrame, DecoderFactory, DecoderRequest, EncodedPacket,
+    HwPolicy, HwRequest, ReceiveStep, SendStep, VideoDecoder,
+};
+use crate::error::PlayerError;
+use crate::metrics::{BufferReason, Generation, Metrics, PlayerEvent};
+use crate::source::{NoReader, SourceFault, SourceReader};
+use crate::subtitle::{
+    MediaInfo, SubtitleCue, TrackSummary, VideoTrackSummary, select_subtitle_track,
+};
+
+/// Typestate: nothing open.
+#[derive(Debug)]
+pub struct Idle;
+/// Typestate: filling the buffer before (re)starting playback.
+#[derive(Debug)]
+pub struct Buffering;
+/// Typestate: presenting frames against the audio-master clock.
+#[derive(Debug)]
+pub struct Playing;
+/// Typestate: playhead frozen, buffer may still fill.
+#[derive(Debug)]
+pub struct Paused;
+/// Typestate: seek issued under a new generation, waiting for the
+/// first frame at or after the target.
+#[derive(Debug)]
+pub struct Seeking;
+
+/// Runtime mirror of the typestate, for UI and metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StateKind {
+    /// Nothing open.
+    Idle,
+    /// Filling the buffer.
+    Buffering,
+    /// Presenting.
+    Playing,
+    /// Frozen playhead.
+    Paused,
+    /// Seeking.
+    Seeking,
+}
+
+impl StateKind {
+    /// Short name for logs and UI.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Buffering => "buffering",
+            Self::Playing => "playing",
+            Self::Paused => "paused",
+            Self::Seeking => "seeking",
+        }
+    }
+}
+
+/// The presenter seam: hand a submitted frame to the compositor /
+/// swapchain and report what actually happened. Closures qualify.
+pub trait Presenter {
+    /// Present `frame` per `request`; return the feedback closing
+    /// the loop.
+    fn present(
+        &mut self,
+        frame: &FrameLease<Submitted>,
+        request: PresentRequest,
+    ) -> PresentFeedback;
+}
+
+impl<F> Presenter for F
+where
+    F: FnMut(&FrameLease<Submitted>, PresentRequest) -> PresentFeedback,
+{
+    fn present(
+        &mut self,
+        frame: &FrameLease<Submitted>,
+        request: PresentRequest,
+    ) -> PresentFeedback {
+        self(frame, request)
+    }
+}
+
+/// A frame handed to the presenter, tagged with its generation.
+/// Complete it with `complete_present`; if a seek/stop/recovery has
+/// bumped the generation in between, completion reports stale
+/// instead of crediting the new playback.
+#[derive(Debug)]
+pub struct PresentTicket {
+    generation: Generation,
+    frame: FrameLease<Submitted>,
+    request: PresentRequest,
+}
+
+impl PresentTicket {
+    /// Generation this frame belongs to.
+    pub const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// Media time of the frame.
+    pub fn pts(&self) -> Timestamp {
+        self.frame.pts()
+    }
+
+    /// The present request attached to the frame.
+    pub const fn request(&self) -> PresentRequest {
+        self.request
+    }
+
+    /// The submitted frame (CPU planes for clear frames, protected
+    /// handle otherwise).
+    pub fn frame(&self) -> &FrameLease<Submitted> {
+        &self.frame
+    }
+}
+
+/// What one vsync should do.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum VsyncOutcome {
+    /// Present this frame now, then complete the ticket.
+    Present(PresentTicket),
+    /// Head frame is early; repeat the previous frame until `until`.
+    Hold {
+        /// Pts of the held frame.
+        until: Timestamp,
+    },
+    /// Nothing queued (buffering, paused, or starved). `buffered`
+    /// says how much media is ahead of the playhead.
+    Idle {
+        /// Buffered media ahead of the playhead.
+        buffered: TimeDelta,
+    },
+}
+
+/// Result of closing the present loop for one ticket.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum PresentCompletion {
+    /// Frame reached the display.
+    Presented {
+        /// Lease receipt.
+        receipt: ReleaseReceipt,
+        /// Set when this was the stream's first presented frame.
+        ttff: Option<TimeDelta>,
+        /// Set when this was a seek's first presented frame.
+        seek_latency: Option<TimeDelta>,
+    },
+    /// Presenter dropped the frame.
+    Dropped {
+        /// Lease receipt.
+        receipt: ReleaseReceipt,
+    },
+    /// A newer frame replaced it (mailbox).
+    Replaced {
+        /// Lease receipt.
+        receipt: ReleaseReceipt,
+    },
+    /// Feedback arrived for a generation that a seek/stop/recovery
+    /// superseded. Counted, never credited to current playback.
+    Stale {
+        /// The ticket's stale generation.
+        generation: Generation,
+    },
+}
+
+/// Result of the synchronous `present_next` convenience.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum PresentNextOutcome {
+    /// A frame was presented and the loop closed.
+    Completed(PresentCompletion),
+    /// Head frame is early; nothing presented.
+    Hold {
+        /// Pts of the held frame.
+        until: Timestamp,
+    },
+    /// Nothing queued.
+    Idle {
+        /// Buffered media ahead of the playhead.
+        buffered: TimeDelta,
+    },
+    /// The presenter returned structurally invalid feedback; the
+    /// ticket is handed back so the host can complete it correctly.
+    InvalidFeedback {
+        /// The uncompleted ticket.
+        ticket: PresentTicket,
+    },
+}
+
+/// What one pump call did. `would_block` is the transient-source
+/// signal (piece not arrived): not an error, the host pumps again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PumpOutcome {
+    /// Media buffered ahead of the playhead after the pump.
+    pub buffered: TimeDelta,
+    /// Frames waiting in the scheduler queue.
+    pub queued_frames: usize,
+    /// Frames queued by this pump.
+    pub frames_queued: usize,
+    /// Source could not serve bytes yet; retry on a later pump.
+    pub would_block: bool,
+    /// Scheduler queue / frame pool full; present frames to proceed.
+    pub backpressure: bool,
+    /// Buffer target reached; nothing more to demux for now.
+    pub buffer_full: bool,
+    /// Step budget exhausted with work remaining; pump again.
+    pub budget_exhausted: bool,
+    /// Decoder drained at end of stream.
+    pub eos: bool,
+    /// Hardware decode failed and playback recovered in software
+    /// during this pump (see the `HwFallback` event).
+    pub recovered_from_hw: bool,
+}
+
+/// Result of pumping a buffering player.
+#[derive(Debug)]
+pub enum BufferingPump<F: DecoderFactory, R: SourceRangeReader> {
+    /// Still filling.
+    Buffering(Player<Buffering, F, R>, PumpOutcome),
+    /// Threshold reached; playback started.
+    Playing(Player<Playing, F, R>, PumpOutcome),
+    /// Stream ended before playback (re)started.
+    Ended(Player<Idle, F, NoReader>, PumpOutcome),
+}
+
+/// Result of pumping a playing player.
+#[derive(Debug)]
+pub enum PlayingPump<F: DecoderFactory, R: SourceRangeReader> {
+    /// Still playing.
+    Playing(Player<Playing, F, R>, PumpOutcome),
+    /// Source starved (or hardware fell back): rebuffering.
+    Buffering(Player<Buffering, F, R>, PumpOutcome),
+    /// Stream ended; back to idle.
+    Ended(Player<Idle, F, NoReader>, PumpOutcome),
+}
+
+/// Result of pumping a seeking player.
+#[derive(Debug)]
+pub enum SeekingPump<F: DecoderFactory, R: SourceRangeReader> {
+    /// First target frame not decoded yet.
+    Seeking(Player<Seeking, F, R>, PumpOutcome),
+    /// First target frame queued; filling to the seek threshold.
+    Buffering(Player<Buffering, F, R>, PumpOutcome),
+    /// Seek landed past the last frame; stream ended.
+    Ended(Player<Idle, F, NoReader>, PumpOutcome),
+}
+
+/// Result of asking a paused player to play.
+#[derive(Debug)]
+pub enum PlayTransition<F: DecoderFactory, R: SourceRangeReader> {
+    /// Enough buffered; presenting.
+    Playing(Player<Playing, F, R>),
+    /// Too little buffered; filling first.
+    Buffering(Player<Buffering, F, R>),
+}
+
+struct SentMeta {
+    pts: Timestamp,
+    duration: Option<TimeDelta>,
+    keyframe: bool,
+}
+
+enum PendingInput {
+    Packet(EncodedPacket),
+    Drain,
+}
+
+enum PendingFrame {
+    Decoded(Box<DecodedFrame>),
+    Lease(FrameLease<Acquired>),
+}
+
+enum NextPacket {
+    Packet(EncodedPacket),
+    Eos,
+    WouldBlock,
+}
+
+enum QueueResult {
+    Queued,
+    Dropped,
+    Backpressure,
+}
+
+struct Session<R: SourceRangeReader, D> {
+    demuxer: MatroskaDemuxer<SourceReader<R>>,
+    decoder: D,
+    backend: DecodeBackend,
+    media: MediaInfo,
+    video_track: u64,
+    codec: telaneutra_video::Codec,
+    codec_private: Option<Vec<u8>>,
+    color: ColorDescription,
+    frame_duration: Option<TimeDelta>,
+    selected_subtitle: Option<u64>,
+    scheduler: VsyncScheduler,
+    pool: FramePool,
+    clock: AudioMasterClock,
+    frozen_position: Timestamp,
+    initial_start_pending: bool,
+    buffer_reason: BufferReason,
+    stall_started_at: Option<MonotonicInstant>,
+    opened_at: MonotonicInstant,
+    first_presented: bool,
+    seek_started_at: Option<MonotonicInstant>,
+    seek_first_frame: bool,
+    preroll_until: Option<Timestamp>,
+    cursor: Option<u64>,
+    current_cluster: Option<Cluster>,
+    block_index: usize,
+    frame_index: usize,
+    clusters_seen: u64,
+    eos_demux: bool,
+    draining: bool,
+    decoder_eos: bool,
+    pending_input: Option<PendingInput>,
+    pending_frame: Option<PendingFrame>,
+    sent_meta: VecDeque<SentMeta>,
+    buffered_until: Option<Timestamp>,
+    last_queued_pts: Option<Timestamp>,
+    cues: VecDeque<SubtitleCue>,
+}
+
+struct Core<F: DecoderFactory, R: SourceRangeReader> {
+    config: PlayerConfig,
+    factory: F,
+    generation: Generation,
+    metrics: Metrics,
+    events: Vec<PlayerEvent>,
+    state: StateKind,
+    session: Option<Session<R, F::Decoder>>,
+}
+
+impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
+    fn new(config: PlayerConfig, factory: F) -> Self {
+        Self {
+            config,
+            factory,
+            generation: Generation::ZERO,
+            metrics: Metrics::default(),
+            events: Vec::new(),
+            state: StateKind::Idle,
+            session: None,
+        }
+    }
+
+    /// Re-type the core for a different reader. Only called with no
+    /// live session (open from idle, stop/ended to idle); a live
+    /// session is dropped, which is exactly stop semantics.
+    fn into_core<R2: SourceRangeReader>(self) -> Core<F, R2> {
+        Core {
+            config: self.config,
+            factory: self.factory,
+            generation: self.generation,
+            metrics: self.metrics,
+            events: self.events,
+            state: self.state,
+            session: None,
+        }
+    }
+
+    fn position_at(&self, now: MonotonicInstant) -> Timestamp {
+        match &self.session {
+            None => Timestamp::ZERO,
+            Some(session) => match self.state {
+                StateKind::Playing => session.clock.media_time_at(now),
+                _ => session.frozen_position,
+            },
+        }
+    }
+
+    fn buffered_at(&self, now: MonotonicInstant) -> TimeDelta {
+        let Some(session) = &self.session else {
+            return TimeDelta::ZERO;
+        };
+        match session.buffered_until {
+            Some(until) => {
+                let ahead = until - self.position_at(now);
+                if ahead.is_negative() {
+                    TimeDelta::ZERO
+                } else {
+                    ahead
+                }
+            }
+            None => TimeDelta::ZERO,
+        }
+    }
+
+    fn metrics(&self, now: MonotonicInstant) -> Metrics {
+        let mut metrics = self.metrics.clone();
+        metrics.generation = self.generation;
+        metrics.buffered = self.buffered_at(now);
+        metrics.position = self.position_at(now);
+        if let Some(session) = &self.session {
+            metrics.queued_frames = session.scheduler.queued();
+            metrics.bytes_read = session.demuxer.reader().bytes_read();
+            metrics.backend = Some(session.backend);
+        } else {
+            metrics.queued_frames = 0;
+            metrics.backend = None;
+        }
+        metrics
+    }
+
+    fn threshold(&self, reason: BufferReason) -> TimeDelta {
+        match reason {
+            BufferReason::Initial => self.config.buffer.startup(),
+            BufferReason::Stall | BufferReason::Resume => self.config.buffer.resume(),
+            BufferReason::Seek => self.config.buffer.seek(),
+        }
+    }
+
+    fn record_fallback(
+        &mut self,
+        from: telaneutra_decode::HwAccel,
+        reason: String,
+        recovery: bool,
+    ) {
+        self.metrics.hw_fallbacks += 1;
+        if recovery {
+            self.metrics.hw_recoveries += 1;
+        }
+        self.events.push(PlayerEvent::HwFallback { from, reason });
+    }
+
+    fn open_decoder(
+        &mut self,
+        codec: telaneutra_video::Codec,
+        codec_private: &Option<Vec<u8>>,
+    ) -> Result<(F::Decoder, DecodeBackend), PlayerError> {
+        let request = |hw: HwRequest| DecoderRequest {
+            codec,
+            codec_private: codec_private.clone(),
+            hw,
+        };
+        match self.config.hw {
+            HwPolicy::Software => {
+                let decoder = self.factory.open(&request(HwRequest::Software))?;
+                let backend = decoder.backend();
+                Ok((decoder, backend))
+            }
+            HwPolicy::Prefer(accel) => {
+                match self.factory.open(&request(HwRequest::Prefer(accel))) {
+                    Ok(decoder) => {
+                        let backend = if let Some(from) = decoder.backend().fallback_from() {
+                            self.record_fallback(from, "decoder opened in software".into(), false);
+                            decoder.backend()
+                        } else if !decoder.backend().is_hardware() {
+                            self.record_fallback(
+                                accel,
+                                "decoder opened in software without declaring fallback".into(),
+                                false,
+                            );
+                            DecodeBackend::Software {
+                                fallback_from: Some(accel),
+                            }
+                        } else {
+                            decoder.backend()
+                        };
+                        Ok((decoder, backend))
+                    }
+                    Err(failure) if failure.is_hardware() => {
+                        self.record_fallback(accel, failure.to_string(), false);
+                        let decoder = self.factory.open(&request(HwRequest::Software))?;
+                        Ok((
+                            decoder,
+                            DecodeBackend::Software {
+                                fallback_from: Some(accel),
+                            },
+                        ))
+                    }
+                    Err(failure) => Err(failure.into()),
+                }
+            }
+            HwPolicy::Require(accel) => {
+                let decoder = self.factory.open(&request(HwRequest::Require(accel)))?;
+                if decoder.backend() != DecodeBackend::Hardware(accel) {
+                    return Err(DecodeFailure::HardwareUnavailable {
+                        accel,
+                        message: "factory returned a non-hardware decoder for a \
+                                  required hwaccel"
+                            .into(),
+                    }
+                    .into());
+                }
+                let backend = decoder.backend();
+                Ok((decoder, backend))
+            }
+        }
+    }
+
+    fn open(&mut self, reader: R, now: MonotonicInstant) -> Result<(), PlayerError> {
+        self.generation.bump();
+        let generation = self.generation;
+        let source = SourceReader::new(reader);
+        // The clone shares fault state, so a transient failure
+        // (head piece not arrived) is still classifiable after the
+        // demuxer consumed the adapter.
+        let fault_probe = source.clone();
+        let demuxer = match MatroskaDemuxer::open(source) {
+            Ok(demuxer) => demuxer,
+            Err(err) => {
+                return Err(match fault_probe.take_fault() {
+                    Some(SourceFault::PieceUnavailable { piece }) => {
+                        PlayerError::SourceUnavailable { piece: Some(piece) }
+                    }
+                    Some(SourceFault::Cancelled { .. }) => {
+                        PlayerError::SourceUnavailable { piece: None }
+                    }
+                    _ => PlayerError::Demux(err),
+                });
+            }
+        };
+
+        let tracks = demuxer.tracks();
+        let video_track = tracks
+            .iter()
+            .find(|t| t.track_type == TrackType::Video && t.enabled);
+        let Some(video_track) = video_track else {
+            return Err(PlayerError::NoVideoTrack);
+        };
+        let Some(codec) = video_track.codec() else {
+            return Err(PlayerError::UnsupportedVideoCodec {
+                codec_id: video_track.codec_id.clone(),
+            });
+        };
+        let summarize = |track: &telaneutra_video::matroska::Track| TrackSummary {
+            number: track.number,
+            codec_id: track.codec_id.clone(),
+            language: track.language.clone(),
+            name: track.name.clone(),
+            enabled: track.enabled,
+            default: track.default,
+            forced: track.forced,
+        };
+        let media = MediaInfo {
+            duration: demuxer.duration(),
+            video: VideoTrackSummary {
+                number: video_track.number,
+                codec,
+                codec_id: video_track.codec_id.clone(),
+                width: video_track.video.and_then(|v| v.pixel_width),
+                height: video_track.video.and_then(|v| v.pixel_height),
+            },
+            audio_tracks: tracks
+                .iter()
+                .filter(|t| t.track_type == TrackType::Audio)
+                .map(summarize)
+                .collect(),
+            subtitle_tracks: tracks
+                .iter()
+                .filter(|t| t.track_type == TrackType::Subtitle)
+                .map(summarize)
+                .collect(),
+        };
+        if let SubtitlePolicy::Track(number) = self.config.subtitles
+            && !media.subtitle_tracks.iter().any(|t| t.number == number)
+        {
+            return Err(PlayerError::UnknownSubtitleTrack(number));
+        }
+        let selected_subtitle =
+            select_subtitle_track(&media.subtitle_tracks, &self.config.subtitles);
+        let color = video_track
+            .video
+            .and_then(|v| v.colour)
+            .map(|c| c.to_color_description())
+            .unwrap_or(ColorDescription::BT709_SDR);
+        let frame_duration = video_track
+            .default_duration_ns
+            .filter(|&ns| ns > 0 && ns <= i64::MAX as u64)
+            .map(|ns| TimeDelta::from_nanos(ns as i64));
+        let video_track_number = video_track.number;
+        let codec_private = match video_track.codec_private {
+            Some(range) => match demuxer.reader().read_range(range, 16 * 1024 * 1024) {
+                Ok(bytes) => Some(bytes),
+                Err(err) => {
+                    return Err(match demuxer.reader().take_fault() {
+                        Some(SourceFault::PieceUnavailable { piece }) => {
+                            PlayerError::SourceUnavailable { piece: Some(piece) }
+                        }
+                        Some(SourceFault::Cancelled { .. }) => {
+                            PlayerError::SourceUnavailable { piece: None }
+                        }
+                        _ => PlayerError::Demux(err.into()),
+                    });
+                }
+            },
+            None => None,
+        };
+        let Some(first_cluster) = demuxer.first_cluster_offset() else {
+            return Err(PlayerError::NoCluster);
+        };
+        let (decoder, backend) = self.open_decoder(codec, &codec_private)?;
+
+        self.metrics.ttff = None;
+        self.state = StateKind::Buffering;
+        self.session = Some(Session {
+            demuxer,
+            decoder,
+            backend,
+            media,
+            video_track: video_track_number,
+            codec,
+            codec_private,
+            color,
+            frame_duration,
+            selected_subtitle,
+            scheduler: VsyncScheduler::new(self.config.scheduler),
+            pool: FramePool::new(self.config.frame_pool_capacity),
+            clock: AudioMasterClock::new(self.config.sample_rate, Timestamp::ZERO, now),
+            frozen_position: Timestamp::ZERO,
+            initial_start_pending: true,
+            buffer_reason: BufferReason::Initial,
+            stall_started_at: None,
+            opened_at: now,
+            first_presented: false,
+            seek_started_at: None,
+            seek_first_frame: false,
+            preroll_until: None,
+            cursor: Some(first_cluster),
+            current_cluster: None,
+            block_index: 0,
+            frame_index: 0,
+            clusters_seen: 0,
+            eos_demux: false,
+            draining: false,
+            decoder_eos: false,
+            pending_input: None,
+            pending_frame: None,
+            sent_meta: VecDeque::new(),
+            buffered_until: None,
+            last_queued_pts: None,
+            cues: VecDeque::new(),
+        });
+        let duration = self.session.as_ref().and_then(|s| s.media.duration);
+        self.events.push(PlayerEvent::Opened {
+            generation,
+            duration,
+        });
+        self.events.push(PlayerEvent::BackendSelected { backend });
+        if selected_subtitle.is_some() {
+            self.events.push(PlayerEvent::SubtitleSelected {
+                track: selected_subtitle,
+            });
+        }
+        self.events.push(PlayerEvent::BufferingStarted {
+            reason: BufferReason::Initial,
+            buffered: TimeDelta::ZERO,
+        });
+        Ok(())
+    }
+
+    fn stop_session(&mut self) {
+        if let Some(mut session) = self.session.take() {
+            let _ = session.scheduler.flush();
+            self.metrics.bytes_read = session.demuxer.reader().bytes_read();
+        }
+        self.state = StateKind::Idle;
+        self.generation.bump();
+    }
+
+    fn reset_for_seek(&mut self, target: Timestamp) -> bool {
+        let Some(session) = &mut self.session else {
+            return false;
+        };
+        let _ = session.scheduler.flush();
+        session.decoder.flush();
+        session.pending_input = None;
+        session.pending_frame = None;
+        session.sent_meta.clear();
+        session.cues.clear();
+        session.buffered_until = None;
+        session.last_queued_pts = None;
+        session.current_cluster = None;
+        session.block_index = 0;
+        session.frame_index = 0;
+        session.eos_demux = false;
+        session.draining = false;
+        session.decoder_eos = false;
+        session.preroll_until = Some(target);
+        session.seek_first_frame = false;
+        session.initial_start_pending = false;
+        session.frozen_position = target;
+        let via_cues = match session.demuxer.seek(target, Some(session.video_track)) {
+            Some(seek_target) => {
+                session.cursor = Some(seek_target.cluster_offset);
+                true
+            }
+            None => {
+                session.cursor = session.demuxer.first_cluster_offset();
+                false
+            }
+        };
+        self.generation.bump();
+        via_cues
+    }
+
+    fn seek(&mut self, target: Timestamp, now: MonotonicInstant) -> Result<(), PlayerError> {
+        let Some(session) = &self.session else {
+            return Err(PlayerError::WrongState {
+                operation: "seek",
+                state: self.state.name(),
+            });
+        };
+        if target < Timestamp::ZERO {
+            return Err(PlayerError::SeekOutOfRange {
+                target,
+                duration: session.media.duration,
+            });
+        }
+        if let Some(duration) = session.media.duration
+            && target > duration
+        {
+            return Err(PlayerError::SeekOutOfRange {
+                target,
+                duration: Some(duration),
+            });
+        }
+        let via_cues = self.reset_for_seek(target);
+        self.metrics.seek_count += 1;
+        self.state = StateKind::Seeking;
+        if let Some(session) = &mut self.session {
+            session.seek_started_at = Some(now);
+            session.stall_started_at = None;
+        }
+        self.events.push(PlayerEvent::SeekStarted {
+            generation: self.generation,
+            target,
+            via_cues,
+        });
+        Ok(())
+    }
+
+    fn enter_playing(&mut self, now: MonotonicInstant) {
+        let buffered = self.buffered_at(now);
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        session.clock.reanchor(session.frozen_position, now);
+        if session.buffer_reason == BufferReason::Stall
+            && let Some(started) = session.stall_started_at.take()
+        {
+            let duration = now - started;
+            self.metrics.stall_duration = self.metrics.stall_duration + duration;
+            self.events.push(PlayerEvent::StallEnded { duration });
+        }
+        let position = session.frozen_position;
+        self.state = StateKind::Playing;
+        self.events
+            .push(PlayerEvent::PlayingStarted { position, buffered });
+    }
+
+    fn enter_buffering(&mut self, reason: BufferReason, now: MonotonicInstant) {
+        // Freeze the playhead where playback actually stopped: never
+        // past the last buffered frame on a stall.
+        let position = self.position_at(now);
+        let buffered = self.buffered_at(now);
+        if let Some(session) = &mut self.session {
+            session.frozen_position = match (reason, session.buffered_until) {
+                (BufferReason::Stall, Some(until)) if until < position => until,
+                _ => position,
+            };
+            session.buffer_reason = reason;
+            if reason == BufferReason::Stall {
+                session.stall_started_at = Some(now);
+                self.metrics.stalls += 1;
+            }
+        }
+        self.state = StateKind::Buffering;
+        self.events
+            .push(PlayerEvent::BufferingStarted { reason, buffered });
+    }
+
+    fn buffer_satisfied(&self, now: MonotonicInstant) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        if session.scheduler.queued() == 0 {
+            return false;
+        }
+        // A full scheduler queue also satisfies buffering: buffered
+        // media is the decoded queue's span, so when the queue holds
+        // fewer seconds than the threshold (12 frames at 25 fps is
+        // 480 ms against a 750 ms startup threshold) waiting cannot
+        // add media — only presenting drains the queue and lets the
+        // pump demux ahead. Without this, such configs deadlock in
+        // Buffering forever.
+        self.buffered_at(now) >= self.threshold(session.buffer_reason)
+            || session.decoder_eos
+            || session.scheduler.queued() >= self.config.scheduler.max_queued
+    }
+
+    fn stream_ended(&self, now: MonotonicInstant) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        session.decoder_eos
+            && session.scheduler.queued() == 0
+            && session.pending_frame.is_none()
+            && self.position_at(now) >= session.buffered_until.unwrap_or(session.frozen_position)
+    }
+
+    fn finish_ended(&mut self) {
+        self.stop_session();
+        self.events.push(PlayerEvent::Ended);
+    }
+
+    /// Hardware failure mid-stream: reopen in software and re-seek
+    /// to the playhead. Returns true when recovered.
+    fn recover_hw(
+        &mut self,
+        failure: &DecodeFailure,
+        now: MonotonicInstant,
+    ) -> Result<bool, PlayerError> {
+        if !failure.is_hardware() || !self.config.hw.allows_fallback() {
+            return Ok(false);
+        }
+        let Some(session) = &self.session else {
+            return Ok(false);
+        };
+        if !session.decoder.backend().is_hardware() {
+            return Ok(false);
+        }
+        let accel = failure.accel().unwrap_or(telaneutra_decode::HwAccel::Vaapi);
+        let position = self.position_at(now);
+        let request = DecoderRequest {
+            codec: session.codec,
+            codec_private: session.codec_private.clone(),
+            hw: HwRequest::Software,
+        };
+        let decoder = self.factory.open(&request)?;
+        if let Some(session) = &mut self.session {
+            session.decoder = decoder;
+            session.backend = DecodeBackend::Software {
+                fallback_from: Some(accel),
+            };
+            session.seek_started_at = None;
+        }
+        self.record_fallback(accel, failure.to_string(), true);
+        self.reset_for_seek(position);
+        // Playing degrades to rebuffering; other states keep their
+        // typestate (paused stays paused, seeking keeps seeking).
+        match self.state {
+            StateKind::Playing | StateKind::Buffering => {
+                if let Some(session) = &mut self.session {
+                    session.buffer_reason = BufferReason::Seek;
+                }
+                self.state = StateKind::Buffering;
+                self.events.push(PlayerEvent::BufferingStarted {
+                    reason: BufferReason::Seek,
+                    buffered: TimeDelta::ZERO,
+                });
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    fn pump(&mut self, now: MonotonicInstant) -> Result<PumpOutcome, PlayerError> {
+        let mut outcome = PumpOutcome::default();
+        if self.session.is_none() {
+            return Ok(outcome);
+        }
+        let mut steps = 0usize;
+        loop {
+            if steps >= self.config.max_pump_steps {
+                outcome.budget_exhausted = true;
+                break;
+            }
+            let (has_pending_frame, decoder_eos, draining, has_pending_input, queued) =
+                match &self.session {
+                    Some(session) => (
+                        session.pending_frame.is_some(),
+                        session.decoder_eos,
+                        session.draining,
+                        session.pending_input.is_some(),
+                        session.scheduler.queued(),
+                    ),
+                    None => break,
+                };
+            if has_pending_frame {
+                steps += 1;
+                match self.queue_pending_frame()? {
+                    QueueResult::Queued => {
+                        outcome.frames_queued += 1;
+                        continue;
+                    }
+                    QueueResult::Dropped => continue,
+                    QueueResult::Backpressure => {
+                        outcome.backpressure = true;
+                        break;
+                    }
+                }
+            }
+            if decoder_eos {
+                break;
+            }
+            if queued > 0 && self.buffered_at(now) >= self.config.buffer.target() {
+                outcome.buffer_full = true;
+                break;
+            }
+            if draining && !has_pending_input {
+                steps += 1;
+                self.receive_one(&mut outcome, now)?;
+                continue;
+            }
+            if !has_pending_input {
+                steps += 1;
+                match self.demux_next_packet()? {
+                    NextPacket::Packet(packet) => {
+                        if let Some(session) = &mut self.session {
+                            session.pending_input = Some(PendingInput::Packet(packet));
+                        }
+                    }
+                    NextPacket::Eos => {
+                        if let Some(session) = &mut self.session {
+                            session.pending_input = Some(PendingInput::Drain);
+                        }
+                    }
+                    NextPacket::WouldBlock => {
+                        outcome.would_block = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+            steps += 1;
+            let send_result = match &mut self.session {
+                Some(session) => match &session.pending_input {
+                    Some(PendingInput::Packet(packet)) => session.decoder.send(Some(packet)),
+                    Some(PendingInput::Drain) => session.decoder.send(None),
+                    // Checked above; a missing pending input is a
+                    // no-op send rather than a panic path.
+                    None => Ok(SendStep::NeedReceiveFirst),
+                },
+                None => break,
+            };
+            match send_result {
+                Ok(SendStep::Accepted) => {
+                    if let Some(session) = &mut self.session {
+                        match session.pending_input.take() {
+                            Some(PendingInput::Packet(packet)) => {
+                                self.metrics.packets_decoded += 1;
+                                session.sent_meta.push_back(SentMeta {
+                                    pts: packet.pts,
+                                    duration: packet.duration,
+                                    keyframe: packet.keyframe,
+                                });
+                            }
+                            Some(PendingInput::Drain) => session.draining = true,
+                            None => {}
+                        }
+                    }
+                    self.receive_one(&mut outcome, now)?;
+                }
+                Ok(SendStep::NeedReceiveFirst) => {
+                    self.receive_one(&mut outcome, now)?;
+                    let progressed = self.session.as_ref().is_some_and(|session| {
+                        session.pending_frame.is_some() || session.decoder_eos
+                    });
+                    if !progressed && !outcome.recovered_from_hw {
+                        return Err(DecodeFailure::Failed {
+                            message: "decoder asked to receive first but produced \
+                                      no frame"
+                                .into(),
+                        }
+                        .into());
+                    }
+                }
+                Err(failure) => {
+                    if self.recover_hw(&failure, now)? {
+                        outcome.recovered_from_hw = true;
+                        continue;
+                    }
+                    return Err(failure.into());
+                }
+            }
+        }
+        outcome.buffered = self.buffered_at(now);
+        if let Some(session) = &self.session {
+            outcome.queued_frames = session.scheduler.queued();
+            outcome.eos = session.decoder_eos && session.pending_frame.is_none();
+        }
+        Ok(outcome)
+    }
+
+    fn receive_one(
+        &mut self,
+        outcome: &mut PumpOutcome,
+        now: MonotonicInstant,
+    ) -> Result<(), PlayerError> {
+        let result = match &mut self.session {
+            Some(session) => session.decoder.receive(),
+            None => return Ok(()),
+        };
+        match result {
+            Ok(ReceiveStep::Frame(frame)) => {
+                self.metrics.frames_decoded += 1;
+                if let Some(session) = &mut self.session {
+                    session.pending_frame = Some(PendingFrame::Decoded(frame));
+                }
+                Ok(())
+            }
+            Ok(ReceiveStep::NeedMoreInput) => Ok(()),
+            Ok(ReceiveStep::EndOfStream) => {
+                if let Some(session) = &mut self.session {
+                    session.decoder_eos = true;
+                }
+                Ok(())
+            }
+            Err(failure) => {
+                if self.recover_hw(&failure, now)? {
+                    outcome.recovered_from_hw = true;
+                    Ok(())
+                } else {
+                    Err(failure.into())
+                }
+            }
+        }
+    }
+
+    fn demux_next_packet(&mut self) -> Result<NextPacket, PlayerError> {
+        loop {
+            let Some(session) = &mut self.session else {
+                return Ok(NextPacket::Eos);
+            };
+            if session.current_cluster.is_none() {
+                if session.eos_demux {
+                    return Ok(NextPacket::Eos);
+                }
+                let Some(cursor) = session.cursor else {
+                    session.eos_demux = true;
+                    return Ok(NextPacket::Eos);
+                };
+                match session.demuxer.cluster_at(cursor) {
+                    Ok(cluster) => {
+                        session.clusters_seen += 1;
+                        session.cursor = cluster.next_offset;
+                        session.current_cluster = Some(cluster);
+                        session.block_index = 0;
+                        session.frame_index = 0;
+                    }
+                    Err(err) => {
+                        if let Some(fault) = session.demuxer.reader().take_fault()
+                            && fault.is_transient()
+                        {
+                            return Ok(NextPacket::WouldBlock);
+                        }
+                        // A non-cluster element after the last cluster
+                        // (Cues/Tags tail) is end of stream, not
+                        // corruption. Before any cluster it is an error.
+                        if session.clusters_seen > 0
+                            && matches!(
+                                err,
+                                telaneutra_video::matroska::DemuxError::InvalidBlock { .. }
+                            )
+                        {
+                            session.eos_demux = true;
+                            session.cursor = None;
+                            return Ok(NextPacket::Eos);
+                        }
+                        return Err(err.into());
+                    }
+                }
+                continue;
+            }
+            let Some(cluster) = session.current_cluster.as_ref() else {
+                continue;
+            };
+            if session.block_index >= cluster.blocks.len() {
+                session.current_cluster = None;
+                continue;
+            }
+            let block = cluster.blocks[session.block_index].clone();
+            if session.frame_index >= block.frames.len() {
+                session.block_index += 1;
+                session.frame_index = 0;
+                continue;
+            }
+            let frame_index = session.frame_index;
+            let frame_duration = block
+                .duration
+                .map(|d| TimeDelta::from_nanos(d.as_nanos() / block.frames.len().max(1) as i64))
+                .or(session.frame_duration);
+            let pts = block.pts
+                + TimeDelta::from_nanos(
+                    frame_duration.map(|d| d.as_nanos()).unwrap_or(0) * frame_index as i64,
+                );
+
+            if block.track != session.video_track {
+                // Non-video: audio is counted and skipped without
+                // reading payloads; the selected subtitle track is
+                // read into cues; everything else is skipped.
+                let is_audio = session
+                    .media
+                    .audio_tracks
+                    .iter()
+                    .any(|t| t.number == block.track);
+                let is_selected_subtitle = session.selected_subtitle == Some(block.track);
+                if is_audio {
+                    if frame_index == 0 {
+                        self.metrics.audio_packets_skipped += 1;
+                    }
+                    session.frame_index += 1;
+                    continue;
+                }
+                if !is_selected_subtitle {
+                    session.frame_index += 1;
+                    continue;
+                }
+                match session.demuxer.read_frame(&block, frame_index) {
+                    Ok(payload) => {
+                        session.frame_index += 1;
+                        match String::from_utf8(payload) {
+                            Ok(text) => {
+                                self.metrics.subtitle_cues_received += 1;
+                                session.cues.push_back(SubtitleCue {
+                                    track: block.track,
+                                    pts,
+                                    end: frame_duration.map(|d| pts + d),
+                                    text,
+                                });
+                            }
+                            Err(_) => {
+                                self.metrics.subtitle_cues_dropped += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        if let Some(fault) = session.demuxer.reader().take_fault()
+                            && fault.is_transient()
+                        {
+                            return Ok(NextPacket::WouldBlock);
+                        }
+                        return Err(err.into());
+                    }
+                }
+            }
+
+            match session.demuxer.read_frame(&block, frame_index) {
+                Ok(data) => {
+                    session.frame_index += 1;
+                    if session.frame_index >= block.frames.len() {
+                        session.block_index += 1;
+                        session.frame_index = 0;
+                    }
+                    self.metrics.packets_demuxed += 1;
+                    return Ok(NextPacket::Packet(EncodedPacket {
+                        pts,
+                        duration: frame_duration,
+                        keyframe: block.keyframe,
+                        generation: self.generation,
+                        data,
+                    }));
+                }
+                Err(err) => {
+                    if let Some(fault) = session.demuxer.reader().take_fault()
+                        && fault.is_transient()
+                    {
+                        return Ok(NextPacket::WouldBlock);
+                    }
+                    return Err(err.into());
+                }
+            }
+        }
+    }
+
+    fn queue_pending_frame(&mut self) -> Result<QueueResult, PlayerError> {
+        let Some(session) = &mut self.session else {
+            return Ok(QueueResult::Dropped);
+        };
+        let Some(pending) = session.pending_frame.take() else {
+            return Ok(QueueResult::Dropped);
+        };
+        let lease = match pending {
+            PendingFrame::Lease(lease) => lease,
+            PendingFrame::Decoded(frame) => {
+                let meta = match frame.pts {
+                    Some(pts) => session
+                        .sent_meta
+                        .iter()
+                        .position(|m| m.pts == pts)
+                        .and_then(|index| session.sent_meta.remove(index)),
+                    None => session.sent_meta.pop_front(),
+                };
+                let pts = frame
+                    .pts
+                    .or_else(|| meta.as_ref().map(|m| m.pts))
+                    .unwrap_or(session.frozen_position);
+                let duration = frame
+                    .duration
+                    .or_else(|| meta.as_ref().and_then(|m| m.duration))
+                    .or(session.frame_duration);
+                let reference = if meta.as_ref().is_some_and(|m| m.keyframe) {
+                    ReferenceKind::Reference
+                } else {
+                    frame.reference
+                };
+                let end = pts + duration.unwrap_or(TimeDelta::ZERO);
+                // Preroll: frames entirely before the seek target
+                // were decoded only to warm the prediction chain.
+                if let Some(target) = session.preroll_until
+                    && end <= target
+                {
+                    self.metrics.frames_dropped_preroll += 1;
+                    return Ok(QueueResult::Dropped);
+                }
+                if let Some(last) = session.last_queued_pts
+                    && pts < last
+                {
+                    self.metrics.frames_dropped_preroll += 1;
+                    return Ok(QueueResult::Dropped);
+                }
+                if frame.data.len() < frame.layout.total_len() {
+                    return Err(DecodeFailure::Failed {
+                        message: format!(
+                            "decoded frame has {} bytes for a {}-byte layout",
+                            frame.data.len(),
+                            frame.layout.total_len()
+                        ),
+                    }
+                    .into());
+                }
+                let mut descriptor = FrameDescriptor::clear(frame.layout, pts, session.color);
+                descriptor.duration = duration;
+                descriptor.reference = reference;
+                let mut lease = match session.pool.acquire(descriptor) {
+                    Ok(lease) => lease,
+                    Err(telaneutra_video::frame::FrameError::PoolExhausted { .. }) => {
+                        session.pending_frame = Some(PendingFrame::Decoded(frame));
+                        return Ok(QueueResult::Backpressure);
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                let total = frame.layout.total_len();
+                if let Some(cpu) = lease.cpu_data_mut() {
+                    cpu[..total].copy_from_slice(&frame.data[..total]);
+                    self.metrics.frame_bytes_copied += total as u64;
+                }
+                lease
+            }
+        };
+        let pts = lease.pts();
+        let end = lease.end_pts().unwrap_or(pts);
+        match session.scheduler.push(lease) {
+            Ok(()) => {
+                session.buffered_until = Some(match session.buffered_until {
+                    Some(until) if until > end => until,
+                    _ => end,
+                });
+                session.last_queued_pts = Some(pts);
+                if session.preroll_until.is_some() {
+                    session.preroll_until = None;
+                    session.seek_first_frame = true;
+                }
+                if session.initial_start_pending {
+                    session.initial_start_pending = false;
+                    session.frozen_position = pts;
+                }
+                Ok(QueueResult::Queued)
+            }
+            Err(err) => match err.kind {
+                telaneutra_video::scheduler::PushErrorKind::Backpressure => {
+                    session.pending_frame = Some(PendingFrame::Lease(err.lease));
+                    Ok(QueueResult::Backpressure)
+                }
+                telaneutra_video::scheduler::PushErrorKind::OutOfOrder => {
+                    let _ = err.lease.discard().into_receipt();
+                    self.metrics.frames_dropped_preroll += 1;
+                    Ok(QueueResult::Dropped)
+                }
+                _ => {
+                    let _ = err.lease.discard().into_receipt();
+                    self.metrics.frames_dropped_preroll += 1;
+                    Ok(QueueResult::Dropped)
+                }
+            },
+        }
+    }
+
+    fn on_vsync(&mut self, now: MonotonicInstant) -> VsyncOutcome {
+        let position = self.position_at(now);
+        let buffered = self.buffered_at(now);
+        let Some(session) = &mut self.session else {
+            return VsyncOutcome::Idle { buffered };
+        };
+        let decision = session.scheduler.on_vsync(position);
+        for receipt in &decision.dropped {
+            self.metrics.frames_dropped_late += 1;
+            self.events
+                .push(PlayerEvent::FrameDropped { pts: receipt.pts });
+        }
+        match decision.action {
+            VsyncAction::Present(lease) => {
+                let request = PresentRequest::new(lease.pts(), self.config.output);
+                VsyncOutcome::Present(PresentTicket {
+                    generation: self.generation,
+                    frame: lease.submit(request),
+                    request,
+                })
+            }
+            VsyncAction::Hold { until } => VsyncOutcome::Hold { until },
+            VsyncAction::Idle => VsyncOutcome::Idle { buffered },
+            _ => VsyncOutcome::Idle { buffered },
+        }
+    }
+
+    fn complete_present(
+        &mut self,
+        ticket: PresentTicket,
+        feedback: PresentFeedback,
+        now: MonotonicInstant,
+    ) -> Result<PresentCompletion, (PresentTicket, PlayerError)> {
+        if ticket.generation != self.generation {
+            self.metrics.stale_feedback += 1;
+            let generation = ticket.generation;
+            let _ = ticket.frame.complete(feedback);
+            return Ok(PresentCompletion::Stale { generation });
+        }
+        if !feedback.is_valid() {
+            return Err((ticket, PlayerError::InvalidFeedback));
+        }
+        let outcome = feedback.outcome;
+        let receipt = match ticket.frame.complete(feedback) {
+            Ok(released) => released.into_receipt(),
+            Err((frame, _)) => {
+                return Err((
+                    PresentTicket {
+                        generation: ticket.generation,
+                        frame,
+                        request: ticket.request,
+                    },
+                    PlayerError::InvalidFeedback,
+                ));
+            }
+        };
+        match outcome {
+            PresentOutcome::Presented => {
+                self.metrics.frames_presented += 1;
+                let mut ttff = None;
+                let mut seek_latency = None;
+                if let Some(session) = &mut self.session {
+                    if !session.first_presented {
+                        session.first_presented = true;
+                        let value = now - session.opened_at;
+                        self.metrics.ttff = Some(value);
+                        ttff = Some(value);
+                        self.events
+                            .push(PlayerEvent::FirstFramePresented { ttff: value });
+                    }
+                    if let Some(started) = session.seek_started_at.take() {
+                        let latency = now - started;
+                        self.metrics.last_seek_latency = Some(latency);
+                        self.metrics.max_seek_latency = Some(match self.metrics.max_seek_latency {
+                            Some(max) if max > latency => max,
+                            _ => latency,
+                        });
+                        seek_latency = Some(latency);
+                        self.events.push(PlayerEvent::SeekCompleted {
+                            generation: self.generation,
+                            latency,
+                        });
+                    }
+                }
+                Ok(PresentCompletion::Presented {
+                    receipt,
+                    ttff,
+                    seek_latency,
+                })
+            }
+            PresentOutcome::Dropped => {
+                self.metrics.frames_dropped_by_presenter += 1;
+                Ok(PresentCompletion::Dropped { receipt })
+            }
+            PresentOutcome::Replaced => {
+                self.metrics.frames_replaced += 1;
+                Ok(PresentCompletion::Replaced { receipt })
+            }
+            _ => {
+                self.metrics.frames_dropped_by_presenter += 1;
+                Ok(PresentCompletion::Dropped { receipt })
+            }
+        }
+    }
+
+    fn select_subtitle(&mut self, track: Option<u64>) -> Result<(), PlayerError> {
+        let Some(session) = &mut self.session else {
+            return Err(PlayerError::WrongState {
+                operation: "select subtitles",
+                state: self.state.name(),
+            });
+        };
+        if let Some(number) = track
+            && !session
+                .media
+                .subtitle_tracks
+                .iter()
+                .any(|t| t.number == number)
+        {
+            return Err(PlayerError::UnknownSubtitleTrack(number));
+        }
+        if session.selected_subtitle != track {
+            session.selected_subtitle = track;
+            // Cues already demuxed belong to the old track; the new
+            // track's cues arrive from the current cluster onward.
+            session.cues.clear();
+            self.events.push(PlayerEvent::SubtitleSelected { track });
+        }
+        Ok(())
+    }
+
+    fn active_cue(&self, now: MonotonicInstant) -> Option<SubtitleCue> {
+        let session = self.session.as_ref()?;
+        let position = self.position_at(now);
+        let mut active = None;
+        for (index, cue) in session.cues.iter().enumerate() {
+            let next_pts = session.cues.get(index + 1).map(|next| next.pts);
+            if cue.is_active_at(position, next_pts) {
+                active = Some(cue.clone());
+            }
+        }
+        active
+    }
+
+    fn observe_audio(
+        &mut self,
+        now: MonotonicInstant,
+        observed_pts: Timestamp,
+    ) -> Option<SyncReport> {
+        if self.state != StateKind::Playing {
+            return None;
+        }
+        let session = self.session.as_mut()?;
+        let report = session.clock.observe(now, observed_pts);
+        if report.action == SyncAction::Snapped {
+            self.events.push(PlayerEvent::ClockSnapped {
+                error: report.error,
+            });
+        }
+        Some(report)
+    }
+}
+
+/// The typestate player. `S` is the state, `F` the decoder factory,
+/// `R` the source reader type (unit while idle).
+pub struct Player<S, F: DecoderFactory, R = NoReader>
+where
+    R: SourceRangeReader,
+{
+    // Boxed: the core (config, metrics, session) is over a kilobyte
+    // inline, and typestate transitions move the player by value.
+    core: Box<Core<F, R>>,
+    _state: PhantomData<S>,
+}
+
+impl<S, F: DecoderFactory, R: SourceRangeReader> std::fmt::Debug for Player<S, F, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Player")
+            .field("state", &self.core.state)
+            .field("generation", &self.core.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S, F: DecoderFactory, R: SourceRangeReader> Player<S, F, R> {
+    fn transition<T>(self) -> Player<T, F, R> {
+        Player {
+            core: self.core,
+            _state: PhantomData,
+        }
+    }
+
+    /// Current state kind (runtime mirror of the typestate).
+    pub fn state(&self) -> StateKind {
+        self.core.state
+    }
+
+    /// Current playback generation.
+    pub fn generation(&self) -> Generation {
+        self.core.generation
+    }
+
+    /// Configuration this player was built with.
+    pub fn config(&self) -> &PlayerConfig {
+        &self.core.config
+    }
+
+    /// Metrics snapshot as of `now`.
+    pub fn metrics(&self, now: MonotonicInstant) -> Metrics {
+        self.core.metrics(now)
+    }
+
+    /// Drain queued events in order.
+    pub fn take_events(&mut self) -> Vec<PlayerEvent> {
+        std::mem::take(&mut self.core.events)
+    }
+
+    /// Container/track info, once open.
+    pub fn media(&self) -> Option<&MediaInfo> {
+        self.core.session.as_ref().map(|s| &s.media)
+    }
+
+    /// Selected subtitle track, if any.
+    pub fn selected_subtitle(&self) -> Option<u64> {
+        self.core.session.as_ref().and_then(|s| s.selected_subtitle)
+    }
+
+    /// Playhead position as of `now`.
+    pub fn position_at(&self, now: MonotonicInstant) -> Timestamp {
+        self.core.position_at(now)
+    }
+
+    /// Media buffered ahead of the playhead as of `now`.
+    pub fn buffered_at(&self, now: MonotonicInstant) -> TimeDelta {
+        self.core.buffered_at(now)
+    }
+
+    /// Subtitle cue on screen as of `now`, if any.
+    pub fn active_cue(&self, now: MonotonicInstant) -> Option<SubtitleCue> {
+        self.core.active_cue(now)
+    }
+
+    /// Close the present loop for a ticket. Stale-generation
+    /// feedback is reported and counted, never credited.
+    pub fn complete_present(
+        &mut self,
+        ticket: PresentTicket,
+        feedback: PresentFeedback,
+        now: MonotonicInstant,
+    ) -> Result<PresentCompletion, (PresentTicket, PlayerError)> {
+        self.core.complete_present(ticket, feedback, now)
+    }
+
+    /// Stop playback and return to idle, invalidating outstanding
+    /// tickets. Metrics and events are retained.
+    pub fn stop(mut self) -> Player<Idle, F, NoReader> {
+        self.core.stop_session();
+        Player {
+            core: Box::new((*self.core).into_core()),
+            _state: PhantomData,
+        }
+    }
+}
+
+impl<F: DecoderFactory> Player<Idle, F, NoReader> {
+    /// A new idle player. Validates the configuration.
+    pub fn new(config: PlayerConfig, factory: F) -> Result<Self, PlayerError> {
+        config.validate()?;
+        Ok(Self {
+            core: Box::new(Core::new(config, factory)),
+            _state: PhantomData,
+        })
+    }
+
+    /// Open a stream from a source range reader: demux, select
+    /// tracks/subtitles, open the decoder (with explicit hardware
+    /// fallback), and enter buffering under a new generation.
+    /// On error the idle player is handed back.
+    pub fn open<R: SourceRangeReader>(
+        self,
+        reader: R,
+        now: MonotonicInstant,
+    ) -> Result<Player<Buffering, F, R>, (Self, PlayerError)> {
+        let mut core: Core<F, R> = (*self.core).into_core();
+        match core.open(reader, now) {
+            Ok(()) => Ok(Player {
+                core: Box::new(core),
+                _state: PhantomData,
+            }),
+            Err(err) => Err((
+                Player {
+                    core: Box::new(core.into_core()),
+                    _state: PhantomData,
+                },
+                err,
+            )),
+        }
+    }
+}
+
+macro_rules! seek_and_subtitles {
+    ($state:ty) => {
+        impl<F: DecoderFactory, R: SourceRangeReader> Player<$state, F, R> {
+            /// Seek to `target` under a new generation: scheduler and
+            /// decoder flush, preroll decodes from the cue cluster,
+            /// frames before the target are dropped after decoding.
+            pub fn seek(
+                mut self,
+                target: Timestamp,
+                now: MonotonicInstant,
+            ) -> Result<Player<Seeking, F, R>, (Self, PlayerError)> {
+                match self.core.seek(target, now) {
+                    Ok(()) => Ok(self.transition()),
+                    Err(err) => Err((self, err)),
+                }
+            }
+
+            /// Select a subtitle track (`None` = off). Validated
+            /// against the container's subtitle tracks.
+            pub fn select_subtitle(&mut self, track: Option<u64>) -> Result<(), PlayerError> {
+                self.core.select_subtitle(track)
+            }
+        }
+    };
+}
+
+seek_and_subtitles!(Buffering);
+seek_and_subtitles!(Playing);
+seek_and_subtitles!(Paused);
+seek_and_subtitles!(Seeking);
+
+impl<F: DecoderFactory, R: SourceRangeReader> Player<Buffering, F, R> {
+    /// Why playback is buffering; decides the resume threshold.
+    pub fn buffer_reason(&self) -> Option<BufferReason> {
+        self.core.session.as_ref().map(|s| s.buffer_reason)
+    }
+
+    /// Demux/decode ahead; start playing once the reason's
+    /// threshold is buffered (or the stream is fully drained).
+    pub fn pump(
+        mut self,
+        now: MonotonicInstant,
+    ) -> Result<BufferingPump<F, R>, (Self, PlayerError)> {
+        let outcome = match self.core.pump(now) {
+            Ok(outcome) => outcome,
+            Err(err) => return Err((self, err)),
+        };
+        if outcome.recovered_from_hw {
+            return Ok(BufferingPump::Buffering(self, outcome));
+        }
+        if self.core.stream_ended(now) {
+            self.core.finish_ended();
+            return Ok(BufferingPump::Ended(
+                Player {
+                    core: Box::new((*self.core).into_core()),
+                    _state: PhantomData,
+                },
+                outcome,
+            ));
+        }
+        if self.core.buffer_satisfied(now) {
+            self.core.enter_playing(now);
+            Ok(BufferingPump::Playing(self.transition(), outcome))
+        } else {
+            Ok(BufferingPump::Buffering(self, outcome))
+        }
+    }
+}
+
+impl<F: DecoderFactory, R: SourceRangeReader> Player<Playing, F, R> {
+    /// Demux/decode ahead of the playhead. Starvation (source would
+    /// block with an empty queue at the buffer edge) transitions to
+    /// buffering as a counted stall; end of stream returns to idle.
+    pub fn pump(mut self, now: MonotonicInstant) -> Result<PlayingPump<F, R>, (Self, PlayerError)> {
+        let outcome = match self.core.pump(now) {
+            Ok(outcome) => outcome,
+            Err(err) => return Err((self, err)),
+        };
+        if self.core.state == StateKind::Buffering {
+            // Hardware fallback recovery rebuffers.
+            return Ok(PlayingPump::Buffering(self.transition(), outcome));
+        }
+        if self.core.stream_ended(now) {
+            self.core.finish_ended();
+            return Ok(PlayingPump::Ended(
+                Player {
+                    core: Box::new((*self.core).into_core()),
+                    _state: PhantomData,
+                },
+                outcome,
+            ));
+        }
+        let starved = self.core.session.as_ref().is_some_and(|session| {
+            !session.decoder_eos
+                && session.scheduler.queued() == 0
+                && session.pending_frame.is_none()
+                && self.core.position_at(now)
+                    >= session.buffered_until.unwrap_or(session.frozen_position)
+        }) && (outcome.would_block || outcome.frames_queued == 0);
+        if starved {
+            self.core.enter_buffering(BufferReason::Stall, now);
+            return Ok(PlayingPump::Buffering(self.transition(), outcome));
+        }
+        Ok(PlayingPump::Playing(self, outcome))
+    }
+
+    /// Freeze the playhead. Queued frames and buffer are kept.
+    pub fn pause(mut self, now: MonotonicInstant) -> Player<Paused, F, R> {
+        let position = self.core.position_at(now);
+        if let Some(session) = &mut self.core.session {
+            session.frozen_position = position;
+        }
+        self.core.state = StateKind::Paused;
+        self.transition()
+    }
+
+    /// Scheduler decision for this vsync, against the audio-master
+    /// clock. Dropped late frames are counted and evented here.
+    pub fn on_vsync(&mut self, now: MonotonicInstant) -> VsyncOutcome {
+        self.core.on_vsync(now)
+    }
+
+    /// Synchronous convenience: vsync, present through `presenter`,
+    /// close the feedback loop.
+    pub fn present_next(
+        &mut self,
+        now: MonotonicInstant,
+        presenter: &mut impl Presenter,
+    ) -> PresentNextOutcome {
+        match self.core.on_vsync(now) {
+            VsyncOutcome::Present(ticket) => {
+                let feedback = presenter.present(ticket.frame(), ticket.request());
+                match self.core.complete_present(ticket, feedback, now) {
+                    Ok(completion) => PresentNextOutcome::Completed(completion),
+                    Err((ticket, _)) => PresentNextOutcome::InvalidFeedback { ticket },
+                }
+            }
+            VsyncOutcome::Hold { until } => PresentNextOutcome::Hold { until },
+            VsyncOutcome::Idle { buffered } => PresentNextOutcome::Idle { buffered },
+        }
+    }
+
+    /// Feed an audio-render observation to the master clock.
+    pub fn observe_audio(
+        &mut self,
+        now: MonotonicInstant,
+        observed_pts: Timestamp,
+    ) -> Option<SyncReport> {
+        self.core.observe_audio(now, observed_pts)
+    }
+}
+
+impl<F: DecoderFactory, R: SourceRangeReader> Player<Paused, F, R> {
+    /// Keep filling the buffer while paused.
+    pub fn pump(
+        mut self,
+        now: MonotonicInstant,
+    ) -> Result<(Self, PumpOutcome), (Self, PlayerError)> {
+        match self.core.pump(now) {
+            Ok(outcome) => Ok((self, outcome)),
+            Err(err) => Err((self, err)),
+        }
+    }
+
+    /// Resume: playing immediately when enough is buffered,
+    /// buffering (resume threshold, not a stall) otherwise.
+    pub fn play(mut self, now: MonotonicInstant) -> PlayTransition<F, R> {
+        if self.core.buffer_satisfied(now) {
+            self.core.enter_playing(now);
+            PlayTransition::Playing(self.transition())
+        } else {
+            self.core.enter_buffering(BufferReason::Resume, now);
+            PlayTransition::Buffering(self.transition())
+        }
+    }
+}
+
+impl<F: DecoderFactory, R: SourceRangeReader> Player<Seeking, F, R> {
+    /// Demux/decode preroll; once the first frame at or after the
+    /// target is queued, move to buffering for the seek threshold.
+    pub fn pump(mut self, now: MonotonicInstant) -> Result<SeekingPump<F, R>, (Self, PlayerError)> {
+        let outcome = match self.core.pump(now) {
+            Ok(outcome) => outcome,
+            Err(err) => return Err((self, err)),
+        };
+        if self.core.stream_ended(now) {
+            self.core.finish_ended();
+            return Ok(SeekingPump::Ended(
+                Player {
+                    core: Box::new((*self.core).into_core()),
+                    _state: PhantomData,
+                },
+                outcome,
+            ));
+        }
+        let first_frame = self
+            .core
+            .session
+            .as_ref()
+            .is_some_and(|s| s.seek_first_frame);
+        if first_frame {
+            self.core.enter_buffering(BufferReason::Seek, now);
+            Ok(SeekingPump::Buffering(self.transition(), outcome))
+        } else {
+            Ok(SeekingPump::Seeking(self, outcome))
+        }
+    }
+}
+
+enum AnyInner<F: DecoderFactory, R: SourceRangeReader> {
+    Idle(Player<Idle, F, NoReader>),
+    Buffering(Player<Buffering, F, R>),
+    Playing(Player<Playing, F, R>),
+    Paused(Player<Paused, F, R>),
+    Seeking(Player<Seeking, F, R>),
+}
+
+/// Dynamic facade over the typestate player, for hosts that hold one
+/// player value across transitions. `pump` drives through
+/// intermediate states (seeking -> buffering -> playing) in one call,
+/// bounded; every other method is a direct delegation. Illegal
+/// transitions return [`PlayerError::WrongState`] instead of not
+/// compiling.
+pub struct AnyPlayer<F: DecoderFactory, R: SourceRangeReader> {
+    inner: Option<AnyInner<F, R>>,
+}
+
+impl<F: DecoderFactory, R: SourceRangeReader> AnyPlayer<F, R> {
+    /// A new idle player. Validates the configuration.
+    pub fn new(config: PlayerConfig, factory: F) -> Result<Self, PlayerError> {
+        Ok(Self {
+            inner: Some(AnyInner::Idle(Player::new(config, factory)?)),
+        })
+    }
+
+    /// Current state.
+    pub fn state(&self) -> StateKind {
+        match &self.inner {
+            Some(AnyInner::Idle(_)) => StateKind::Idle,
+            Some(AnyInner::Buffering(_)) => StateKind::Buffering,
+            Some(AnyInner::Playing(_)) => StateKind::Playing,
+            Some(AnyInner::Paused(_)) => StateKind::Paused,
+            Some(AnyInner::Seeking(_)) => StateKind::Seeking,
+            None => StateKind::Idle,
+        }
+    }
+
+    /// Current playback generation.
+    pub fn generation(&self) -> Generation {
+        macro_rules! get {
+            ($player:expr) => {
+                $player.generation()
+            };
+        }
+        match &self.inner {
+            Some(AnyInner::Idle(p)) => get!(p),
+            Some(AnyInner::Buffering(p)) => get!(p),
+            Some(AnyInner::Playing(p)) => get!(p),
+            Some(AnyInner::Paused(p)) => get!(p),
+            Some(AnyInner::Seeking(p)) => get!(p),
+            None => Generation::ZERO,
+        }
+    }
+
+    /// Metrics snapshot as of `now`.
+    pub fn metrics(&self, now: MonotonicInstant) -> Metrics {
+        match &self.inner {
+            Some(AnyInner::Idle(p)) => p.metrics(now),
+            Some(AnyInner::Buffering(p)) => p.metrics(now),
+            Some(AnyInner::Playing(p)) => p.metrics(now),
+            Some(AnyInner::Paused(p)) => p.metrics(now),
+            Some(AnyInner::Seeking(p)) => p.metrics(now),
+            None => Metrics::default(),
+        }
+    }
+
+    /// Drain queued events in order.
+    pub fn take_events(&mut self) -> Vec<PlayerEvent> {
+        match &mut self.inner {
+            Some(AnyInner::Idle(p)) => p.take_events(),
+            Some(AnyInner::Buffering(p)) => p.take_events(),
+            Some(AnyInner::Playing(p)) => p.take_events(),
+            Some(AnyInner::Paused(p)) => p.take_events(),
+            Some(AnyInner::Seeking(p)) => p.take_events(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Container/track info, once open.
+    pub fn media(&self) -> Option<&MediaInfo> {
+        match &self.inner {
+            Some(AnyInner::Idle(p)) => p.media(),
+            Some(AnyInner::Buffering(p)) => p.media(),
+            Some(AnyInner::Playing(p)) => p.media(),
+            Some(AnyInner::Paused(p)) => p.media(),
+            Some(AnyInner::Seeking(p)) => p.media(),
+            None => None,
+        }
+    }
+
+    /// Selected subtitle track, if any.
+    pub fn selected_subtitle(&self) -> Option<u64> {
+        match &self.inner {
+            Some(AnyInner::Idle(p)) => p.selected_subtitle(),
+            Some(AnyInner::Buffering(p)) => p.selected_subtitle(),
+            Some(AnyInner::Playing(p)) => p.selected_subtitle(),
+            Some(AnyInner::Paused(p)) => p.selected_subtitle(),
+            Some(AnyInner::Seeking(p)) => p.selected_subtitle(),
+            None => None,
+        }
+    }
+
+    /// Playhead position as of `now`.
+    pub fn position_at(&self, now: MonotonicInstant) -> Timestamp {
+        match &self.inner {
+            Some(AnyInner::Idle(p)) => p.position_at(now),
+            Some(AnyInner::Buffering(p)) => p.position_at(now),
+            Some(AnyInner::Playing(p)) => p.position_at(now),
+            Some(AnyInner::Paused(p)) => p.position_at(now),
+            Some(AnyInner::Seeking(p)) => p.position_at(now),
+            None => Timestamp::ZERO,
+        }
+    }
+
+    /// Media buffered ahead of the playhead as of `now`.
+    pub fn buffered_at(&self, now: MonotonicInstant) -> TimeDelta {
+        match &self.inner {
+            Some(AnyInner::Idle(p)) => p.buffered_at(now),
+            Some(AnyInner::Buffering(p)) => p.buffered_at(now),
+            Some(AnyInner::Playing(p)) => p.buffered_at(now),
+            Some(AnyInner::Paused(p)) => p.buffered_at(now),
+            Some(AnyInner::Seeking(p)) => p.buffered_at(now),
+            None => TimeDelta::ZERO,
+        }
+    }
+
+    /// Subtitle cue on screen as of `now`, if any.
+    pub fn active_cue(&self, now: MonotonicInstant) -> Option<SubtitleCue> {
+        match &self.inner {
+            Some(AnyInner::Idle(p)) => p.active_cue(now),
+            Some(AnyInner::Buffering(p)) => p.active_cue(now),
+            Some(AnyInner::Playing(p)) => p.active_cue(now),
+            Some(AnyInner::Paused(p)) => p.active_cue(now),
+            Some(AnyInner::Seeking(p)) => p.active_cue(now),
+            None => None,
+        }
+    }
+
+    /// Open a stream. Only valid from idle.
+    pub fn open(&mut self, reader: R, now: MonotonicInstant) -> Result<(), PlayerError> {
+        match self.inner.take() {
+            Some(AnyInner::Idle(player)) => match player.open(reader, now) {
+                Ok(player) => {
+                    self.inner = Some(AnyInner::Buffering(player));
+                    Ok(())
+                }
+                Err((player, err)) => {
+                    self.inner = Some(AnyInner::Idle(player));
+                    Err(err)
+                }
+            },
+            other => {
+                let state = self.state_name_of(&other);
+                self.inner = other;
+                Err(PlayerError::WrongState {
+                    operation: "open",
+                    state,
+                })
+            }
+        }
+    }
+
+    /// Pump, driving through seeking -> buffering -> playing in one
+    /// call (bounded to a few transitions).
+    pub fn pump(&mut self, now: MonotonicInstant) -> Result<PumpOutcome, PlayerError> {
+        let mut last_outcome = PumpOutcome::default();
+        for _ in 0..4 {
+            match self.inner.take() {
+                Some(AnyInner::Idle(player)) => {
+                    self.inner = Some(AnyInner::Idle(player));
+                    return Ok(last_outcome);
+                }
+                Some(AnyInner::Buffering(player)) => match player.pump(now) {
+                    Ok(BufferingPump::Buffering(player, outcome)) => {
+                        self.inner = Some(AnyInner::Buffering(player));
+                        if outcome.recovered_from_hw {
+                            last_outcome = outcome;
+                            continue;
+                        }
+                        return Ok(outcome);
+                    }
+                    Ok(BufferingPump::Playing(player, outcome)) => {
+                        self.inner = Some(AnyInner::Playing(player));
+                        return Ok(outcome);
+                    }
+                    Ok(BufferingPump::Ended(player, outcome)) => {
+                        self.inner = Some(AnyInner::Idle(player));
+                        return Ok(outcome);
+                    }
+                    Err((player, err)) => {
+                        self.inner = Some(AnyInner::Buffering(player));
+                        return Err(err);
+                    }
+                },
+                Some(AnyInner::Seeking(player)) => match player.pump(now) {
+                    Ok(SeekingPump::Seeking(player, outcome)) => {
+                        self.inner = Some(AnyInner::Seeking(player));
+                        return Ok(outcome);
+                    }
+                    Ok(SeekingPump::Buffering(player, outcome)) => {
+                        self.inner = Some(AnyInner::Buffering(player));
+                        last_outcome = outcome;
+                        continue;
+                    }
+                    Ok(SeekingPump::Ended(player, outcome)) => {
+                        self.inner = Some(AnyInner::Idle(player));
+                        return Ok(outcome);
+                    }
+                    Err((player, err)) => {
+                        self.inner = Some(AnyInner::Seeking(player));
+                        return Err(err);
+                    }
+                },
+                Some(AnyInner::Playing(player)) => match player.pump(now) {
+                    Ok(PlayingPump::Playing(player, outcome)) => {
+                        self.inner = Some(AnyInner::Playing(player));
+                        return Ok(outcome);
+                    }
+                    Ok(PlayingPump::Buffering(player, outcome)) => {
+                        self.inner = Some(AnyInner::Buffering(player));
+                        if outcome.recovered_from_hw {
+                            last_outcome = outcome;
+                            continue;
+                        }
+                        return Ok(outcome);
+                    }
+                    Ok(PlayingPump::Ended(player, outcome)) => {
+                        self.inner = Some(AnyInner::Idle(player));
+                        return Ok(outcome);
+                    }
+                    Err((player, err)) => {
+                        self.inner = Some(AnyInner::Playing(player));
+                        return Err(err);
+                    }
+                },
+                Some(AnyInner::Paused(player)) => match player.pump(now) {
+                    Ok((player, outcome)) => {
+                        self.inner = Some(AnyInner::Paused(player));
+                        return Ok(outcome);
+                    }
+                    Err((player, err)) => {
+                        self.inner = Some(AnyInner::Paused(player));
+                        return Err(err);
+                    }
+                },
+                None => return Ok(last_outcome),
+            }
+        }
+        Ok(last_outcome)
+    }
+
+    /// Pause. Only valid while playing.
+    pub fn pause(&mut self, now: MonotonicInstant) -> Result<(), PlayerError> {
+        match self.inner.take() {
+            Some(AnyInner::Playing(player)) => {
+                self.inner = Some(AnyInner::Paused(player.pause(now)));
+                Ok(())
+            }
+            other => {
+                let state = self.state_name_of(&other);
+                self.inner = other;
+                Err(PlayerError::WrongState {
+                    operation: "pause",
+                    state,
+                })
+            }
+        }
+    }
+
+    /// Resume from pause (playing or buffering, by buffer level).
+    pub fn play(&mut self, now: MonotonicInstant) -> Result<(), PlayerError> {
+        match self.inner.take() {
+            Some(AnyInner::Paused(player)) => {
+                self.inner = Some(match player.play(now) {
+                    PlayTransition::Playing(player) => AnyInner::Playing(player),
+                    PlayTransition::Buffering(player) => AnyInner::Buffering(player),
+                });
+                Ok(())
+            }
+            other => {
+                let state = self.state_name_of(&other);
+                self.inner = other;
+                Err(PlayerError::WrongState {
+                    operation: "play",
+                    state,
+                })
+            }
+        }
+    }
+
+    /// Seek under a new generation.
+    pub fn seek(&mut self, target: Timestamp, now: MonotonicInstant) -> Result<(), PlayerError> {
+        macro_rules! seek {
+            ($player:expr, $variant:ident) => {
+                match $player.seek(target, now) {
+                    Ok(player) => {
+                        self.inner = Some(AnyInner::Seeking(player));
+                        Ok(())
+                    }
+                    Err((player, err)) => {
+                        self.inner = Some(AnyInner::$variant(player));
+                        Err(err)
+                    }
+                }
+            };
+        }
+        match self.inner.take() {
+            Some(AnyInner::Buffering(player)) => seek!(player, Buffering),
+            Some(AnyInner::Playing(player)) => seek!(player, Playing),
+            Some(AnyInner::Paused(player)) => seek!(player, Paused),
+            Some(AnyInner::Seeking(player)) => seek!(player, Seeking),
+            other => {
+                let state = self.state_name_of(&other);
+                self.inner = other;
+                Err(PlayerError::WrongState {
+                    operation: "seek",
+                    state,
+                })
+            }
+        }
+    }
+
+    /// Stop and return to idle from any state.
+    pub fn stop(&mut self) {
+        self.inner = Some(AnyInner::Idle(match self.inner.take() {
+            Some(AnyInner::Idle(player)) => player.stop(),
+            Some(AnyInner::Buffering(player)) => player.stop(),
+            Some(AnyInner::Playing(player)) => player.stop(),
+            Some(AnyInner::Paused(player)) => player.stop(),
+            Some(AnyInner::Seeking(player)) => player.stop(),
+            None => return,
+        }));
+    }
+
+    /// Select a subtitle track (`None` = off).
+    pub fn select_subtitle(&mut self, track: Option<u64>) -> Result<(), PlayerError> {
+        match &mut self.inner {
+            Some(AnyInner::Buffering(p)) => p.select_subtitle(track),
+            Some(AnyInner::Playing(p)) => p.select_subtitle(track),
+            Some(AnyInner::Paused(p)) => p.select_subtitle(track),
+            Some(AnyInner::Seeking(p)) => p.select_subtitle(track),
+            _ => Err(PlayerError::WrongState {
+                operation: "select subtitles",
+                state: self.state().name(),
+            }),
+        }
+    }
+
+    /// Vsync decision; `Idle` outcome unless playing.
+    pub fn on_vsync(&mut self, now: MonotonicInstant) -> VsyncOutcome {
+        match &mut self.inner {
+            Some(AnyInner::Playing(player)) => player.on_vsync(now),
+            _ => VsyncOutcome::Idle {
+                buffered: self.buffered_at(now),
+            },
+        }
+    }
+
+    /// Synchronous present through `presenter`; idle unless playing.
+    pub fn present_next(
+        &mut self,
+        now: MonotonicInstant,
+        presenter: &mut impl Presenter,
+    ) -> PresentNextOutcome {
+        match &mut self.inner {
+            Some(AnyInner::Playing(player)) => player.present_next(now, presenter),
+            _ => PresentNextOutcome::Idle {
+                buffered: self.buffered_at(now),
+            },
+        }
+    }
+
+    /// Close the present loop for a ticket.
+    pub fn complete_present(
+        &mut self,
+        ticket: PresentTicket,
+        feedback: PresentFeedback,
+        now: MonotonicInstant,
+    ) -> Result<PresentCompletion, (PresentTicket, PlayerError)> {
+        match &mut self.inner {
+            Some(AnyInner::Idle(p)) => p.complete_present(ticket, feedback, now),
+            Some(AnyInner::Buffering(p)) => p.complete_present(ticket, feedback, now),
+            Some(AnyInner::Playing(p)) => p.complete_present(ticket, feedback, now),
+            Some(AnyInner::Paused(p)) => p.complete_present(ticket, feedback, now),
+            Some(AnyInner::Seeking(p)) => p.complete_present(ticket, feedback, now),
+            None => Err((
+                ticket,
+                PlayerError::WrongState {
+                    operation: "complete present",
+                    state: "idle",
+                },
+            )),
+        }
+    }
+
+    /// Feed an audio-render observation to the master clock.
+    pub fn observe_audio(
+        &mut self,
+        now: MonotonicInstant,
+        observed_pts: Timestamp,
+    ) -> Option<SyncReport> {
+        match &mut self.inner {
+            Some(AnyInner::Playing(player)) => player.observe_audio(now, observed_pts),
+            _ => None,
+        }
+    }
+
+    fn state_name_of(&self, inner: &Option<AnyInner<F, R>>) -> &'static str {
+        match inner {
+            Some(AnyInner::Idle(_)) => "idle",
+            Some(AnyInner::Buffering(_)) => "buffering",
+            Some(AnyInner::Playing(_)) => "playing",
+            Some(AnyInner::Paused(_)) => "paused",
+            Some(AnyInner::Seeking(_)) => "seeking",
+            None => "idle",
+        }
+    }
+}

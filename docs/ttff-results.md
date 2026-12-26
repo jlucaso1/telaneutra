@@ -1,7 +1,7 @@
 # TTFF benchmark: resultados (rqbit vs libtorrent vs sequencial)
 
 Execução de 2026-12-26 sobre `docs/ttff-benchmark.md`. Harness em
-`crates/vein-torrent/examples/ttff_bench.rs` +
+`crates/telaneutra-torrent/examples/ttff_bench.rs` +
 `ttff_libtorrent.cpp`. Números reais de swarm local legal; nada de
 swarm público. Limitações declaradas no fim — ler antes de decidir.
 
@@ -38,15 +38,15 @@ swarm público. Limitações declaradas no fim — ler antes de decidir.
 ## Custo de dependência / binário (pedido explícito)
 
 - **Zero dependências novas.** O harness é um `[[example]]` de
-  `vein-torrent` com `required-features = ["librqbit"]`, reusando
+  `telaneutra-torrent` com `required-features = ["librqbit"]`, reusando
   só o que a crate já tinha opcional: `librqbit 9.1`
   (`default-features = false`, feature `rust-tls`) e `tokio`.
   `Cargo.toml` do workspace e das outras crates intocados;
-  `vein-ui` nem depende de `vein-torrent` ainda.
-- App (`veinstream`, release, Forge): **4.859.896 B** com o
+  `telaneutra-ui` nem depende de `telaneutra-torrent` ainda.
+- App (`telaneutra`, release, Forge): **4.859.896 B** com o
   harness presente na árvore — ele não entra no binário do app
   (example só compila sob demanda) e
-  `forge test -p vein-torrent --no-default-features` passa sem
+  `forge test -p telaneutra-torrent --no-default-features` passa sem
   compilar o harness nem a stack de rede.
 - Harness Rust debug: 100.933.848 B em disco (debuginfo;
   `.text` 25.759.998 B). Cliente libtorrent: 50.864 B +
@@ -55,7 +55,7 @@ swarm público. Limitações declaradas no fim — ler antes de decidir.
 - Compilação: Forge. Primeira build debug do example neste
   worktree: 8m58s sob contenção forte da VM (load >10, outras
   frentes; 196 units do store, 877,6 s de rustc pulados).
-  Incremental do example: ~5–27 s. `vein-ui --release`: 1m42s
+  Incremental do example: ~5–27 s. `telaneutra-ui --release`: 1m42s
   (39 units do store). g++ do cliente libtorrent: ~6–32 s.
 
 ## Método
@@ -189,7 +189,7 @@ Leitura:
    tokio (`A Tokio 1.x context was found, but it is being
    shutdown`) depois de entregar o resultado — drop do runtime
    do adapter merece olhar, fora do escopo deste bench.
-6. `Cargo.lock` da main está defasado (`vein-player` ausente);
+6. `Cargo.lock` da main está defasado (`telaneutra-player` ausente);
    qualquer build o reescreve. Não incluído neste trabalho.
 
 ## Limitações / o que não foi provado
@@ -224,10 +224,10 @@ for d in *.deb; do dpkg-deb -x "$d" root; done
 
 export PATH="$HOME/.forge/bin:$HOME/.cargo/bin:$PATH"
 export FORGE_ALLOW_UNTRUSTED_BACKEND=1
-forge build -p vein-torrent --example ttff_bench
-./target/debug/examples/ttff_bench bench --out /tmp/vein-ttff \
+forge build -p telaneutra-torrent --example ttff_bench
+./target/debug/examples/ttff_bench bench --out /tmp/telaneutra-ttff \
   --reps-loopback 5 --reps-shaped 8 --lt-prefix /tmp/lt/root
-# saída: tabela p50/p95 + /tmp/vein-ttff/results.jsonl (1 linha/run)
+# saída: tabela p50/p95 + /tmp/telaneutra-ttff/results.jsonl (1 linha/run)
 ```
 
 Sem `--lt-prefix`, roda só `rqbit`/`seq` e declara os braços

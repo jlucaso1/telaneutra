@@ -1,27 +1,27 @@
 [workspace]
 resolver = "2"
 members = [
-  "crates/vein-core",
-  "crates/vein-addon",
-  "crates/vein-source",
-  "crates/vein-video",
-  "crates/vein-ui",
-  "crates/vein-account",
-  "crates/vein-decode",
-  "crates/vein-torrent",
-  "crates/vein-player",
-  "crates/vein-audio",
+  "crates/telaneutra-core",
+  "crates/telaneutra-addon",
+  "crates/telaneutra-source",
+  "crates/telaneutra-video",
+  "crates/telaneutra-ui",
+  "crates/telaneutra-account",
+  "crates/telaneutra-decode",
+  "crates/telaneutra-torrent",
+  "crates/telaneutra-player",
+  "crates/telaneutra-audio",
 ]
 
 [workspace.package]
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/jlucaso1/veinstream"
+repository = "https://github.com/jlucaso1/telaneutra"
 
 [workspace.dependencies]
 # Only what the shell uses: window/input, textured layers for video
 # frames, bitmap text, redraw wake. The `app` preset also pulled
-# mesh3d/paint/vector and soft-present, none of which vein-ui calls.
+# mesh3d/paint/vector and soft-present, none of which telaneutra-ui calls.
 risco = { git = "https://github.com/jlucaso1/risco", rev = "094f58aea8f4effb6571d1b26ad133e66ce39944", default-features = false, features = ["window", "input", "textures", "text", "wake"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
@@ -37,7 +37,7 @@ libloading = { version = "0.8", default-features = false }
 [profile.release]
 panic = "abort"
 strip = true
-# Measured on the veinstream binary: opt-level "s" is ~20% smaller
+# Measured on the telaneutra binary: opt-level "s" is ~20% smaller
 # than the default 3 and compiles faster; LTO (thin or fat) bought
 # <1% for a much slower link, so it stays off. The shell is rects,
 # bitmap text, JSON and TLS; decode is external FFmpeg. Revisit if a

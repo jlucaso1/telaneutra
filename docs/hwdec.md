@@ -1,8 +1,8 @@
-# Hardware decode in vein-decode
+# Hardware decode in telaneutra-decode
 
-VAAPI and Vulkan Video decode is wired for real in `crates/vein-decode`,
+VAAPI and Vulkan Video decode is wired for real in `crates/telaneutra-decode`,
 still with no link-time FFmpeg, no headers, and no new dependency
-(`libloading` remains the only one besides vein-video). The GPL/nonfree
+(`libloading` remains the only one besides telaneutra-video). The GPL/nonfree
 refusal is unchanged and applies before any decoder, hw or software,
 opens.
 
@@ -24,10 +24,10 @@ opens.
    bit-depth hint from the offered CPU formats (`yuv420p10le` ⇒
    10-bit).
 5. Surface frames download explicitly via
-   `av_hwframe_transfer_data` to NV12/P010 CPU frames in vein-video
-   layout, marked `DecodedFrame::hw_accel = Some(..)`. vein-video
+   `av_hwframe_transfer_data` to NV12/P010 CPU frames in telaneutra-video
+   layout, marked `DecodedFrame::hw_accel = Some(..)`. telaneutra-video
    has no GPU-surface lease type, so there is no zero-copy path;
-   adding one is a vein-video/presenter contract change, not a
+   adding one is a telaneutra-video/presenter contract change, not a
    decode change. A native download in an unmappable format, or an
    8-bit result for a 10-bit stream, retries once with the
    depth-appropriate format preset; failure is `HwDownloadFailed`,
@@ -110,7 +110,7 @@ get_format()", which is why the choice logic is pure and unit-tested.
   (e.g. 10-bit H.264 on VAAPI) hitting `FormatNotOffered` in the
   wild.
 
-Known follow-up outside this crate's scope: vein-player still
+Known follow-up outside this crate's scope: telaneutra-player still
 reports `DecodeBackend::Software { fallback_from }` at open; with
 hw active that now understates the backend. It should consume
 `hw_active()`/`hw_stats()` (and a hw backend variant) in its own

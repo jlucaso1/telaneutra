@@ -1,0 +1,12 @@
+[package]
+name = "telaneutra-audio"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Audio decode (dynamic LGPL FFmpeg), resample, ring buffer, ALSA/PipeWire/WASAPI output and master-clock feed"
+
+
+[dependencies]
+libloading = { workspace = true }
+telaneutra-video = { path = "../telaneutra-video" }
