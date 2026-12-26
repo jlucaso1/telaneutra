@@ -2834,6 +2834,7 @@ dependencies = [
  "telaneutra-player",
  "telaneutra-source",
  "telaneutra-torrent",
+ "telaneutra-ui",
  "telaneutra-video",
 ]
 

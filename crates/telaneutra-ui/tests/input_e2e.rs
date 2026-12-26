@@ -194,7 +194,7 @@ fn secondary_click_is_back() {
 #[test]
 fn clicking_a_stream_card_on_the_detail_page_opens_playback() {
     let mut app = App::streams_preview(
-        "Dune: Part Two (2024)",
+        "Example Movie (2024)",
         telaneutra_ui::playback::preview_choices(),
         Some(telaneutra_ui::playback::preview_detail()),
     );

@@ -1,7 +1,7 @@
-//! Stream metadata parsed from addon text (Torrentio/Stremio shape).
+//! Stream metadata parsed from addon text (common addon shape).
 //!
 //! Addons encode everything a stream list needs as free text:
-//! `name` is `"Torrentio\n1080p"`, `title`/`description` carry the
+//! `name` is `"Provider\n1080p"`, `title`/`description` carry the
 //! release name plus a line like `"👤 1.240 💾 8.4 GB ⚙️ YTS"`, and
 //! `behaviorHints` may add `filename`/`videoSize`. This module turns
 //! that into typed fields once, on the worker thread, with a single
@@ -151,7 +151,7 @@ pub fn parse(input: &MetaInput<'_>) -> StreamMeta {
         ..StreamMeta::default()
     };
     // Provider is the first name line when a second line carries the
-    // quality (Torrentio shape); a one-line name is the provider too
+    // quality (provider shape); a one-line name is the provider too
     // unless it is only a quality token.
     if let Some(name) = input.name {
         let first = name.lines().next().unwrap_or("").trim();
@@ -484,7 +484,7 @@ fn set_audio(meta: &mut StreamMeta, label: &str) {
     }
 }
 
-/// The Torrentio meta line and its textual cousins:
+/// The provider meta line and its textual cousins:
 /// `👤 1.240 💾 8.4 GB ⚙️ YTS`, `Seeders: 123`, `Size: 700 MB`.
 fn scan_seeders_size_source(text: &str, meta: &mut StreamMeta) {
     if meta.seeders.is_none() {

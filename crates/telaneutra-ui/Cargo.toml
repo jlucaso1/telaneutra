@@ -17,6 +17,10 @@ path = "src/main.rs"
 # typed) for size/compile-time measurement and store-safe variants.
 default = ["torrent-engine"]
 torrent-engine = ["telaneutra-torrent/librqbit"]
+# Headless screenshot/E2E preview data (synthetic example streams).
+# Never in a shipped binary: no addon, provider or content is
+# hardcoded in production code.
+preview = []
 
 [dependencies]
 risco = { workspace = true }
@@ -40,6 +44,7 @@ telaneutra-torrent = { path = "../telaneutra-torrent", default-features = false 
 serde_json = { workspace = true }
 
 [dev-dependencies]
+telaneutra-ui = { path = ".", features = ["preview"] }
 # Headless E2E only: risco's CPU renderer draws the same textured
 # composition the shell presents, so frames can be pixel-checked
 # without a window/GPU. Dev-only; the shipped binary does not carry

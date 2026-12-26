@@ -197,35 +197,38 @@ pub fn sort_choices(choices: &mut [StreamChoice]) {
     choices.sort_by_key(|choice| std::cmp::Reverse(choice.meta.sort_key()));
 }
 
-/// Torrentio-shaped choices for the headless screenshot harness.
+/// Synthetic example choices for the headless screenshot harness.
+/// Feature-gated out of shipped binaries: production code carries
+/// no addon, provider or content data.
+#[cfg(feature = "preview")]
 #[doc(hidden)]
 #[must_use]
 pub fn preview_choices() -> Vec<StreamChoice> {
     let raw = [
         (
-            "Torrentio\n1080p",
-            "Duna.Parte.Dois.2024.1080p.WEB-DL.DDP5.1.Atmos.H.264-FLUX.mkv",
-            "👤 1.240 💾 8.4 GB ⚙️ Torrentio",
+            "Example Addon\n1080p",
+            "Example.Movie.2024.1080p.WEB-DL.DDP5.1.Atmos.H.264-GROUP.mkv",
+            "👤 1.240 💾 8.4 GB ⚙️ Example Addon",
         ),
         (
-            "Torrentio\n4K HDR",
-            "Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR10+.HEVC.DTS-HD.MA.5.1.mkv",
-            "👤 386 💾 24.7 GB ⚙️ Torrentio",
+            "Example Addon\n4K HDR",
+            "Example.Movie.2024.2160p.WEB-DL.DV.HDR10+.HEVC.DTS-HD.MA.5.1.mkv",
+            "👤 386 💾 24.7 GB ⚙️ Example Addon",
         ),
         (
-            "Torrentio\n720p",
-            "Duna.Parte.Dois.2024.720p.WEBRip.x264.Dublado.AAC.mkv",
-            "👤 92 💾 1.9 GB ⚙️ Torrentio",
+            "Example Addon\n720p",
+            "Example.Movie.2024.720p.WEBRip.x264.Dublado.AAC.mkv",
+            "👤 92 💾 1.9 GB ⚙️ Example Addon",
         ),
         (
-            "Brazilian Dub\n1080p",
-            "Duna 2 (2024) 1080p Dual Audio PT-BR EN Legendado.mkv",
-            "👤 517 💾 6.1 GB ⚙️ Brazilian Dub",
+            "Example Dub\n1080p",
+            "Example Movie (2024) 1080p Dual Audio PT-BR EN Legendado.mkv",
+            "👤 517 💾 6.1 GB ⚙️ Example Dub",
         ),
         (
-            "Torrentio\n480p",
-            "Dune.Part.Two.2024.480p.HDRip.XviD.AC3.mkv",
-            "👤 41 💾 820 MB ⚙️ Torrentio",
+            "Example Addon\n480p",
+            "Example.Movie.2024.480p.HDRip.XviD.AC3.mkv",
+            "👤 41 💾 820 MB ⚙️ Example Addon",
         ),
     ];
     raw.into_iter()
@@ -245,17 +248,18 @@ pub fn preview_choices() -> Vec<StreamChoice> {
                     ..Default::default()
                 },
             };
-            choice_from_addon_stream(&stream, "Torrentio").expect("preview stream is playable")
+            choice_from_addon_stream(&stream, "Example Addon").expect("preview stream is playable")
         })
         .collect()
 }
 
-/// Detail header for the headless screenshot harness.
+/// Synthetic detail header for the headless screenshot harness.
+#[cfg(feature = "preview")]
 #[doc(hidden)]
 #[must_use]
 pub fn preview_detail() -> crate::app::WorkDetail {
     crate::app::WorkDetail {
-        title: "Dune: Part Two".to_owned(),
+        title: "Example Movie".to_owned(),
         release_info: Some("2024".to_owned()),
         runtime: Some("2h 46min".to_owned()),
         rating: Some(8.6),
@@ -265,14 +269,14 @@ pub fn preview_detail() -> crate::app::WorkDetail {
             "Drama".to_owned(),
         ],
         cast: vec![
-            "Timothee Chalamet".to_owned(),
-            "Zendaya".to_owned(),
-            "Rebecca Ferguson".to_owned(),
-            "Austin Butler".to_owned(),
+            "Example Actor".to_owned(),
+            "Example Actress".to_owned(),
+            "Example Supporting Actor".to_owned(),
+            "Example Supporting Actress".to_owned(),
         ],
-        director: vec!["Denis Villeneuve".to_owned()],
+        director: vec!["Example Director".to_owned()],
         summary: Some(
-            "Paul Atreides unites with Chani and the Fremen on a journey of revenge              against the conspirators who destroyed his family, torn between              the love of his life and the fate of the known universe."
+            "An example summary for the headless screenshot harness, long enough to wrap over several lines in the detail header."
                 .to_owned(),
         ),
         background: None,

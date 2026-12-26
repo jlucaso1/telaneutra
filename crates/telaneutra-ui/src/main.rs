@@ -34,19 +34,44 @@ const TEXT: Color = [220, 232, 245, 255];
 const MUTED: Color = [140, 156, 178, 255];
 const FIELD: Color = [16, 22, 36, 255];
 
-fn config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join("telaneutra");
+/// On-disk layout: one typed table for every path the shell
+/// touches, resolved from the environment at startup. Nothing
+/// else in the shell names a file or directory.
+struct AppPaths {
+    auth: PathBuf,
+    preferences: PathBuf,
+    cache: PathBuf,
+}
+
+impl AppPaths {
+    const APP_DIR: &str = "telaneutra";
+    const AUTH_FILE: &str = "auth.json";
+    const PREFERENCES_FILE: &str = "preferences.json";
+    const CACHE_DIR: &str = "cache";
+
+    fn resolve() -> AppPaths {
+        let dir = Self::config_dir();
+        AppPaths {
+            auth: dir.join(Self::AUTH_FILE),
+            preferences: dir.join(Self::PREFERENCES_FILE),
+            cache: dir.join(Self::CACHE_DIR),
+        }
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".config").join("telaneutra");
+
+    fn config_dir() -> PathBuf {
+        if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(dir).join(Self::APP_DIR);
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home).join(".config").join(Self::APP_DIR);
+        }
+        PathBuf::from(format!(".{}", Self::APP_DIR))
     }
-    PathBuf::from(".telaneutra")
 }
 
 fn main() -> DrawResult {
     let font = BitmapFont::new(&glyphs::GLYPHS, Some('?'))?;
-    let dir = config_dir();
+    let paths = AppPaths::resolve();
     let mut app = App::new();
 
     with_window::<2, _>(c"telaneutra", [1280, 720], |window, renderer| {
@@ -54,8 +79,8 @@ fn main() -> DrawResult {
         let wake = window.redraw_handle()?;
         let (commands, events) = telaneutra_ui::worker::spawn(
             WorkerConfig {
-                auth_path: dir.join("auth.json"),
-                preferences_path: dir.join("preferences.json"),
+                auth_path: paths.auth.clone(),
+                preferences_path: paths.preferences.clone(),
             },
             move || {
                 let _ = wake.request_redraw();
@@ -64,7 +89,7 @@ fn main() -> DrawResult {
         let wake = window.redraw_handle()?;
         let (playback_commands, playback_events) = telaneutra_ui::playback::spawn(
             PlaybackConfig {
-                cache_dir: dir.join("cache"),
+                cache_dir: paths.cache.clone(),
                 // Preferences load after spawn; the cache cap from
                 // settings is not wired into the engine yet.
                 max_cache_bytes: None,
@@ -1734,7 +1759,7 @@ mod tests {
         };
         let font = BitmapFont::new(&glyphs::GLYPHS, Some('?')).unwrap();
         let app = App::streams_preview(
-            "Dune: Part Two (2024)",
+            "Example Movie (2024)",
             telaneutra_ui::playback::preview_choices(),
             Some(telaneutra_ui::playback::preview_detail()),
         );

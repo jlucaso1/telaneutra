@@ -972,6 +972,7 @@ impl App {
     /// Stream list with ready choices, for headless screenshot and
     /// layout proof without a worker or network. Not a user flow:
     /// confirming a row still routes through the normal commands.
+    #[cfg(feature = "preview")]
     #[doc(hidden)]
     #[must_use]
     pub fn streams_preview(
@@ -1143,7 +1144,7 @@ impl App {
         let mut rows = self.content_rows_raw();
         // One line per row, always: addon/account text carries
         // newlines and emoji, and a second drawn line overlaps the
-        // detail line below it (the Torrentio listing bug). Fields
+        // detail line below it (the addon listing bug). Fields
         // keep their typed text verbatim.
         for row in &mut rows {
             if !matches!(

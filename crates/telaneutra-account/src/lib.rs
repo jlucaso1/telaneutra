@@ -42,8 +42,7 @@ pub mod transport;
 pub mod types;
 
 pub use client::{
-    API_URL, AccountClient, AuthOutcome, ClientConfig, LIBRARY_COLLECTION, LINK_API_URL, LinkCode,
-    LinkPoll,
+    AccountClient, AuthOutcome, ClientConfig, Endpoints, LIBRARY_COLLECTION, LinkCode, LinkPoll,
 };
 pub use error::{Error, Result};
 pub use session::{AccountSession, LoginOutcome, LogoutOutcome, SyncOutcome};

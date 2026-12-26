@@ -21,8 +21,28 @@ use crate::error::{Error, Result};
 use crate::transport::{Method, Request, Transport, UreqTransport};
 use crate::types::{AddonCollection, AuthKey, Descriptor, LibraryItem, Password, User};
 
-pub const API_URL: &str = "https://api.strem.io";
-pub const LINK_API_URL: &str = "https://link.stremio.com";
+/// Account service endpoints: one typed table, deliberately not
+/// user-configurable (see module docs: a configurable account
+/// endpoint would be a credential-harvesting feature). This is
+/// the only service address in the product; addons and content
+/// come exclusively from URLs the user provides or their account
+/// already holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Endpoints {
+    /// Account API base (`POST {api}/api/<method>`).
+    pub api: &'static str,
+    /// Link/QR login base.
+    pub link: &'static str,
+}
+
+impl Endpoints {
+    /// The Stremio account service, for login compatibility.
+    pub const STREMIO: Endpoints = Endpoints {
+        api: "https://api.strem.io",
+        link: "https://link.stremio.com",
+    };
+}
+
 pub const LIBRARY_COLLECTION: &str = "libraryItem";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,8 +143,8 @@ impl AccountClient {
         AccountClient {
             config,
             transport,
-            api_url: API_URL.to_owned(),
-            link_url: LINK_API_URL.to_owned(),
+            api_url: Endpoints::STREMIO.api.to_owned(),
+            link_url: Endpoints::STREMIO.link.to_owned(),
         }
     }
 
