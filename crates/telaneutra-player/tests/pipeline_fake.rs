@@ -449,7 +449,10 @@ fn ttff_present_feedback_and_subtitle_autoselect() {
     );
     assert_eq!(metrics.hw_fallbacks, 0);
     assert!(metrics.bytes_read > 0);
-    assert!(metrics.frame_bytes_copied > 0);
+    assert_eq!(
+        metrics.frame_bytes_copied, 0,
+        "decoder buffer adopted, not copied"
+    );
     assert!(metrics.audio_packets_skipped >= 1);
 
     // English cue is on screen; Portuguese cue was never demuxed.

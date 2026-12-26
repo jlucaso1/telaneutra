@@ -42,7 +42,10 @@ pub use caps::{CapabilityProvider, CapabilitySet, Codec, CodecConfig};
 pub use clock::AudioMasterClock;
 pub use color::{Cicp, ColorDescription, OutputColorState};
 pub use format::{Dimensions, FrameLayout, PixelFormat};
-pub use frame::{Acquired, FrameLease, Released, Submitted};
+pub use frame::{
+    Acquired, Fence, FenceId, FenceSignal, FrameLease, FramePool, FramePoolStats, Released,
+    Submitted,
+};
 pub use matroska::MatroskaDemuxer;
 pub use present::{PresentFeedback, PresentRequest};
 pub use reader::RangeReader;

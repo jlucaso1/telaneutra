@@ -215,6 +215,85 @@ Leitura:
   `suggest_mode`) pode mudar o braço. Decisão de engine
   definitiva exige essa rodada + swarm com RTT.
 
+## Rebench pós-diluição + zero-copy lease (2026-12-26)
+
+Depois das correções de diluição (background gated até a janela de
+deadline estar have; adapter stream-only `only_files = []` com no
+máximo dois anchors — crítico mais cedo + tail — e um stream
+keepalive estacionado no EOF para o torrent não parecer finished e
+desconectar seeders) e do lease zero-copy (fence-gated release,
+`FramePool::adopt`, reuso de buffer). Mesmo harness, build debug,
+mídia regenerada nos mesmos parâmetros (25,4 MB, peça 256 KiB;
+info-hash difere da rodada anterior). VM sob contenção maior que a
+rodada original (load 9–23, outras frentes): caudas são ordem de
+grandeza. Braços libtorrent não rerodados; `seq` rerodado como
+controle na primeira leva.
+
+### Moldado 7,5 Mbps — rqbit antes → depois (n=8)
+
+| métrica | antes p50/p95 | depois p50/p95 |
+|---|---|---|
+| metadata | 198/568 ms | 373/578 ms |
+| head | 392/903 ms | 761/1178 ms |
+| demux | 904/3928 ms | 1560/2897 ms |
+| TTFF | 3674/4180 ms | **2659/3726 ms** |
+| seek50+2s | 8391/8407 ms | 11181/15525 ms |
+| seek90+2s | 6150/6701 ms | 7280/10143 ms |
+| stall | 3725/5387 ms | **685/4496 ms** |
+| throughput | 7,4/7,6 Mbps | 7,5/7,6 Mbps |
+
+Controle `seq` na mesma leva (n=8, primeira rodada): TTFF p50
+~5,06 s, seek50+2s ~7,87 s, seek90+2s ~7,20 s, stall 0 — igual à
+rodada original, então o cenário não mudou; metadata/head do
+adapter piores são contenção de CPU do build debug, não rede
+(throughput segue no teto).
+
+Leitura honesta:
+
+- **TTFF −28% e stall p50 −82%**: a diluição que roubava banda da
+  janela crítica caiu; o adapter começa antes e trava muito menos.
+- **Seek piorou** (seek50 p50 +33%): a fila de pedidos já emitida
+  aos peers antes do seek drena na taxa moldada (468.750 B/s por
+  seeder) antes das peças do novo ponto, e a API pública do
+  librqbit não cancela pedidos em voo nem expõe deadline por peça.
+  O adapter baixa o arquivo quase inteiro até o fim do run
+  (progresso p50 = arquivo completo) porque a janela de lookahead
+  (60 s) cobre um arquivo de 40 s e cada anchor enfileira 32 MiB.
+  Próximo passo é cancelamento real no seek / janela menor, não
+  mais anchors.
+- **1 timeout em 13 runs shaped**: na primeira leva, o rep 5 do
+  rqbit abortou (`piece 56 did not arrive in time`, peça da região
+  do seek50) sob load ~20; a segunda leva (n=8) completou sem
+  timeout. Não reproduzido, não explicado — registrar como
+  resíduo, não como verde.
+
+Loopback (n=3, só sanidade): rqbit TTFF p50 718 ms, stall 0,
+throughput p50 ~89 Mbps (debug, contenção) vs 262 Mbps da rodada
+original — piso de latência sem valor de decisão, como antes.
+
+### Lease zero-copy (micro-bench)
+
+`crates/telaneutra-video/examples/lease_bench.rs`, release, NV12
+1920×1080 (3.110.400 B/frame), 600 frames, std only, zero deps
+novas. Contadores do pool são a prova; wall-clock nesta VM
+contended variou ±50% entre rodadas, valores abaixo são faixas de
+3 rodadas:
+
+| caminho | ns/frame | bytes copiados | alocações do pool |
+|---|---|---|---|
+| acquire + cópia (antigo) | 1,29–2,18 ms | 3.110.400 | 1 (reuso 599) |
+| adopt (zero-copy atual) | 2,00–2,20 ms | **0** | **0** (adopted 600) |
+| acquire in-place (decoder escreve no pool) | 0,34–0,95 ms | 0 | 1 (reuso 599) |
+
+Adopt elimina a cópia de frame inteiro (`frame_bytes_copied = 0`
+no player, assertado em teste) mas **não ganha em wall-clock**
+neste micro-bench: o buffer adotado não volta ao decoder, então
+com a free list cheia cada release dropa 3,1 MB e o frame seguinte
+aloca de novo — o churn de alocação/drop domina o ciclo de vida do
+lease. O caminho in-place (decoder escrevendo direto no buffer
+reciclado do pool) é o mais rápido e é o próximo passo para o
+ganho aparecer; hoje o decoder ainda entrega `Vec<u8>` por frame.
+
 ## Reproduzir
 
 ```sh

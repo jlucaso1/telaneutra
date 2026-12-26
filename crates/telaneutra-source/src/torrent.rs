@@ -62,8 +62,12 @@ pub trait TorrentEngine: Send + Sync {
         None
     }
 
-    /// Issue (or re-prioritise) piece requests under `generation`. A seek
-    /// bumps the generation; see `cancel_generation`.
+    /// Replace the desired piece set under `generation` with
+    /// `requests`, in priority order (zone, earliest deadline first).
+    /// This is the *full* current window, not a delta: a piece absent
+    /// from the set is no longer wanted and must be deprioritised, and
+    /// an empty set withdraws all priority. A seek bumps the
+    /// generation; see `cancel_generation`.
     fn request(&self, requests: &[PieceRequest], generation: u64) -> Result<()>;
 
     /// Drop/deprioritise everything requested under `generation`.

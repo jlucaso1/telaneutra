@@ -12,10 +12,11 @@
 //! - [`TorrentSession`] / [`TorrentHandle`] are the contract; everything
 //!   above them is engine-independent and testable against [`FakeSession`].
 //! - [`RqbitSession`] (feature `librqbit`, default) is the real adapter:
-//!   metadata via `list_only`, download narrowed to the selected file,
-//!   picker zones translated to librqbit stream anchors (its public API
-//!   has no per-piece deadlines — see `rqbit` module docs for exactly
-//!   what is and is not honourable).
+//!   metadata via `list_only`, selection narrowed to stream-only so the
+//!   whole file is never queued, picker zones translated to at most two
+//!   librqbit anchor streams (its public API has no per-piece deadlines
+//!   — see `rqbit` module docs for exactly what is and is not
+//!   honourable).
 //! - Piece scheduling, sparse reads and the RAM piece cache live in
 //!   telaneutra-source; this crate owns input parsing, file selection, the
 //!   on-disk cache cap, stats, and the engine boundary.
