@@ -553,7 +553,7 @@ tem a peça quando o relógio virtual chega nela registra stall.
 
 | Cliente | Como entra | Modos |
 |---|---|---|
-| libtorrent (harness C++/bindings pinados) | deadlines do nosso picker via `set_piece_deadline` | deadline / sequencial / rarest (controle) |
+| libtorrent (harness externo ao repo, binário pinado) | deadlines do nosso picker via `set_piece_deadline` | deadline / sequencial / rarest (controle) |
 | rqbit/librqbit (versão pinada) | stream Range da lib/HTTP, `only_files` = arquivo alvo | default / peer_limit variado |
 | qBittorrent-nox (versão pinada) | WebAPI, arquivo priorizado, leitura do arquivo parcial | sequencial+first/last / rarest |
 | Stremio server (se disponível) | HTTP Range como player real | Default / Ultra Fast (referência) |
