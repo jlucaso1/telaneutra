@@ -27,6 +27,14 @@ vein-source = { path = "../vein-source" }
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"], optional = true }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "sync", "io-util"], optional = true }
 
+# TTFF benchmark harness (docs/ttff-results.md). Example only, zero new
+# dependencies (reuses optional librqbit/tokio above), and gated so
+# --no-default-features builds never compile it; it cannot inflate the
+# app binary.
+[[example]]
+name = "ttff_bench"
+required-features = ["librqbit"]
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
