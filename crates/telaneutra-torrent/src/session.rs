@@ -109,6 +109,16 @@ pub trait TorrentSession: Send + Sync {
         selection: &FileSelection,
     ) -> Result<Arc<dyn TorrentHandle>>;
 
+    /// Stops and forgets the torrent: peer tasks end and nothing
+    /// downloads or uploads for it again. Cached files stay on disk,
+    /// so a later `add` of the same hash resumes instead of
+    /// restarting. Dropping the handle alone does *not* do this —
+    /// the session owns the swarm — so every terminal path (failed
+    /// open, playback failure, stop) must call it. Removing a hash
+    /// the session does not hold is a no-op, not an error: teardown
+    /// paths stay unconditional.
+    fn remove(&self, info_hash: InfoHash) -> Result<()>;
+
     /// Enforces the cache cap, protecting the given open torrents.
     fn enforce_cache_cap(&self, protected: &[InfoHash]) -> Result<EvictionReport> {
         self.config().cache.enforce_cap(protected)

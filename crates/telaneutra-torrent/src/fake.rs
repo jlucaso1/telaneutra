@@ -47,6 +47,16 @@ impl FakeTorrent {
 pub struct FakeSession {
     config: TorrentConfig,
     torrents: Mutex<HashMap<InfoHash, FakeTorrent>>,
+    /// Lifecycle accounting: the fake is where teardown is proven,
+    /// so adds/removes and the still-active set are observable.
+    lifecycle: Mutex<FakeLifecycle>,
+}
+
+#[derive(Default)]
+struct FakeLifecycle {
+    adds: u64,
+    removes: u64,
+    active: HashMap<InfoHash, u64>,
 }
 
 impl FakeSession {
@@ -54,6 +64,7 @@ impl FakeSession {
         Self {
             config,
             torrents: Mutex::new(HashMap::new()),
+            lifecycle: Mutex::new(FakeLifecycle::default()),
         }
     }
 
@@ -61,8 +72,29 @@ impl FakeSession {
         self.lock().insert(info_hash, torrent);
     }
 
+    /// Successful `add` calls so far.
+    pub fn add_count(&self) -> u64 {
+        self.lifecycle().adds
+    }
+
+    /// `remove` calls so far (including no-op removes of absent
+    /// hashes, so a double teardown is visible, not hidden).
+    pub fn remove_count(&self) -> u64 {
+        self.lifecycle().removes
+    }
+
+    /// Torrents added and not yet removed: the fake's stand-in for
+    /// live swarms. Zero is the only acceptable idle state.
+    pub fn active_count(&self) -> u64 {
+        self.lifecycle().active.values().sum()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<InfoHash, FakeTorrent>> {
         self.torrents.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn lifecycle(&self) -> std::sync::MutexGuard<'_, FakeLifecycle> {
+        self.lifecycle.lock().unwrap_or_else(|err| err.into_inner())
     }
 }
 
@@ -103,6 +135,11 @@ impl TorrentSession for FakeSession {
             files,
         };
         let selected = select_file(&metadata.files, selection, input.file_index_hint)?;
+        {
+            let mut lifecycle = self.lifecycle();
+            lifecycle.adds += 1;
+            *lifecycle.active.entry(input.info_hash).or_default() += 1;
+        }
         let engine = Arc::new(FakeEngine {
             metadata: metadata.clone(),
             data: Arc::from(data.into_boxed_slice()),
@@ -119,6 +156,18 @@ impl TorrentSession for FakeSession {
             peers_connected: torrent.peers_connected,
             download_bps: torrent.download_bps,
         }))
+    }
+
+    fn remove(&self, info_hash: InfoHash) -> Result<()> {
+        let mut lifecycle = self.lifecycle();
+        lifecycle.removes += 1;
+        if let Some(active) = lifecycle.active.get_mut(&info_hash) {
+            *active = active.saturating_sub(1);
+            if *active == 0 {
+                lifecycle.active.remove(&info_hash);
+            }
+        }
+        Ok(())
     }
 }
 

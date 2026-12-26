@@ -107,3 +107,24 @@ fn explicit_index_and_name_selection() {
     assert_eq!(by_name.selected_file(), 1);
     assert!(session.add(&input, &FileSelection::Index(99)).is_err());
 }
+
+#[test]
+fn remove_ends_the_swarm_and_absent_remove_is_a_no_op() {
+    let (session, _movie) = session_with_pack();
+    let input = TorrentInput::parse(HASH).unwrap();
+    let hash = InfoHash::parse(HASH).unwrap();
+
+    // Removing what was never added: teardown paths stay
+    // unconditional, so this is Ok and still counted.
+    session.remove(hash).unwrap();
+    assert_eq!(session.remove_count(), 1);
+    assert_eq!(session.active_count(), 0);
+
+    let _handle = session.add(&input, &FileSelection::LargestVideo).unwrap();
+    assert_eq!(session.add_count(), 1);
+    assert_eq!(session.active_count(), 1);
+
+    session.remove(hash).unwrap();
+    assert_eq!(session.active_count(), 0, "no live swarm after remove");
+    assert_eq!(session.remove_count(), 2);
+}

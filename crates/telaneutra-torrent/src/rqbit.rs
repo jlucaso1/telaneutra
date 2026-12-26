@@ -192,6 +192,20 @@ impl TorrentSession for RqbitSession {
             .ok_or_else(|| TorrentError::engine("add returned a listing instead of a torrent"))?;
         self.finish_add(input, selection, handle, Some((metadata, selected)))
     }
+
+    fn remove(&self, info_hash: InfoHash) -> Result<()> {
+        // `delete_files = false`: the cache (and fastresume) survive,
+        // only the swarm stops. Absent hash is a no-op per the trait
+        // contract, so check before deleting instead of matching
+        // librqbit's error text.
+        let id = librqbit::api::TorrentIdOrHash::Hash(librqbit::dht::Id20::new(info_hash.0));
+        if self.session.get(id).is_none() {
+            return Ok(());
+        }
+        self.runtime
+            .block_on(self.session.delete(id, false))
+            .map_err(TorrentError::engine)
+    }
 }
 
 impl RqbitSession {
