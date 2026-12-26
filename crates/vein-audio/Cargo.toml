@@ -1,15 +1,12 @@
 [package]
 name = "vein-audio"
 version = "0.1.0"
-edition = "2024"
-license = "MIT"
-repository = "https://github.com/jlucaso1/veinstream"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Audio decode (dynamic LGPL FFmpeg), resample, ring buffer, ALSA/PipeWire/WASAPI output and master-clock feed"
 
-# Standalone until the workspace root lists this crate as a member; the
-# empty table keeps cargo from claiming it for the parent workspace.
-[workspace]
 
 [dependencies]
-libloading = { version = "0.8", default-features = false }
+libloading = { workspace = true }
 vein-video = { path = "../vein-video" }

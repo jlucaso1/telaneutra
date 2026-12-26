@@ -3176,6 +3176,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vein-audio"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "vein-video",
+]
+
+[[package]]
 name = "vein-core"
 version = "0.1.0"
 dependencies = [
