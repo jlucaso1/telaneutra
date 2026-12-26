@@ -15,6 +15,7 @@
 use telaneutra_video::clock::{AudioMasterClock, SyncReport};
 use telaneutra_video::time::{MonotonicInstant, TimeDelta, Timestamp};
 
+use crate::drift::{DeviceClockSample, DriftEstimator};
 use crate::format::StreamFormat;
 use crate::resample::MAX_ADJUST_PPM;
 
@@ -30,6 +31,13 @@ pub struct MasterClockFeed {
     /// Silence frames synthesized on underrun since (re)anchor. The
     /// device rendered them, but they are not media position.
     silence_frames: u64,
+    /// Drift from the device's own position counter, when the
+    /// backend reports one. Preferred over the write-accounting
+    /// estimate: it measures the crystal, not the host's pumping.
+    estimator: DriftEstimator,
+    /// First device sample of this anchor: (position, rendered
+    /// pts then). Later positions are deltas from here.
+    device_anchor: Option<(u64, Timestamp)>,
 }
 
 impl MasterClockFeed {
@@ -43,6 +51,8 @@ impl MasterClockFeed {
             stream_start_pts,
             frames_written: 0,
             silence_frames: 0,
+            estimator: DriftEstimator::new(format.sample_rate()),
+            device_anchor: None,
         }
     }
 
@@ -97,8 +107,48 @@ impl MasterClockFeed {
 
     /// Current drift estimate in ppm. Positive means the device
     /// renders media fast relative to the host monotonic clock.
-    pub const fn drift_ppm(&self) -> i32 {
-        self.clock.drift_ppm()
+    /// From the device position counter once it has spanned
+    /// enough time to estimate; write accounting until then.
+    pub fn drift_ppm(&self) -> i32 {
+        if self.estimator.span_nanos() >= 2_000_000_000 {
+            self.estimator.drift_ppm()
+        } else {
+            self.clock.drift_ppm()
+        }
+    }
+
+    /// Device-counter drift estimator (samples, span, resets),
+    /// for diagnostics.
+    pub const fn estimator(&self) -> &DriftEstimator {
+        &self.estimator
+    }
+
+    /// Feed one device-clock sample: the device's own rendered
+    /// position at a host instant. Anchors on the first sample
+    /// (position deltas are what count, the counter's origin is
+    /// the device's business), then observes rendered pts —
+    /// minus synthesized silence, which rendered but is not
+    /// media — into the master clock.
+    pub fn observe_device(&mut self, sample: DeviceClockSample) -> SyncReport {
+        self.estimator.observe(sample);
+        let (anchor_position, anchor_pts) = match self.device_anchor {
+            Some(anchor) if sample.position_frames >= anchor.0 => anchor,
+            _ => {
+                // First sample, or the counter restarted (device
+                // switch): anchor at the current rendered pts.
+                let anchor = (
+                    sample.position_frames,
+                    self.rendered_pts(sample.latency_frames),
+                );
+                self.device_anchor = Some(anchor);
+                anchor
+            }
+        };
+        let rendered_frames = sample.position_frames - anchor_position;
+        let media_frames = rendered_frames.saturating_sub(self.silence_frames);
+        let pts = anchor_pts + TimeDelta::from_nanos(self.format.frames_to_nanos(media_frames));
+        self.clock
+            .observe(MonotonicInstant::from_nanos(sample.host_nanos), pts)
     }
 
     /// Resampler slew that compensates the estimated drift: a
@@ -121,6 +171,8 @@ impl MasterClockFeed {
         self.stream_start_pts = stream_start_pts;
         self.frames_written = 0;
         self.silence_frames = 0;
+        self.device_anchor = None;
+        self.estimator.reset();
         self.clock.reanchor(stream_start_pts, now);
     }
 }
@@ -180,5 +232,35 @@ mod tests {
         feed.reanchor(Timestamp::from_secs(60), mono_ms(1_000));
         assert_eq!(feed.frames_written(), 0);
         assert_eq!(feed.rendered_pts(0), Timestamp::from_secs(60));
+    }
+    #[test]
+    fn device_samples_drive_drift_and_pts() {
+        // Device counter starts at an arbitrary origin and runs
+        // +300 ppm fast; host samples every 250 ms for 20 s.
+        let format = StreamFormat::stereo_48k();
+        let mut feed = MasterClockFeed::new(format, Timestamp::ZERO, mono_ms(0));
+        let mut report = None;
+        for step in 0..=80i64 {
+            let position = 1_000_000 + (step as f64 * 0.250 * 48_000.0 * 1.0003).round() as u64;
+            report = Some(feed.observe_device(DeviceClockSample {
+                position_frames: position,
+                host_nanos: step * 250_000_000,
+                latency_frames: 0,
+                sample_rate: 48_000,
+            }));
+        }
+        let report = report.expect("samples fed");
+        assert!(
+            (feed.drift_ppm() - 300).abs() <= 25,
+            "drift {} ppm, expected ~300",
+            feed.drift_ppm()
+        );
+        assert!((report.drift_ppm - 300).abs() <= 60, "{}", report.drift_ppm);
+        // Media time follows the device: 20 s host = 20.006 s media.
+        let media = feed.media_time_at(mono_ms(20_000));
+        assert!(
+            (media.as_nanos() - 20_006_000_000).abs() < 5_000_000,
+            "media {media:?}"
+        );
     }
 }
