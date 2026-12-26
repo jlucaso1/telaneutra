@@ -41,7 +41,8 @@ use vein_video::VsyncScheduler;
 use vein_video::clock::{AudioMasterClock, SyncAction, SyncReport};
 use vein_video::color::ColorDescription;
 use vein_video::frame::{
-    Acquired, FrameDescriptor, FrameLease, FramePool, ReferenceKind, ReleaseReceipt, Submitted,
+    Acquired, FenceSignal, FrameDescriptor, FrameLease, FramePool, ReferenceKind, ReleaseReceipt,
+    Submitted,
 };
 use vein_video::matroska::{Cluster, MatroskaDemuxer, TrackType};
 use vein_video::present::{PresentFeedback, PresentOutcome, PresentRequest};
@@ -140,6 +141,7 @@ where
 pub struct PresentTicket {
     generation: Generation,
     frame: FrameLease<Submitted>,
+    fence: FenceSignal,
     request: PresentRequest,
 }
 
@@ -163,6 +165,20 @@ impl PresentTicket {
     /// handle otherwise).
     pub fn frame(&self) -> &FrameLease<Submitted> {
         &self.frame
+    }
+
+    /// Signal that the presenter is done reading this frame.
+    /// `complete_present` refuses to release the lease (or recycle
+    /// its buffer) before this is called; an async presenter signals
+    /// from its completion callback, a synchronous one right after
+    /// copying/uploading the planes.
+    pub fn signal_fence(&self) {
+        self.fence.signal();
+    }
+
+    /// True once the fence was signaled.
+    pub fn fence_signaled(&self) -> bool {
+        self.fence.is_signaled()
     }
 }
 
@@ -1270,20 +1286,21 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                 let mut descriptor = FrameDescriptor::clear(frame.layout, pts, session.color);
                 descriptor.duration = duration;
                 descriptor.reference = reference;
-                let mut lease = match session.pool.acquire(descriptor) {
+                // Zero-copy: move the decoder's buffer into the lease
+                // instead of allocating a pool buffer and copying the
+                // planes into it. `frame_bytes_copied` stays 0.
+                let mut frame = frame;
+                frame.data.truncate(frame.layout.total_len());
+                let data = std::mem::take(&mut frame.data);
+                match session.pool.adopt(descriptor, data) {
                     Ok(lease) => lease,
-                    Err(vein_video::frame::FrameError::PoolExhausted { .. }) => {
+                    Err((data, vein_video::frame::FrameError::PoolExhausted { .. })) => {
+                        frame.data = data;
                         session.pending_frame = Some(PendingFrame::Decoded(frame));
                         return Ok(QueueResult::Backpressure);
                     }
-                    Err(err) => return Err(err.into()),
-                };
-                let total = frame.layout.total_len();
-                if let Some(cpu) = lease.cpu_data_mut() {
-                    cpu[..total].copy_from_slice(&frame.data[..total]);
-                    self.metrics.frame_bytes_copied += total as u64;
+                    Err((_, err)) => return Err(err.into()),
                 }
-                lease
             }
         };
         let pts = lease.pts();
@@ -1339,9 +1356,11 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         match decision.action {
             VsyncAction::Present(lease) => {
                 let request = PresentRequest::new(lease.pts(), self.config.output);
+                let (frame, fence) = lease.submit(request);
                 VsyncOutcome::Present(PresentTicket {
                     generation: self.generation,
-                    frame: lease.submit(request),
+                    frame,
+                    fence,
                     request,
                 })
             }
@@ -1369,14 +1388,21 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         let outcome = feedback.outcome;
         let receipt = match ticket.frame.complete(feedback) {
             Ok(released) => released.into_receipt(),
-            Err((frame, _)) => {
+            Err((frame, err)) => {
+                let error = match err {
+                    vein_video::frame::FrameError::FenceNotSignaled { .. } => {
+                        PlayerError::FenceNotSignaled
+                    }
+                    _ => PlayerError::InvalidFeedback,
+                };
                 return Err((
                     PresentTicket {
                         generation: ticket.generation,
                         frame,
+                        fence: ticket.fence,
                         request: ticket.request,
                     },
-                    PlayerError::InvalidFeedback,
+                    error,
                 ));
             }
         };
@@ -1756,6 +1782,9 @@ impl<F: DecoderFactory, R: SourceRangeReader> Player<Playing, F, R> {
         match self.core.on_vsync(now) {
             VsyncOutcome::Present(ticket) => {
                 let feedback = presenter.present(ticket.frame(), ticket.request());
+                // Synchronous presenter: returning means it is done
+                // reading the frame.
+                ticket.signal_fence();
                 match self.core.complete_present(ticket, feedback, now) {
                     Ok(completion) => PresentNextOutcome::Completed(completion),
                     Err((ticket, _)) => PresentNextOutcome::InvalidFeedback { ticket },

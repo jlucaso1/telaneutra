@@ -521,6 +521,8 @@ impl<F: DecoderFactory> Engine<F> {
                     && session.pending.as_ref().is_some_and(|p| p.seq == seq)
                     && let Some(pending) = session.pending.take()
                 {
+                    // Fence was signaled right after conversion: the
+                    // shell owns the RGBA copy, not the lease planes.
                     let feedback = if presented {
                         PresentFeedback::presented(pending.ticket.pts(), seq)
                     } else {
@@ -716,6 +718,9 @@ impl<F: DecoderFactory> Engine<F> {
             {
                 match convert_frame(ticket.frame()) {
                     Ok(image) => {
+                        // Conversion copied the planes out; the lease
+                        // buffer is safe to release/recycle on ack.
+                        ticket.signal_fence();
                         *seq += 1;
                         let seq = *seq;
                         let pts = ticket.pts();
@@ -727,6 +732,7 @@ impl<F: DecoderFactory> Engine<F> {
                         outgoing.push(PlaybackEvent::Frame(FrameMsg { seq, pts, image }));
                     }
                     Err(error) => {
+                        ticket.signal_fence();
                         session.convert_errors += 1;
                         session.notice = Some(format!("Frame conversion refused: {error}"));
                         let _ = session.player.complete_present(

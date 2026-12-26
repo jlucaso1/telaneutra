@@ -55,6 +55,9 @@ pub enum PlayerError {
     /// Present feedback was structurally invalid (presented with no
     /// presentation time). The ticket is handed back with this error.
     InvalidFeedback,
+    /// Completion attempted before the presenter signaled the
+    /// ticket's fence. The ticket is handed back with this error.
+    FenceNotSignaled,
     /// The dynamic [`crate::AnyPlayer`] facade was asked for a
     /// transition its current state does not allow (the typestate API
     /// makes this a compile error instead).
@@ -92,6 +95,7 @@ impl fmt::Display for PlayerError {
             }
             Self::Frame(err) => write!(f, "frame error: {err}"),
             Self::InvalidFeedback => write!(f, "invalid present feedback"),
+            Self::FenceNotSignaled => write!(f, "present fence not signaled"),
             Self::WrongState { operation, state } => {
                 write!(f, "cannot {operation} while player is {state}")
             }

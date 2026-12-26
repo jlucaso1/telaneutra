@@ -9,6 +9,14 @@
 //! double-submit, use-after-release and mutating a submitted frame are
 //! compile errors, not runtime checks.
 //!
+//! Zero-copy paths: [`FramePool::adopt`] moves a decoder-owned buffer
+//! into the lease (no copy, no new allocation), protected/external
+//! surfaces carry only a handle, and released clear buffers return to
+//! the pool's bounded free list for reuse. Submission mints a
+//! [`Fence`]: `complete` refuses to release (and the buffer is never
+//! recycled) until the presenter signals the fence, so a surface is
+//! never reused while the compositor/GPU may still read it.
+//!
 //! Storage is split by trust: [`StorageKind::Clear`] frames own CPU
 //! planes; [`StorageKind::Protected`] frames (DRM / secure decoder /
 //! external surface) carry only an opaque handle and expose no CPU
@@ -21,7 +29,8 @@ use crate::time::{TimeDelta, Timestamp};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 /// Unique frame identifier within a pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -121,6 +130,68 @@ pub struct Submitted;
 #[derive(Debug)]
 pub struct Released;
 
+/// Identity of one submission fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FenceId(pub u64);
+
+#[derive(Debug)]
+struct FenceState {
+    id: FenceId,
+    signaled: AtomicBool,
+}
+
+/// Observer side of a submission fence: has the presenter finished
+/// reading this frame? Cloning shares the same fence.
+#[derive(Debug, Clone)]
+pub struct Fence {
+    state: Arc<FenceState>,
+}
+
+impl Fence {
+    /// Fence identity (also recorded on the release receipt).
+    pub fn id(&self) -> FenceId {
+        self.state.id
+    }
+
+    /// True once the presenter signaled completion.
+    pub fn is_signaled(&self) -> bool {
+        self.state.signaled.load(Ordering::Acquire)
+    }
+}
+
+/// Signaler side of a submission fence, handed to the presenter by
+/// [`FrameLease::submit`]. Signal it when the frame is no longer
+/// being read (GPU/compositor done, or dropped without reading);
+/// only then can the lease complete and its buffer be recycled.
+#[derive(Debug, Clone)]
+pub struct FenceSignal {
+    state: Arc<FenceState>,
+}
+
+impl FenceSignal {
+    /// Fence identity.
+    pub fn id(&self) -> FenceId {
+        self.state.id
+    }
+
+    /// Mark the frame safe to release/recycle. Idempotent.
+    pub fn signal(&self) {
+        self.state.signaled.store(true, Ordering::Release);
+    }
+
+    /// True once signaled.
+    pub fn is_signaled(&self) -> bool {
+        self.state.signaled.load(Ordering::Acquire)
+    }
+
+    /// Observer for the same fence.
+    pub fn fence(&self) -> Fence {
+        Fence {
+            state: self.state.clone(),
+        }
+    }
+}
+
 enum Storage {
     Clear(Vec<u8>),
     Protected {
@@ -138,6 +209,7 @@ struct FrameInner {
     reference: ReferenceKind,
     side_data: Vec<SideData>,
     storage: Storage,
+    fence: Option<Fence>,
     request: Option<PresentRequest>,
     receipt: Option<ReleaseReceipt>,
     pool: PoolState,
@@ -149,12 +221,60 @@ struct PoolState {
     capacity: usize,
     in_flight: Arc<AtomicUsize>,
     next_id: Arc<AtomicU64>,
+    next_fence: Arc<AtomicU64>,
+    /// Released clear buffers kept for reuse, at most `capacity`.
+    free_buffers: Arc<Mutex<Vec<Vec<u8>>>>,
+    allocations: Arc<AtomicU64>,
+    reuses: Arc<AtomicU64>,
+    adopted: Arc<AtomicU64>,
 }
 
 impl PoolState {
     fn release_slot(&self) {
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
     }
+
+    /// Keep a released buffer for reuse if the bounded free list has
+    /// room; otherwise drop it. Never called for a buffer whose
+    /// fence is unsignaled.
+    fn recycle(&self, buffer: Vec<u8>) {
+        if buffer.is_empty() {
+            return;
+        }
+        let mut free = self
+            .free_buffers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if free.len() < self.capacity {
+            free.push(buffer);
+        }
+    }
+
+    fn take_free(&self, len: usize) -> Option<Vec<u8>> {
+        let mut free = self
+            .free_buffers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let index = free.iter().position(|buffer| buffer.len() == len)?;
+        Some(free.swap_remove(index))
+    }
+}
+
+/// Pool counters: proof of zero-copy behaviour, not estimates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramePoolStats {
+    /// Maximum simultaneous leases.
+    pub capacity: usize,
+    /// Leases currently acquired or submitted.
+    pub in_flight: usize,
+    /// Buffers currently held for reuse (at most `capacity`).
+    pub free_buffers: usize,
+    /// Fresh buffer allocations by `acquire`.
+    pub allocations: u64,
+    /// `acquire` calls served from the free list.
+    pub reuses: u64,
+    /// Buffers moved in via `adopt` (zero copies).
+    pub adopted: u64,
 }
 
 /// How a frame's life ended.
@@ -185,6 +305,8 @@ pub struct ReleaseReceipt {
     pub pts: Timestamp,
     /// How its life ended.
     pub outcome: ReleaseOutcome,
+    /// Submission fence that gated release, when it was submitted.
+    pub fence: Option<FenceId>,
 }
 
 /// A bounded pool of frame leases. The bound is the backpressure
@@ -204,6 +326,11 @@ impl FramePool {
                 capacity: capacity.max(1),
                 in_flight: Arc::new(AtomicUsize::new(0)),
                 next_id: Arc::new(AtomicU64::new(1)),
+                next_fence: Arc::new(AtomicU64::new(1)),
+                free_buffers: Arc::new(Mutex::new(Vec::new())),
+                allocations: Arc::new(AtomicU64::new(0)),
+                reuses: Arc::new(AtomicU64::new(0)),
+                adopted: Arc::new(AtomicU64::new(0)),
             },
         }
     }
@@ -218,13 +345,24 @@ impl FramePool {
         self.state.in_flight.load(Ordering::Acquire)
     }
 
-    /// Acquire a lease. Clear frames get a zeroed contiguous allocation
-    /// sized by the layout; protected frames allocate nothing.
-    pub fn acquire(&self, descriptor: FrameDescriptor) -> Result<FrameLease<Acquired>, FrameError> {
-        descriptor
-            .color
-            .validate()
-            .map_err(FrameError::InvalidColor)?;
+    /// Pool counters (allocations vs reuses vs adoptions).
+    pub fn stats(&self) -> FramePoolStats {
+        FramePoolStats {
+            capacity: self.state.capacity,
+            in_flight: self.in_flight(),
+            free_buffers: self
+                .state
+                .free_buffers
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .len(),
+            allocations: self.state.allocations.load(Ordering::Acquire),
+            reuses: self.state.reuses.load(Ordering::Acquire),
+            adopted: self.state.adopted.load(Ordering::Acquire),
+        }
+    }
+
+    fn reserve_slot(&self) -> Result<(), FrameError> {
         // Reserve a slot with CAS so concurrent acquirers cannot overshoot.
         let mut current = self.state.in_flight.load(Ordering::Acquire);
         loop {
@@ -239,16 +377,15 @@ impl FramePool {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break,
+                Ok(_) => return Ok(()),
                 Err(actual) => current = actual,
             }
         }
-        let storage = match descriptor.storage {
-            StorageKind::Clear => Storage::Clear(vec![0u8; descriptor.layout.total_len()]),
-            StorageKind::Protected { handle, kind } => Storage::Protected { handle, kind },
-        };
+    }
+
+    fn lease(&self, descriptor: FrameDescriptor, storage: Storage) -> FrameLease<Acquired> {
         let id = FrameId(self.state.next_id.fetch_add(1, Ordering::AcqRel));
-        Ok(FrameLease {
+        FrameLease {
             inner: Box::new(FrameInner {
                 id,
                 layout: descriptor.layout,
@@ -258,13 +395,71 @@ impl FramePool {
                 reference: descriptor.reference,
                 side_data: descriptor.side_data,
                 storage,
+                fence: None,
                 request: None,
                 receipt: None,
                 pool: self.state.clone(),
                 slot_held: true,
             }),
             _state: PhantomData,
-        })
+        }
+    }
+
+    /// Acquire a lease. Clear frames get a zeroed contiguous buffer
+    /// sized by the layout, reusing a released buffer of the same
+    /// size when the pool has one; protected frames allocate nothing.
+    pub fn acquire(&self, descriptor: FrameDescriptor) -> Result<FrameLease<Acquired>, FrameError> {
+        descriptor
+            .color
+            .validate()
+            .map_err(FrameError::InvalidColor)?;
+        self.reserve_slot()?;
+        let storage = match descriptor.storage {
+            StorageKind::Clear => {
+                let len = descriptor.layout.total_len();
+                let buffer = match self.state.take_free(len) {
+                    Some(mut buffer) => {
+                        buffer.fill(0);
+                        self.state.reuses.fetch_add(1, Ordering::AcqRel);
+                        buffer
+                    }
+                    None => {
+                        self.state.allocations.fetch_add(1, Ordering::AcqRel);
+                        vec![0u8; len]
+                    }
+                };
+                Storage::Clear(buffer)
+            }
+            StorageKind::Protected { handle, kind } => Storage::Protected { handle, kind },
+        };
+        Ok(self.lease(descriptor, storage))
+    }
+
+    /// Acquire a lease by moving a decoder-owned buffer in: zero
+    /// copies, zero new allocations. The buffer must be exactly
+    /// `descriptor.layout.total_len()` bytes and the descriptor must
+    /// be clear storage; on error the buffer is handed back.
+    pub fn adopt(
+        &self,
+        descriptor: FrameDescriptor,
+        data: Vec<u8>,
+    ) -> Result<FrameLease<Acquired>, (Vec<u8>, FrameError)> {
+        if let Err(err) = descriptor.color.validate() {
+            return Err((data, FrameError::InvalidColor(err)));
+        }
+        if !matches!(descriptor.storage, StorageKind::Clear) {
+            return Err((data, FrameError::AdoptProtected));
+        }
+        let expected = descriptor.layout.total_len();
+        if data.len() != expected {
+            let got = data.len();
+            return Err((data, FrameError::AdoptLength { expected, got }));
+        }
+        if let Err(err) = self.reserve_slot() {
+            return Err((data, err));
+        }
+        self.state.adopted.fetch_add(1, Ordering::AcqRel);
+        Ok(self.lease(descriptor, Storage::Clear(data)))
     }
 }
 
@@ -291,6 +486,20 @@ impl<S> Drop for FrameLease<S> {
     fn drop(&mut self) {
         if self.inner.slot_held {
             self.inner.slot_held = false;
+            // Recycle the buffer only when no presenter may still
+            // read it: never submitted, or fence signaled. An
+            // unsignaled submitted buffer is dropped, not reused.
+            let safe = self
+                .inner
+                .fence
+                .as_ref()
+                .is_none_or(|fence| fence.is_signaled());
+            if safe
+                && let Storage::Clear(buffer) =
+                    std::mem::replace(&mut self.inner.storage, Storage::Clear(Vec::new()))
+            {
+                self.inner.pool.recycle(buffer);
+            }
             self.inner.pool.release_slot();
         }
     }
@@ -387,6 +596,7 @@ impl<S> FrameLease<S> {
                 reference: ReferenceKind::Reference,
                 side_data: Vec::new(),
                 storage: Storage::Clear(Vec::new()),
+                fence: None,
                 request: None,
                 receipt: None,
                 pool,
@@ -404,13 +614,20 @@ impl<S> FrameLease<S> {
             id: self.inner.id,
             pts: self.inner.pts,
             outcome,
+            fence: self.inner.fence.as_ref().map(|fence| fence.id()),
         });
         if self.inner.slot_held {
             self.inner.slot_held = false;
+            // Pixels return to the pool's bounded free list; a
+            // released lease is only a receipt. Callers reach here
+            // only with no fence or a signaled one (complete checks).
+            if let Storage::Clear(buffer) =
+                std::mem::replace(&mut self.inner.storage, Storage::Clear(Vec::new()))
+            {
+                self.inner.pool.recycle(buffer);
+            }
             self.inner.pool.release_slot();
         }
-        // Free pixels at release: a released lease is only a receipt.
-        self.inner.storage = Storage::Clear(Vec::new());
         self.transition()
     }
 }
@@ -430,10 +647,28 @@ impl FrameLease<Acquired> {
     }
 
     /// Hand the frame to the presenter. After this call the frame is
-    /// immutable; the only way forward is [`FrameLease::complete`].
-    pub fn submit(mut self, request: PresentRequest) -> FrameLease<Submitted> {
+    /// immutable; the only way forward is [`FrameLease::complete`],
+    /// which requires the returned [`FenceSignal`] to be signaled
+    /// first (presenter/GPU no longer reading the frame).
+    pub fn submit(
+        mut self,
+        request: PresentRequest,
+    ) -> (FrameLease<Submitted>, FenceSignal) {
+        let id = FenceId(
+            self.inner
+                .pool
+                .next_fence
+                .fetch_add(1, Ordering::AcqRel),
+        );
+        let state = Arc::new(FenceState {
+            id,
+            signaled: AtomicBool::new(false),
+        });
+        self.inner.fence = Some(Fence {
+            state: state.clone(),
+        });
         self.inner.request = Some(request);
-        self.transition()
+        (self.transition(), FenceSignal { state })
     }
 
     /// Discard without presenting (seek flush, decoder reset).
@@ -448,6 +683,11 @@ impl FrameLease<Acquired> {
 }
 
 impl FrameLease<Submitted> {
+    /// Observer for this submission's fence.
+    pub fn fence(&self) -> Option<Fence> {
+        self.inner.fence.clone()
+    }
+
     /// The request this frame was submitted with.
     pub fn request(&self) -> PresentRequest {
         // Invariant: submit() always sets the request. The fallback
@@ -461,14 +701,22 @@ impl FrameLease<Submitted> {
     }
 
     /// Close the loop with presenter feedback. Invalid feedback (a
-    /// "presented" outcome with no presentation time) returns the lease
-    /// unchanged alongside the error.
+    /// "presented" outcome with no presentation time) or an
+    /// unsignaled fence returns the lease unchanged alongside the
+    /// error: the buffer is not released or recycled while the
+    /// presenter may still read it.
     pub fn complete(
         self,
         feedback: PresentFeedback,
     ) -> Result<FrameLease<Released>, (Self, FrameError)> {
         if !feedback.is_valid() {
             return Err((self, FrameError::InvalidFeedback));
+        }
+        if let Some(fence) = &self.inner.fence
+            && !fence.is_signaled()
+        {
+            let fence = fence.id();
+            return Err((self, FrameError::FenceNotSignaled { fence }));
         }
         let outcome = match feedback.outcome {
             PresentOutcome::Presented => ReleaseOutcome::Presented {
@@ -489,6 +737,7 @@ impl FrameLease<Released> {
             id: self.inner.id,
             pts: self.inner.pts,
             outcome: ReleaseOutcome::Discarded,
+            fence: self.inner.fence.as_ref().map(|fence| fence.id()),
         })
     }
 
@@ -511,6 +760,21 @@ pub enum FrameError {
     InvalidColor(crate::color::ColorError),
     /// Presenter feedback was structurally invalid.
     InvalidFeedback,
+    /// Completion attempted before the presenter signaled the fence.
+    FenceNotSignaled {
+        /// The unsignaled fence.
+        fence: FenceId,
+    },
+    /// Adopted buffer length does not match the layout.
+    AdoptLength {
+        /// Layout byte length.
+        expected: usize,
+        /// Buffer byte length handed in.
+        got: usize,
+    },
+    /// Adoption is for clear buffers; protected surfaces carry a
+    /// handle, not CPU bytes.
+    AdoptProtected,
 }
 
 impl fmt::Display for FrameError {
@@ -521,6 +785,15 @@ impl fmt::Display for FrameError {
             }
             Self::InvalidColor(e) => write!(f, "invalid colour description: {e}"),
             Self::InvalidFeedback => write!(f, "invalid present feedback"),
+            Self::FenceNotSignaled { fence } => {
+                write!(f, "present fence {} not signaled", fence.0)
+            }
+            Self::AdoptLength { expected, got } => {
+                write!(f, "adopted buffer is {got} bytes, layout needs {expected}")
+            }
+            Self::AdoptProtected => {
+                write!(f, "cannot adopt CPU bytes into a protected frame")
+            }
         }
     }
 }
@@ -559,7 +832,8 @@ mod tests {
         let mut frame = pool.acquire(descriptor(0)).expect("acquire");
         assert_eq!(pool.in_flight(), 1);
         assert!(frame.cpu_data_mut().is_some());
-        let submitted = frame.submit(request(0));
+        let (submitted, signal) = frame.submit(request(0));
+        signal.signal();
         assert_eq!(pool.in_flight(), 1);
         let released = submitted
             .complete(PresentFeedback::presented(Timestamp::from_millis(1), 42))
@@ -620,10 +894,11 @@ mod tests {
     #[test]
     fn invalid_feedback_returns_lease() {
         let pool = FramePool::new(1);
-        let submitted = pool
+        let (submitted, signal) = pool
             .acquire(descriptor(0))
             .expect("acquire")
             .submit(request(0));
+        signal.signal();
         let bogus = PresentFeedback {
             outcome: PresentOutcome::Presented,
             presented_at: None,
@@ -633,4 +908,72 @@ mod tests {
         assert_eq!(err, FrameError::InvalidFeedback);
         assert!(submitted.complete(PresentFeedback::dropped()).is_ok());
     }
+    #[test]
+    fn fence_gates_release_and_recycling() {
+        let pool = FramePool::new(1);
+        let (submitted, signal) = pool
+            .acquire(descriptor(0))
+            .expect("acquire")
+            .submit(request(0));
+        assert!(!submitted.fence().expect("fence").is_signaled());
+        let (submitted, err) = submitted
+            .complete(PresentFeedback::presented(Timestamp::from_millis(1), 1))
+            .expect_err("unsignaled fence must not release");
+        assert!(matches!(err, FrameError::FenceNotSignaled { .. }));
+        assert_eq!(pool.in_flight(), 1, "slot held until fence signals");
+        signal.signal();
+        let receipt = submitted
+            .complete(PresentFeedback::presented(Timestamp::from_millis(1), 1))
+            .expect("complete after signal")
+            .into_receipt();
+        assert_eq!(receipt.fence, Some(signal.id()));
+        assert_eq!(pool.in_flight(), 0);
+        assert_eq!(pool.stats().free_buffers, 1, "buffer recycled");
+    }
+
+    #[test]
+    fn adopt_moves_buffer_and_pool_reuses_it() {
+        let pool = FramePool::new(2);
+        let desc = descriptor(0);
+        let len = desc.layout.total_len();
+        let data = vec![7u8; len];
+        let ptr = data.as_ptr();
+        let lease = pool.adopt(desc, data).expect("adopt");
+        assert_eq!(
+            lease.cpu_data().expect("clear").as_ptr(),
+            ptr,
+            "same allocation, zero copies"
+        );
+        assert_eq!(pool.stats().adopted, 1);
+        assert_eq!(pool.stats().allocations, 0);
+        let _ = lease.discard();
+        // Next acquire of the same layout reuses the buffer (zeroed).
+        let lease = pool.acquire(descriptor(40)).expect("acquire");
+        assert_eq!(pool.stats().reuses, 1);
+        assert!(lease.cpu_data().expect("clear").iter().all(|b| *b == 0));
+        let _ = lease.discard();
+        // Wrong length hands the buffer back.
+        let (back, err) = pool
+            .adopt(descriptor(80), vec![1u8; 3])
+            .expect_err("length mismatch");
+        assert_eq!(back.len(), 3);
+        assert!(matches!(err, FrameError::AdoptLength { got: 3, .. }));
+    }
+
+    #[test]
+    fn dropped_unsignaled_submitted_buffer_is_not_recycled() {
+        let pool = FramePool::new(1);
+        let (submitted, _signal) = pool
+            .acquire(descriptor(0))
+            .expect("acquire")
+            .submit(request(0));
+        drop(submitted);
+        assert_eq!(pool.in_flight(), 0, "slot returned");
+        assert_eq!(
+            pool.stats().free_buffers,
+            0,
+            "presenter may still read it: buffer discarded, not reused"
+        );
+    }
+
 }

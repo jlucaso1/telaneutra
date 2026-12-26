@@ -184,7 +184,8 @@ pub struct Metrics {
     pub subtitle_cues_dropped: u64,
     /// Bytes read from the source through the adapter.
     pub bytes_read: u64,
-    /// Decoded frame bytes copied into frame leases.
+    /// Decoded frame bytes copied into frame leases. Zero on the
+    /// adopt path (decoder buffer moved into the lease).
     pub frame_bytes_copied: u64,
     /// Media buffered ahead of the playhead at snapshot time.
     pub buffered: TimeDelta,
