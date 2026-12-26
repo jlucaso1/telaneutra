@@ -35,7 +35,31 @@ fn main() {
         Err(e) => println!("probe failed: {e}"),
     }
     match vein_decode::Ffmpeg::load() {
-        Ok(ffmpeg) => println!("load: accepted {ffmpeg:?}"),
+        Ok(ffmpeg) => {
+            println!("load: accepted {ffmpeg:?}");
+            for accel in [vein_decode::HwAccel::Vaapi, vein_decode::HwAccel::Vulkan] {
+                match ffmpeg.probe_hw_device(accel) {
+                    Ok(()) => println!("hw device {accel:?}: created"),
+                    Err(e) => println!("hw device {accel:?}: {e}"),
+                }
+                for hw in [
+                    vein_decode::HwPreference::Require(accel),
+                    vein_decode::HwPreference::Prefer(accel),
+                ] {
+                    let mut config = vein_decode::DecoderConfig::new(vein_video::Codec::H264);
+                    config.hw = hw;
+                    match ffmpeg.open(config) {
+                        Ok(decoder) => println!(
+                            "open h264 {hw:?}: active={:?} fallback={:?} stats={:?}",
+                            decoder.hw_active(),
+                            decoder.hw_fallback(),
+                            decoder.hw_stats()
+                        ),
+                        Err(e) => println!("open h264 {hw:?}: refused: {e}"),
+                    }
+                }
+            }
+        }
         Err(e) => println!("load: refused: {e}"),
     }
 }

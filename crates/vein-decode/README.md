@@ -21,7 +21,9 @@ instead, e.g.:
   --disable-parsers --disable-bsfs --disable-protocols \
   --disable-filters --disable-indevs --disable-outdevs \
   --enable-decoder=h264,hevc,av1,vp9 \
-  --enable-hwaccel=h264_vaapi,hevc_vaapi,av1_vaapi,vp9_vaapi
+  --enable-vaapi --enable-vulkan \
+  --enable-hwaccel=h264_vaapi,hevc_vaapi,av1_vaapi,vp9_vaapi,\
+h264_vulkan,hevc_vulkan,av1_vulkan,vp9_vulkan
 # never: --enable-gpl, --enable-nonfree
 ```
 
@@ -34,9 +36,17 @@ system sonames are tried newest first.
 - Decoders: H.264, HEVC, AV1, VP9 (looked up by name).
 - Frames: NV12/P010 direct, `yuv420p` → I420, planar 10-bit → P010,
   copied into owned vein-video `FrameLayout` allocations.
-- Hwaccel (VAAPI/Vulkan/D3D11VA): probed and declared per decoder
-  (`AVCodecHWConfig` enumeration + optional device creation), not yet
-  used for decode; `HwPreference::Prefer` falls back explicitly,
-  `Require` fails typed.
+- Hwaccel (VAAPI/Vulkan Video, any accel declared with a
+  device-context config): real GPU decode. Device context created
+  and installed, `get_format` chooses the surface format, surfaces
+  download explicitly to NV12/P010 (`DecodedFrame::hw_accel` marks
+  them; vein-video has no GPU lease type, so no zero-copy is
+  pretended). The `AVCodecContext` hw slots are discovered at
+  runtime and fail closed — no hard-coded header offsets.
+  `HwPreference::Prefer` falls back to software with the reason and
+  per-frame counters in `Decoder::hw_stats()`; `Require` succeeds
+  only with real hw frames and fails typed otherwise, including
+  mid-stream fallback. See `docs/hwdec.md` for the ABI discovery,
+  local probe evidence, and what only real hardware can prove.
 - ABI: known avcodec/avutil major pairs, FFmpeg 4.4–9.x; only stable
   struct prefixes are read directly.
