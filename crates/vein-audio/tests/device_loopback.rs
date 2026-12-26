@@ -161,7 +161,7 @@ fn wasapi_real_or_typed_refusal() {
     match open_output_negotiated(Backend::Wasapi, OutputConfig::default()) {
         Ok(mut opened) => {
             // Only Windows can open WASAPI.
-            const { assert!(cfg!(target_os = "windows")) };
+            assert!(opened.output.backend() == Backend::Wasapi);
             let format = opened.output.format();
             let silence = vec![0.0f32; 1024 * format.samples_per_frame()];
             let written = opened.output.write(&silence).unwrap();

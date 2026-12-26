@@ -300,7 +300,7 @@ fn open_on_device(
     let caps = probe_caps(ole32, probe_client, config);
     // SAFETY: probe client owned here.
     unsafe { release(probe_client) };
-    let (caps, mix_kind) = caps?;
+    let (caps, mix_format, mix_kind) = caps?;
     let request = config.negotiation_request();
     let mut negotiation =
         negotiate(&caps, request).map_err(|refusal| AudioError::OutputUnavailable {
@@ -311,7 +311,7 @@ fn open_on_device(
     // Try the negotiated mode; exclusive passthrough failure
     // with fallback allowed retries as shared PCM on a fresh
     // client, and the negotiation is rewritten to say so.
-    let attempt = initialize(ole32, device, config, &negotiation, mix_kind);
+    let attempt = initialize(ole32, device, config, &negotiation, mix_format, mix_kind);
     let (client, buffer_frames, kind) = match attempt {
         Ok(parts) => parts,
         Err(error) => {
@@ -336,7 +336,7 @@ fn open_on_device(
                         codec.name(),
                         negotiation.reason
                     );
-                    initialize(ole32, device, config, &negotiation, mix_kind)?
+                    initialize(ole32, device, config, &negotiation, mix_format, mix_kind)?
                 }
                 _ => return Err(error),
             }
@@ -406,7 +406,7 @@ fn probe_caps(
     ole32: &Ole32,
     client: ComPtr,
     config: &OutputConfig,
-) -> Result<(DeviceCaps, SampleKind), AudioError> {
+) -> Result<(DeviceCaps, StreamFormat, SampleKind), AudioError> {
     let mut mix: *mut u8 = std::ptr::null_mut();
     // SAFETY: IAudioClient::GetMixFormat, slot 8.
     let get_mix: unsafe extern "system" fn(ComPtr, *mut *mut u8) -> HResult =
@@ -473,6 +473,7 @@ fn probe_caps(
             passthrough,
             passthrough_exclusive: true,
         },
+        mix_format,
         mix_kind,
     ))
 }
@@ -495,6 +496,7 @@ fn initialize(
     device: ComPtr,
     config: &OutputConfig,
     negotiation: &Negotiation,
+    mix_format: StreamFormat,
     mix_kind: SampleKind,
 ) -> Result<(ComPtr, u32, SampleKind), AudioError> {
     let (share_mode, format_bytes, kind, rate): (i32, Vec<u8>, SampleKind, u32) =
@@ -509,7 +511,7 @@ fn initialize(
                 // Float extensible at the negotiated format;
                 // when that is the mix format and the mix is
                 // S16, initialize as PCM16 instead.
-                if kind_is_mix_s16(format, config, mix_kind) {
+                if format == mix_format && mix_kind == SampleKind::S16 {
                     (
                         AUDCLNT_SHAREMODE_SHARED,
                         pcm_s16_format_bytes(format).to_vec(),
@@ -602,12 +604,6 @@ fn initialize(
         return Err(failed(Backend::Wasapi, hr, "IAudioClient::Initialize"));
     }
     unreachable!("initialize attempts are bounded")
-}
-
-fn kind_is_mix_s16(format: StreamFormat, config: &OutputConfig, mix_kind: SampleKind) -> bool {
-    // The mix format is the preferred PCM; when negotiation
-    // landed on a non-requested format it is the mix format.
-    mix_kind == SampleKind::S16 && format != config.format
 }
 
 fn pcm_s16_format_bytes(format: StreamFormat) -> [u8; 40] {
