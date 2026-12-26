@@ -36,3 +36,9 @@ libloading = { version = "0.8", default-features = false }
 [profile.release]
 panic = "abort"
 strip = true
+# Measured on the veinstream binary: opt-level "s" is ~20% smaller
+# than the default 3 and compiles faster; LTO (thin or fat) bought
+# <1% for a much slower link, so it stays off. The shell is rects,
+# bitmap text, JSON and TLS; decode is external FFmpeg. Revisit if a
+# hot demux/present loop ever lands in this profile.
+opt-level = "s"
