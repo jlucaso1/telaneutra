@@ -31,6 +31,10 @@
 //! media buffered. Stalls are simulated offline at 1x from chunk
 //! arrivals. This measures engine+policy, not a real decoder.
 
+// Benchmark harness only: complex result tuples and a large session
+// variant are fine here and never reach the app binary.
+#![allow(clippy::type_complexity, clippy::large_enum_variant)]
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -56,9 +60,7 @@ type BoxErr = Box<dyn std::error::Error>;
 type Res<T> = Result<T, BoxErr>;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == name)
-        .map(|w| w[1].clone())
+    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 
 fn arg_or(args: &[String], name: &str, default: &str) -> String {
@@ -108,14 +110,31 @@ fn gen_media(args: &[String]) -> Res<()> {
         let bitrate = format!("{}k", (mbps * 1000.0) as u64);
         let status = Command::new("ffmpeg")
             .args([
-                "-hide_banner", "-loglevel", "error", "-y",
-                "-f", "lavfi",
-                "-i", &format!("testsrc2=size=1280x720:rate=30:duration={secs}"),
-                "-vf", "noise=alls=42:allf=t",
-                "-c:v", "libx264", "-preset", "ultrafast",
-                "-b:v", &bitrate, "-maxrate", &bitrate,
-                "-bufsize", &format!("{}k", (mbps * 2000.0) as u64),
-                "-g", "60", "-an", "-f", "matroska",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=size=1280x720:rate=30:duration={secs}"),
+                "-vf",
+                "noise=alls=42:allf=t",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-b:v",
+                &bitrate,
+                "-maxrate",
+                &bitrate,
+                "-bufsize",
+                &format!("{}k", (mbps * 2000.0) as u64),
+                "-g",
+                "60",
+                "-an",
+                "-f",
+                "matroska",
             ])
             .arg(&mkv)
             .status()?;
@@ -140,7 +159,9 @@ fn gen_media(args: &[String]) -> Res<()> {
             )
             .await
             .map_err(|e| -> BoxErr { e.to_string().into() })?;
-        let bytes = created.as_bytes().map_err(|e| -> BoxErr { e.to_string().into() })?;
+        let bytes = created
+            .as_bytes()
+            .map_err(|e| -> BoxErr { e.to_string().into() })?;
         // Id20 has no Display; magnet built by hand, tracker percent-encoded.
         let hash = hex(&created.info_hash().0);
         let magnet = format!(
@@ -279,7 +300,10 @@ fn handle_announce(
     let port: u16 = params.get("port").and_then(|v| v.parse().ok()).unwrap_or(0);
     let left: u64 = params.get("left").and_then(|v| v.parse().ok()).unwrap_or(0);
     let event = params.get("event").cloned().unwrap_or_default();
-    let from_ip = stream.peer_addr().map(|a| a.ip()).unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]));
+    let from_ip = stream
+        .peer_addr()
+        .map(|a| a.ip())
+        .unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]));
     if std::env::var_os("TTFF_TRACKER_LOG").is_some() {
         eprintln!("tracker announce port={port} left={left} event={event}");
     }
@@ -291,7 +315,11 @@ fn handle_announce(
         } else if port != 0 {
             swarm.insert(
                 peer_id.clone(),
-                Peer { addr: SocketAddr::new(from_ip, port), left, seen: Instant::now() },
+                Peer {
+                    addr: SocketAddr::new(from_ip, port),
+                    left,
+                    seen: Instant::now(),
+                },
             );
         }
         swarm.retain(|_, p| p.seen.elapsed() < Duration::from_secs(20));
@@ -343,8 +371,7 @@ fn seed(args: &[String]) -> Res<()> {
         .build()?;
     runtime.block_on(async {
         let session =
-            Session::new_with_opts(dir.clone(), controlled_options(Some(port), upload_bps))
-                .await?;
+            Session::new_with_opts(dir.clone(), controlled_options(Some(port), upload_bps)).await?;
         let added = session
             .add_torrent(
                 AddTorrent::TorrentFileBytes(bytes.into()),
@@ -371,7 +398,10 @@ fn seed(args: &[String]) -> Res<()> {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        println!("READY {{\"port\":{port},\"upload_bps\":{}}}", upload_bps.unwrap_or(0));
+        println!(
+            "READY {{\"port\":{port},\"upload_bps\":{}}}",
+            upload_bps.unwrap_or(0)
+        );
         std::io::stdout().flush()?;
         std::future::pending::<()>().await;
         Ok::<_, BoxErr>(())
@@ -406,13 +436,17 @@ struct SeqCmd {
 impl Client {
     fn read_exact(&self, offset: u64, buf: &mut [u8]) -> Res<()> {
         match self {
-            Client::Adapter { reader, .. } => {
-                reader.read_exact_at(offset, buf).map_err(|e| e.to_string().into())
-            }
+            Client::Adapter { reader, .. } => reader
+                .read_exact_at(offset, buf)
+                .map_err(|e| e.to_string().into()),
             Client::Seq { tx, .. } => {
                 let (reply, rx) = std::sync::mpsc::channel();
-                tx.send(SeqCmd { offset, len: buf.len(), reply })
-                    .map_err(|_| -> BoxErr { "seq stream task gone".into() })?;
+                tx.send(SeqCmd {
+                    offset,
+                    len: buf.len(),
+                    reply,
+                })
+                .map_err(|_| -> BoxErr { "seq stream task gone".into() })?;
                 let data = rx
                     .recv_timeout(Duration::from_secs(90))
                     .map_err(|e| -> BoxErr { format!("seq read timeout: {e}").into() })?
@@ -460,7 +494,14 @@ fn open_adapter(magnet: &str, work: &Path, bitrate_bps: u64) -> Res<(Client, u64
     let reader = handle.open_reader()?;
     reader.set_bitrate_bps(bitrate_bps);
     let len = reader.len();
-    Ok((Client::Adapter { reader, handle, _session: session }, len))
+    Ok((
+        Client::Adapter {
+            reader,
+            handle,
+            _session: session,
+        },
+        len,
+    ))
 }
 
 fn open_seq(magnet: &str, work: &Path) -> Res<(Client, u64)> {
@@ -477,16 +518,15 @@ fn open_seq(magnet: &str, work: &Path) -> Res<(Client, u64)> {
         let listed = match session
             .add_torrent(
                 AddTorrent::from_url(magnet.as_str()),
-                Some(AddTorrentOptions { list_only: true, ..Default::default() }),
+                Some(AddTorrentOptions {
+                    list_only: true,
+                    ..Default::default()
+                }),
             )
             .await?
         {
             AddTorrentResponse::ListOnly(listed) => listed,
-            _other => {
-                return Err::<_, BoxErr>(
-                    "list_only returned non-listing".to_string().into(),
-                )
-            }
+            _other => return Err::<_, BoxErr>("list_only returned non-listing".to_string().into()),
         };
         let len = listed.info.lengths().total_length();
         let added = session
@@ -530,7 +570,12 @@ fn open_seq(magnet: &str, work: &Path) -> Res<(Client, u64)> {
         }
     });
     Ok((
-        Client::Seq { tx, managed, _runtime: runtime, _session: session },
+        Client::Seq {
+            tx,
+            managed,
+            _runtime: runtime,
+            _session: session,
+        },
         len,
     ))
 }
@@ -718,7 +763,14 @@ fn run_client(
         "lt-deadline" | "lt-seq" => {
             let bin = lt_bin.ok_or::<BoxErr>("libtorrent binary not built".into())?;
             let mut c = Command::new(bin);
-            c.args(["--mode", if arm == "lt-deadline" { "deadline" } else { "seq" }]);
+            c.args([
+                "--mode",
+                if arm == "lt-deadline" {
+                    "deadline"
+                } else {
+                    "seq"
+                },
+            ]);
             c
         }
         other => return Err(format!("unknown arm {other}").into()),
@@ -910,11 +962,14 @@ fn bench(args: &[String]) -> Res<()> {
                 continue;
             }
             for (key, label) in &metrics {
-                let mut values: Vec<f64> =
-                    lines.iter().filter_map(|l| json_num(l, key)).collect();
+                let mut values: Vec<f64> = lines.iter().filter_map(|l| json_num(l, key)).collect();
                 values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let scale = if *key == "throughput_bps" { 1e6 } else { 1.0 };
-                let unit = if *key == "throughput_bps" { "Mbps" } else { "ms" };
+                let unit = if *key == "throughput_bps" {
+                    "Mbps"
+                } else {
+                    "ms"
+                };
                 println!(
                     "| {scenario} | {arm} | {} | {label} | {:.1} {unit} | {:.1} {unit} |",
                     values.len(),
