@@ -5,8 +5,9 @@
 //! `default-features = false`, `tokio`), gated behind
 //! `required-features = ["librqbit"]`, so the app binary and
 //! `--no-default-features` builds never see it. See
-//! docs/ttff-results.md for method, numbers and the libtorrent
-//! companion (`ttff_libtorrent.cpp`, same JSON contract).
+//! docs/ttff-results.md for method and numbers. The libtorrent
+//! arms run an external prebuilt harness binary (`--lt-bin`, same
+//! JSON contract); no C++ source lives in this repo.
 //!
 //! Subcommands:
 //!   gen    --out DIR [--secs 40] [--mbps 5] [--piece-kib 256]
@@ -19,7 +20,7 @@
 //!   run    --engine rqbit|seq --magnet M --work DIR
 //!          --duration-secs S   one measured virtual-player run, JSON
 //!   bench  --out DIR [--reps-loopback 5] [--reps-shaped 8]
-//!          [--lt-prefix DIR] [--arms rqbit,seq,lt-deadline,lt-seq]
+//!          [--lt-bin PATH] [--arms rqbit,seq,lt-deadline,lt-seq]
 //!          orchestrates tracker+2 seeders+clients, writes
 //!          results.jsonl and prints a p50/p95 markdown table.
 //!
@@ -761,7 +762,7 @@ fn run_client(
             c
         }
         "lt-deadline" | "lt-seq" => {
-            let bin = lt_bin.ok_or::<BoxErr>("libtorrent binary not built".into())?;
+            let bin = lt_bin.ok_or::<BoxErr>("libtorrent harness binary not provided".into())?;
             let mut c = Command::new(bin);
             c.args([
                 "--mode",
@@ -815,35 +816,6 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
 }
 
-fn build_libtorrent(out: &Path, prefix: &Path) -> Res<PathBuf> {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/ttff_libtorrent.cpp");
-    let bin = out.join("ttff_libtorrent");
-    let libdir = prefix.join("usr/lib/x86_64-linux-gnu");
-    let status = Command::new("g++")
-        .args(["-O2", "-std=c++17", "-fexceptions"])
-        .arg(format!("-I{}", prefix.join("usr/include").display()))
-        .args([
-            "-DTORRENT_LINKING_SHARED",
-            "-DBOOST_ASIO_ENABLE_CANCELIO",
-            "-DBOOST_ASIO_NO_DEPRECATED",
-            "-DTORRENT_USE_OPENSSL",
-            "-DTORRENT_USE_LIBCRYPTO",
-            "-DTORRENT_SSL_PEERS",
-            "-DOPENSSL_NO_SSL2",
-        ])
-        .arg(&src)
-        .arg("-o")
-        .arg(&bin)
-        .arg(format!("-L{}", libdir.display()))
-        .args(["-ltorrent-rasterbar", "-lssl", "-lcrypto"])
-        .arg(format!("-Wl,-rpath,{}", libdir.display()))
-        .status()?;
-    if !status.success() {
-        return Err("g++ libtorrent harness failed".into());
-    }
-    Ok(bin)
-}
-
 fn bench(args: &[String]) -> Res<()> {
     let out = PathBuf::from(arg_or(args, "--out", "/tmp/telaneutra-ttff"));
     let reps_loopback: usize = parse(&arg_or(args, "--reps-loopback", "5"), "reps")?;
@@ -864,19 +836,16 @@ fn bench(args: &[String]) -> Res<()> {
     let duration_secs = json_num(&meta, "duration_secs").unwrap_or(40.0) as u64;
     let torrent = out.join("movie.torrent");
 
-    // libtorrent arm: built only when a prefix (extracted .debs or a
-    // system install laid out as usr/...) is given; otherwise the
-    // arms are recorded as skipped, never faked.
-    let lt_bin = match arg(args, "--lt-prefix") {
-        Some(prefix) => Some(build_libtorrent(&out, Path::new(&prefix))?),
-        None => None,
-    };
+    // libtorrent arms: external prebuilt harness only (`--lt-bin`);
+    // this repo is Rust-only, so nothing here compiles C++. Without
+    // it the arms are recorded as skipped, never faked.
+    let lt_bin = arg(args, "--lt-bin").map(PathBuf::from);
     let arms: Vec<String> = arms
         .into_iter()
         .filter(|a| {
             let keep = lt_bin.is_some() || !a.starts_with("lt-");
             if !keep {
-                eprintln!("skipping {a}: no --lt-prefix (libtorrent not available)");
+                eprintln!("skipping {a}: no --lt-bin (external libtorrent harness not provided)");
             }
             keep
         })

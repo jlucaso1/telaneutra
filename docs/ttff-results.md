@@ -1,9 +1,11 @@
 # TTFF benchmark: resultados (rqbit vs libtorrent vs sequencial)
 
 Execução de 2026-12-26 sobre `docs/ttff-benchmark.md`. Harness em
-`crates/telaneutra-torrent/examples/ttff_bench.rs` +
-`ttff_libtorrent.cpp`. Números reais de swarm local legal; nada de
-swarm público. Limitações declaradas no fim — ler antes de decidir.
+`crates/telaneutra-torrent/examples/ttff_bench.rs`; o braço
+libtorrent roda um binário externo pré-compilado (`--lt-bin`, mesmo
+contrato JSON) — nenhum fonte C++ vive neste repo, que é 100% Rust.
+Números reais de swarm local legal; nada de swarm público.
+Limitações declaradas no fim — ler antes de decidir.
 
 ## TL;DR / decisão fundamentada
 
@@ -119,10 +121,10 @@ swarm público. Limitações declaradas no fim — ler antes de decidir.
   sistema**: `apt-get download` (sem sudo) de
   `libtorrent-rasterbar-dev`/`libtorrent-rasterbar2.0t64`
   2.0.10-1.1build2 + `libboost1.83-dev` + `libssl-dev`,
-  extraídos com `dpkg-deb -x` num prefixo local; o harness
-  compila contra esse prefixo (`--lt-prefix`) com rpath.
-  Sem prefixo, os braços `lt-*` são pulados e declarados,
-  nunca simulados.
+  extraídos com `dpkg-deb -x` num prefixo local; o cliente
+  libtorrent foi compilado contra esse prefixo com rpath, fora
+  deste repo. Sem `--lt-bin`, os braços `lt-*` são pulados e
+  declarados, nunca simulados.
 
 ## Números (p50 / p95)
 
@@ -222,13 +224,27 @@ apt-get download libtorrent-rasterbar-dev libtorrent-rasterbar2.0t64 \
   libboost-system-dev libboost1.83-dev libssl-dev
 for d in *.deb; do dpkg-deb -x "$d" root; done
 
+# harness libtorrent: fonte C++ externo a este repo (não versionado
+# aqui). Compile fora do repo contra o prefixo e passe só o binário:
+#   g++ -O2 -std=c++17 -fexceptions -I/tmp/lt/root/usr/include \
+#     -DTORRENT_LINKING_SHARED -DBOOST_ASIO_ENABLE_CANCELIO \
+#     -DBOOST_ASIO_NO_DEPRECATED -DTORRENT_USE_OPENSSL \
+#     -DTORRENT_USE_LIBCRYPTO -DTORRENT_SSL_PEERS -DOPENSSL_NO_SSL2 \
+#     /caminho/externo/ttff_libtorrent.cpp -o /tmp/ttff_libtorrent \
+#     -L/tmp/lt/root/usr/lib/x86_64-linux-gnu \
+#     -ltorrent-rasterbar -lssl -lcrypto \
+#     -Wl,-rpath,/tmp/lt/root/usr/lib/x86_64-linux-gnu
+# Contrato do binário: --mode deadline|seq --magnet M --work DIR
+# --duration-secs S; última linha do stdout é o JSON do run, mesmo
+# contrato dos braços Rust.
+
 export PATH="$HOME/.forge/bin:$HOME/.cargo/bin:$PATH"
 export FORGE_ALLOW_UNTRUSTED_BACKEND=1
 forge build -p telaneutra-torrent --example ttff_bench
 ./target/debug/examples/ttff_bench bench --out /tmp/telaneutra-ttff \
-  --reps-loopback 5 --reps-shaped 8 --lt-prefix /tmp/lt/root
+  --reps-loopback 5 --reps-shaped 8 --lt-bin /tmp/ttff_libtorrent
 # saída: tabela p50/p95 + /tmp/telaneutra-ttff/results.jsonl (1 linha/run)
 ```
 
-Sem `--lt-prefix`, roda só `rqbit`/`seq` e declara os braços
+Sem `--lt-bin`, roda só `rqbit`/`seq` e declara os braços
 libtorrent pulados.
