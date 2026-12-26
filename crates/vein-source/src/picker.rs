@@ -15,8 +15,13 @@
 //! 4. **Lookahead** — sequential window after the critical zone; fills the
 //!    buffer in playback order.
 //! 5. **Background** — everything else, rarest-first (availability
-//!    ascending, zero-availability last, piece index as tie-break) so the
-//!    swarm stays healthy without hurting playback.
+//!    ascending, zero-availability last, piece index as tie-break).
+//!    Background is picked only once every window piece (head, tail,
+//!    critical, lookahead) is already *have*: while any deadline piece
+//!    is missing, background bytes are bandwidth stolen from playback
+//!    (dilution), so the picker never spends a slot on them. Streaming
+//!    therefore does not download the whole file; background fills only
+//!    true surplus (fully buffered / paused / near EOF).
 //!
 //! Deadlines: head/tail are due now; critical/lookahead pieces are due
 //! when the playhead reaches them at the current bitrate
@@ -266,12 +271,22 @@ pub fn pick(input: &PickerInput<'_>, config: &PickerConfig) -> Vec<PieceRequest>
     duplicates.truncate(config.max_duplicates_per_pick);
 
     // --- fresh picks, zone order, rarest-first only in background
+    // Anti-dilution gate: background waits until the whole deadline
+    // window is have (in-flight does not count; those bytes have not
+    // arrived yet and still compete for the same bandwidth).
+    let window_missing = input
+        .have
+        .iter_missing()
+        .any(|piece| classify(piece, input, config) != Zone::Background);
     let mut candidates: Vec<(Zone, u64, u32)> = Vec::new(); // (zone, sort key, piece)
     for piece in input.have.iter_missing() {
         if in_flight_pieces.contains(&piece) {
             continue;
         }
         let zone = classify(piece, input, config);
+        if window_missing && zone == Zone::Background {
+            continue;
+        }
         let key = match zone {
             // Sequential within head/tail/critical/lookahead.
             Zone::Head | Zone::Tail | Zone::Critical | Zone::Lookahead => piece as u64,
@@ -567,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn pick_is_deterministic_and_complete_when_nothing_have() {
+    fn pick_is_deterministic_and_window_only_when_nothing_have() {
         let have = PieceBitmap::new(100);
         let mut cfg = config();
         cfg.max_inflight = 200;
@@ -575,10 +590,51 @@ mod tests {
         let a = pick(&inp, &cfg);
         let b = pick(&inp, &cfg);
         assert_eq!(a, b);
-        assert_eq!(a.len(), 100, "every missing piece picked exactly once");
+        // Head 0,1 + tail 98,99 + critical/lookahead up to piece 19
+        // (20 s lookahead at 1 piece/s); background 20..98 is gated
+        // until the window is have, so streaming never dilutes
+        // bandwidth into the rest of the file.
+        assert!(a.iter().all(|r| r.zone != Zone::Background));
         let mut seen: Vec<u32> = a.iter().map(|r| r.piece).collect();
         seen.sort_unstable();
-        assert_eq!(seen, (0..100).collect::<Vec<_>>());
+        seen.dedup();
+        let mut expected: Vec<u32> = (0..20).collect();
+        expected.extend([98, 99]);
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn background_waits_for_window_have_not_just_inflight() {
+        // Window pieces all in flight but not have: still no background.
+        let have = PieceBitmap::new(100);
+        let cfg = config();
+        let flying: Vec<InFlight> = (0..20)
+            .chain([98, 99])
+            .map(|piece| InFlight {
+                piece,
+                copies: 1,
+                requested_at_ms: 10_000,
+                deadline_ms: 10_000,
+            })
+            .collect();
+        let mut wide = cfg;
+        wide.max_inflight = 200;
+        let inp = input(&have, &flying, 0);
+        assert!(
+            pick(&inp, &wide)
+                .iter()
+                .all(|r| r.zone != Zone::Background),
+            "in-flight window pieces still compete for bandwidth"
+        );
+        // Once the window is have, background fills surplus slots.
+        let mut have = PieceBitmap::new(100);
+        for piece in (0..20).chain([98, 99]) {
+            have.set(piece);
+        }
+        let inp = input(&have, &[], 0);
+        let picks = pick(&inp, &wide);
+        assert!(!picks.is_empty());
+        assert!(picks.iter().all(|r| r.zone == Zone::Background));
     }
 
     #[test]

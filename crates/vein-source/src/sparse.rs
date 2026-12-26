@@ -84,6 +84,9 @@ struct State {
     generation: u64,
     bitrate_bps: u64,
     last_drive_piece: Option<u32>,
+    /// Last desired set sent to the engine (file-local pieces), so an
+    /// unchanged window is not re-sent on every drive.
+    last_desired: Vec<PieceRequest>,
 }
 
 pub struct SparseReader {
@@ -175,6 +178,7 @@ impl SparseReader {
                 generation: 0,
                 bitrate_bps: config.bitrate_bps,
                 last_drive_piece: None,
+                last_desired: Vec::new(),
             }),
         })
     }
@@ -263,14 +267,19 @@ impl SparseReader {
         Ok(arrived)
     }
 
-    /// Runs the picker once and issues its requests to the engine
-    /// (fresh picks, critical-only duplicates, and deadline
-    /// re-prioritisation of in-flight window pieces).
-    /// Returns how many requests were sent.
+    /// Runs the picker once and sends the engine the *full* desired
+    /// set for this generation: fresh picks, critical-only duplicates
+    /// and every in-flight window piece with its current deadline.
+    /// The set replaces the previous one (see
+    /// [`TorrentEngine::request`]), so adapters always see the whole
+    /// deadline window — never an incremental batch from which a
+    /// still-missing head/tail/critical piece has silently vanished.
+    /// An unchanged set is not re-sent. Returns how many requests
+    /// were sent (0 when unchanged).
     pub fn drive(&self) -> Result<usize> {
         self.poll()?;
         let availability = self.engine.availability();
-        let (requests, generation, previously_in_flight) = {
+        let (requests, generation, previously_in_flight, unchanged) = {
             let mut st = self.lock();
             let now = (self.clock)();
             let buffered = self.buffered_ahead_locked(&st);
@@ -292,10 +301,13 @@ impl SparseReader {
                 now_ms: now,
             };
             let picks = picker::pick(&input, &self.config.picker);
-            // Deadline re-prioritisation for in-flight window pieces,
-            // computed while `input` borrows the bitmap, applied below.
+            // In-flight window pieces carried into the desired set with
+            // recomputed zone/deadline, computed while `input` borrows
+            // the bitmap, applied below. Background in-flight pieces
+            // (picked in a surplus moment, window since moved) are
+            // dropped from the set: they must not keep competing.
             let picked: std::collections::HashSet<u32> = picks.iter().map(|p| p.piece).collect();
-            let reprioritise: Vec<PieceRequest> = in_flight
+            let carry: Vec<PieceRequest> = in_flight
                 .iter()
                 .filter(|flight| !picked.contains(&flight.piece))
                 .filter_map(|flight| {
@@ -303,11 +315,14 @@ impl SparseReader {
                     if zone == Zone::Background {
                         return None;
                     }
-                    let deadline = picker::deadline_ms(flight.piece, &input, &self.config.picker);
-                    (deadline != flight.deadline_ms).then_some(PieceRequest {
+                    Some(PieceRequest {
                         piece: flight.piece,
                         zone,
-                        deadline_ms: deadline,
+                        deadline_ms: picker::deadline_ms(
+                            flight.piece,
+                            &input,
+                            &self.config.picker,
+                        ),
                         duplicate: false,
                     })
                 })
@@ -341,18 +356,26 @@ impl SparseReader {
                 }
                 requests.push(pick);
             }
-            for request in reprioritise {
+            for request in carry {
                 if let Some(existing) = st.in_flight.get_mut(&request.piece) {
                     existing.deadline_ms = request.deadline_ms;
                 }
                 requests.push(request);
             }
+            // Priority order for deadline engines: zone, then earliest
+            // deadline, then piece; duplicates ahead of the plain
+            // request for the same piece.
+            requests.sort_by_key(|r| (r.zone, r.deadline_ms, r.piece, !r.duplicate));
             st.last_drive_piece = Some(self.local_piece_of(st.playhead.min(self.file_len)));
             let previously: std::collections::HashSet<u32> =
                 in_flight.iter().map(|f| f.piece).collect();
-            (requests, st.generation, previously)
+            let unchanged = requests == st.last_desired;
+            if !unchanged {
+                st.last_desired = requests.clone();
+            }
+            (requests, st.generation, previously, unchanged)
         };
-        if requests.is_empty() {
+        if unchanged {
             return Ok(0);
         }
         let translated: Vec<PieceRequest> = requests
@@ -368,6 +391,7 @@ impl SparseReader {
             // instead of believing they are in flight forever.
             let mut st = self.lock();
             if st.generation == generation {
+                st.last_desired.clear();
                 for request in &requests {
                     if request.duplicate {
                         if let Some(existing) = st.in_flight.get_mut(&request.piece) {
@@ -411,6 +435,7 @@ impl SparseReader {
             st.expected_next = st.playhead;
             st.in_flight.clear();
             st.last_drive_piece = None;
+            st.last_desired.clear();
             old
         };
         self.engine.cancel_generation(old_generation);
@@ -762,6 +787,30 @@ mod tests {
         assert_eq!(by_piece(19).zone, Zone::Tail);
         assert_eq!(by_piece(10).deadline_ms, 10_000);
         assert_eq!(by_piece(13).deadline_ms, 13_000);
+    }
+
+    #[test]
+    fn drive_sends_full_desired_set_and_skips_unchanged() {
+        let engine = FakeEngine::new(data(), 1_000);
+        let reader = SparseReader::new(engine.clone(), 0, 20_000, config()).unwrap();
+        let first = reader.drive().unwrap();
+        assert!(first > 0);
+        // Unchanged window: nothing re-sent.
+        assert_eq!(reader.drive().unwrap(), 0);
+        assert_eq!(engine.requests().len(), 1);
+        // Head arrives; next set still carries every other missing
+        // window piece (tail + critical), not just fresh picks.
+        engine.release(0);
+        reader.drive().unwrap();
+        let (_, set) = engine.requests().pop().unwrap();
+        let pieces: Vec<u32> = set.iter().map(|r| r.piece).collect();
+        assert!(!pieces.contains(&0), "have piece leaves the set");
+        assert!(pieces.contains(&19), "tail carried: {pieces:?}");
+        assert!(pieces.contains(&1), "critical carried: {pieces:?}");
+        assert!(
+            set.iter().all(|r| r.zone != Zone::Background),
+            "no background while window missing: {set:?}"
+        );
     }
 
     #[test]
