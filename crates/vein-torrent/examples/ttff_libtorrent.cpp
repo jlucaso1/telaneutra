@@ -82,7 +82,16 @@ struct Player {
 
     bool wait_piece(int piece, double timeout_ms) {
         auto t0 = Clock::now();
+        double last_log = -1000;
         while (!handle.have_piece(lt::piece_index_t(piece))) {
+            if (std::getenv("TTFF_LT_DEBUG") && ms_since(t0) - last_log > 1000) {
+                last_log = ms_since(t0);
+                auto st = handle.status();
+                std::fprintf(stderr,
+                    "wait piece %d t=%.0f done=%lld rate=%d peers=%d state=%d\n",
+                    piece, last_log, (long long)st.total_done,
+                    st.download_rate, st.num_peers, (int)st.state);
+            }
             if (ms_since(t0) > timeout_ms) return false;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -158,6 +167,10 @@ int main(int argc, char** argv) {
     params.storage_mode = lt::storage_mode_sparse;
     if (!player.deadline_mode)
         params.flags |= lt::torrent_flags::sequential_download;
+    // NOTE: starting paused blocks metadata fetch in libtorrent
+    // 2.0.10 (verified), so the policy is applied right after
+    // metadata; the initial background request burst is part of
+    // what this arm measures.
     params.flags &= ~lt::torrent_flags::paused;
     player.handle = session.add_torrent(std::move(params), ec);
     if (ec) { std::fprintf(stderr, "add: %s\n", ec.message().c_str()); return 1; }
