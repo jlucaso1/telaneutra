@@ -7,8 +7,9 @@
 //! prove is a real VAAPI/Vulkan driver accepting the surface; that
 //! needs hardware (see docs/hwdec.md).
 //!
-//! Scenarios are selected by environment variables the fake reads at
-//! call time, so they run sequentially in one test.
+//! Scenarios are selected by a file the fake reads at call time
+//! (environment variables do not reach the fake DLL's C runtime on
+//! Windows), so they run sequentially in one test.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -26,7 +27,19 @@ const FAKE_C: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
 
-static int env_on(const char *name) { const char *v = getenv(name); return v && v[0] == '1'; }
+/* Scenario flags come from a file, not the environment: on Windows
+   Rust set_var (Win32) does not update the C runtime environ copy
+   the fake DLL getenv reads, so env scenarios silently never fired
+   there. The test rewrites this file before each scenario. */
+static int env_on(const char *name) {
+    FILE *f = fopen("vein-hwdec-scenario.txt", "r");
+    if (!f) return 0;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    return strstr(buf, name) != NULL;
+}
 
 /* Fake pixel formats (names are the contract, values are ours). */
 enum { FMT_VAAPI = 1001, FMT_NV12 = 1002, FMT_P010 = 1003,
@@ -298,17 +311,9 @@ const SCENARIO_VARS: &[&str] = &[
 /// Set exactly the given scenario vars. Single-threaded test, and
 /// the fake reads them at call time in this same process.
 fn scenario(vars: &[&str]) {
-    for var in SCENARIO_VARS {
-        // SAFETY: this test binary runs scenarios sequentially in one
-        // test; no other thread reads the environment concurrently.
-        unsafe {
-            if vars.contains(var) {
-                std::env::set_var(var, "1");
-            } else {
-                std::env::remove_var(var);
-            }
-        }
-    }
+    // The fake reads this file at call time (see env_on in FAKE_C);
+    // env vars do not reach the fake DLL's C runtime on Windows.
+    std::fs::write("vein-hwdec-scenario.txt", vars.join("\n")).expect("write scenario file");
 }
 
 fn load() -> Ffmpeg {
