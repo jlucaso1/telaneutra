@@ -12,4 +12,4 @@ description = "Decode-only FFmpeg (LGPL) binding loaded dynamically at runtime; 
 # dlopen'ed at runtime (see src/sys.rs), so building never needs FFmpeg
 # headers, pkg-config, or the libraries present.
 libloading = { workspace = true }
-telaneutra-video = { path = "../telaneutra-video" }
+telaneutra-video = { path = "../telaneutra-video", default-features = false }

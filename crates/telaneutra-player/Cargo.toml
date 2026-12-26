@@ -8,6 +8,6 @@ description = "Playback pipeline glue: source range reader -> Matroska demux -> 
 
 
 [dependencies]
-telaneutra-source = { path = "../telaneutra-source" }
-telaneutra-video = { path = "../telaneutra-video" }
-telaneutra-decode = { path = "../telaneutra-decode" }
+telaneutra-source = { path = "../telaneutra-source", default-features = false }
+telaneutra-video = { path = "../telaneutra-video", default-features = false }
+telaneutra-decode = { path = "../telaneutra-decode", default-features = false }

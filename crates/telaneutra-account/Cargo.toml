@@ -10,7 +10,6 @@ description = "Unofficial Stremio-account compatibility: link/password login, ad
 [dependencies]
 serde_json = { workspace = true }
 ureq = { workspace = true }
-rustls = { workspace = true }
 
 [lints.clippy]
 unwrap_used = "deny"

@@ -25,13 +25,21 @@ repository = "https://github.com/jlucaso1/telaneutra"
 risco = { git = "https://github.com/jlucaso1/risco", rev = "094f58aea8f4effb6571d1b26ad133e66ce39944", default-features = false, features = ["window", "input", "textures", "text", "wake"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
-# rustls-no-provider + explicit ring provider in each transport: ureq's
-# "rustls" feature bundles aws-lc-rs, whose aws-lc-sys C build dominates
-# compile time and binary size. ring covers the TLS suites addon,
-# account and debrid servers use. gzip stays: addon catalogs are large
-# JSON and servers only compress when the client advertises it.
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# One TLS stack for the shipped binary: rustls with the aws-lc-rs
+# provider everywhere. librqbit already forces that provider into the
+# final binary (reqwest/rustls for https trackers, and its sha1-ring
+# feature is aws-lc-rs despite the name; see vein-torrent), so ureq
+# taking the same provider deletes the second crypto stack (ring)
+# instead of adding one. ureq's "rustls" feature is exactly that
+# provider plus the bundled WebPKI roots the transports relied on.
+# Measured stripped: shipped binary 7,949,872 -> 7,443,992 bytes.
+# The torrent-less shell build pays aws-lc-sys instead of ring
+# (2,503,576 -> 3,268,512 bytes); if that SKU ships, provider choice
+# becomes a per-SKU feature instead of a workspace constant. gzip stays:
+# addon catalogs are large JSON and servers only compress when the
+# client advertises it. No "json": transports send/read raw bytes and
+# parse with serde_json themselves.
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 libloading = { version = "0.8", default-features = false }
 
 [profile.release]

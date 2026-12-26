@@ -14,15 +14,16 @@ default = ["librqbit"]
 librqbit = ["dep:librqbit", "dep:tokio"]
 
 [dependencies]
-telaneutra-source = { path = "../telaneutra-source" }
+telaneutra-source = { path = "../telaneutra-source", default-features = false }
 # default-features=false drops http-api-client, but a TLS feature is
 # mandatory: without one, librqbit-sha1-wrapper fails to compile
 # (assert_cfg: exactly one of sha1-crypto-hash / sha1-ring).
 # rust-tls = reqwest/rustls for https trackers; despite the name,
-# sha1-ring is aws-lc-rs, so wiring torrent into the binary brings
-# aws-lc back alongside ureq's ring provider (see workspace Cargo.toml)
-# and the provider choice should be revisited then. default-tls would
-# swap SHA-1 to crypto-hash (system OpenSSL) and keep reqwest/rustls,
+# sha1-ring is aws-lc-rs, and reqwest's rustls feature selects the
+# aws-lc-rs provider too, so this crate is what puts aws-lc-sys in the
+# shipped binary. ureq therefore uses the same provider (see workspace
+# Cargo.toml): one rustls, one crypto stack. default-tls would swap
+# SHA-1 to crypto-hash (system OpenSSL) and add a second TLS stack,
 # so it saves nothing.
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"], optional = true }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "sync", "io-util"], optional = true }
