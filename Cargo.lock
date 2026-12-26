@@ -3228,6 +3228,10 @@ dependencies = [
  "vein-account",
  "vein-addon",
  "vein-core",
+ "vein-player",
+ "vein-source",
+ "vein-torrent",
+ "vein-video",
 ]
 
 [[package]]

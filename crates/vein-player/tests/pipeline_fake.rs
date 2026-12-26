@@ -890,3 +890,30 @@ fn presenter_dropped_feedback_is_counted_not_credited_as_ttff() {
     assert_eq!(metrics.ttff, None, "dropped frame is not TTFF");
     assert_eq!(PresentFeedback::dropped().outcome, PresentOutcome::Dropped);
 }
+
+#[test]
+fn full_queue_satisfies_buffering_when_threshold_exceeds_queue_span() {
+    // Regression: 12 queued frames at 40 ms span 480 ms, below the
+    // 750 ms startup threshold. Buffering must start playing on a
+    // full queue instead of deadlocking (presenting is the only way
+    // to drain it and demux further).
+    let bytes = build_mkv(4, &[]);
+    let mut config = test_config();
+    config.buffer = BufferPolicy::new(
+        TimeDelta::from_millis(750),
+        TimeDelta::from_secs(3),
+        TimeDelta::from_millis(750),
+        TimeDelta::from_secs(10),
+    )
+    .expect("policy");
+    config.scheduler.max_queued = 12;
+    config.frame_pool_capacity = 16;
+    let mut player = AnyPlayer::new(config, FakeFactory::new(HwMode::Works)).expect("player");
+    player
+        .open(MemoryReader::from(bytes), mono_ms(0))
+        .expect("open");
+    let outcome = player.pump(mono_ms(0)).expect("pump");
+    assert_eq!(player.state(), StateKind::Playing);
+    assert_eq!(outcome.queued_frames, 12);
+    assert!(outcome.buffered < TimeDelta::from_millis(750));
+}

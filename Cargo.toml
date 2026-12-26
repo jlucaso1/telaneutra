@@ -10,6 +10,7 @@ members = [
   "crates/vein-decode",
   "crates/vein-torrent",
   "crates/vein-player",
+  "crates/vein-audio",
 ]
 
 [workspace.package]
@@ -18,10 +19,10 @@ license = "MIT"
 repository = "https://github.com/jlucaso1/veinstream"
 
 [workspace.dependencies]
-# Not the "app" preset: it adds textures/image/vector/paint/mesh3d,
-# none of which the shell uses yet (present is Scene rects + bitmap
-# font). Re-add textures when the player presents video frames.
-risco = { git = "https://github.com/jlucaso1/risco", rev = "094f58aea8f4effb6571d1b26ad133e66ce39944", default-features = false, features = ["window", "input", "text", "wake"] }
+# Only what the shell uses: window/input, textured layers for video
+# frames, bitmap text, redraw wake. The `app` preset also pulled
+# mesh3d/paint/vector and soft-present, none of which vein-ui calls.
+risco = { git = "https://github.com/jlucaso1/risco", rev = "094f58aea8f4effb6571d1b26ad133e66ce39944", default-features = false, features = ["window", "input", "textures", "text", "wake"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # rustls-no-provider + explicit ring provider in each transport: ureq's

@@ -826,7 +826,16 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         if session.scheduler.queued() == 0 {
             return false;
         }
-        self.buffered_at(now) >= self.threshold(session.buffer_reason) || session.decoder_eos
+        // A full scheduler queue also satisfies buffering: buffered
+        // media is the decoded queue's span, so when the queue holds
+        // fewer seconds than the threshold (12 frames at 25 fps is
+        // 480 ms against a 750 ms startup threshold) waiting cannot
+        // add media — only presenting drains the queue and lets the
+        // pump demux ahead. Without this, such configs deadlock in
+        // Buffering forever.
+        self.buffered_at(now) >= self.threshold(session.buffer_reason)
+            || session.decoder_eos
+            || session.scheduler.queued() >= self.config.scheduler.max_queued
     }
 
     fn stream_ended(&self, now: MonotonicInstant) -> bool {
