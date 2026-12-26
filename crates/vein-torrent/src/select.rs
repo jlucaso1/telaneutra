@@ -1,0 +1,221 @@
+//! Which file inside the torrent to stream.
+//!
+//! Addons usually know the exact `fileIdx`; when they do not, the sane
+//! default for a movie/episode pack is the largest video file, skipping
+//! samples/trailers that would otherwise win on a single-file torrent's
+//! neighbour. Selection is a pure function of the file list so it is
+//! testable without metadata from a swarm.
+
+use vein_source::TorrentFile;
+
+use crate::error::{Result, TorrentError};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FileSelection {
+    /// Exact index into the metadata file list (addon `fileIdx`).
+    Index(usize),
+    /// Largest file with a video extension, samples/trailers deprioritised.
+    #[default]
+    LargestVideo,
+    /// Largest file regardless of extension.
+    Largest,
+    /// First file whose path contains this (case-insensitive) substring.
+    NameContains(String),
+}
+
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "wmv", "flv", "mpg", "mpeg",
+];
+
+fn is_video(path: &str) -> bool {
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    // Extension must be the last path component's suffix, not a directory's.
+    if ext.contains(['/', '\\']) {
+        return false;
+    }
+    VIDEO_EXTENSIONS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+fn looks_like_sample(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    name.contains("sample") || name.contains("trailer") || name.starts_with("rarbg")
+}
+
+/// Resolves `selection` against `files`. `hint` is the magnet's BEP 53
+/// `so=` index: it applies only to the automatic selections
+/// ([`FileSelection::LargestVideo`] / [`FileSelection::Largest`]) and only
+/// when it points at a real file — an explicit caller choice always wins.
+pub fn select_file(
+    files: &[TorrentFile],
+    selection: &FileSelection,
+    hint: Option<usize>,
+) -> Result<usize> {
+    if files.is_empty() {
+        return Err(TorrentError::NoFileSelected(
+            "torrent metadata lists no files".into(),
+        ));
+    }
+    match selection {
+        FileSelection::Index(index) => {
+            if *index < files.len() {
+                Ok(*index)
+            } else {
+                Err(TorrentError::NoFileSelected(format!(
+                    "file index {index} out of range ({} files)",
+                    files.len()
+                )))
+            }
+        }
+        FileSelection::NameContains(needle) => {
+            let needle = needle.to_ascii_lowercase();
+            files
+                .iter()
+                .position(|f| f.path.to_ascii_lowercase().contains(&needle))
+                .ok_or_else(|| {
+                    TorrentError::NoFileSelected(format!("no file path contains {needle:?}"))
+                })
+        }
+        FileSelection::LargestVideo | FileSelection::Largest => {
+            if let Some(index) = hint.filter(|i| *i < files.len()) {
+                return Ok(index);
+            }
+            largest(files, matches!(selection, FileSelection::LargestVideo))
+        }
+    }
+}
+
+fn largest(files: &[TorrentFile], video_only: bool) -> Result<usize> {
+    // Rank: real content before samples, then size. Ties keep the earlier
+    // index so the choice is deterministic for a given file list.
+    let mut best: Option<(bool, u64, usize)> = None;
+    for (index, file) in files.iter().enumerate() {
+        if video_only && !is_video(&file.path) {
+            continue;
+        }
+        let candidate = (!looks_like_sample(&file.path), file.len, index);
+        let better = match best {
+            None => true,
+            Some((best_real, best_len, _)) => (candidate.0, candidate.1) > (best_real, best_len),
+        };
+        if better {
+            best = Some(candidate);
+        }
+    }
+    match best {
+        Some((_, _, index)) => Ok(index),
+        None if video_only => Err(TorrentError::NoFileSelected(
+            "no video file in torrent (use Largest or an explicit index)".into(),
+        )),
+        None => Err(TorrentError::NoFileSelected("no files".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn files(specs: &[(&str, u64)]) -> Vec<TorrentFile> {
+        let mut offset = 0;
+        specs
+            .iter()
+            .map(|(path, len)| {
+                let file = TorrentFile {
+                    path: (*path).to_string(),
+                    len: *len,
+                    offset,
+                };
+                offset += len;
+                file
+            })
+            .collect()
+    }
+
+    #[test]
+    fn explicit_index_wins_and_is_bounds_checked() {
+        let list = files(&[("a.mkv", 10), ("b.mkv", 999)]);
+        assert_eq!(
+            select_file(&list, &FileSelection::Index(0), Some(1)).unwrap(),
+            0
+        );
+        assert!(matches!(
+            select_file(&list, &FileSelection::Index(2), None),
+            Err(TorrentError::NoFileSelected(_))
+        ));
+    }
+
+    #[test]
+    fn largest_video_skips_subtitles_and_samples() {
+        let list = files(&[
+            ("Movie/sample.mkv", 50_000_000),
+            ("Movie/movie.srt", 90_000_000),
+            ("Movie/movie.mkv", 2_000_000_000),
+            ("Movie/poster.jpg", 5_000_000),
+            ("Movie/trailer.mp4", 80_000_000),
+        ]);
+        assert_eq!(
+            select_file(&list, &FileSelection::LargestVideo, None).unwrap(),
+            2
+        );
+        // Largest ignores extensions entirely.
+        assert_eq!(
+            select_file(&list, &FileSelection::Largest, None).unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn sample_only_torrent_still_selects_the_sample() {
+        let list = files(&[("sample.mkv", 10), ("readme.txt", 999)]);
+        assert_eq!(
+            select_file(&list, &FileSelection::LargestVideo, None).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn no_video_is_an_error_not_a_guess() {
+        let list = files(&[("album.flac", 10), ("cover.jpg", 5)]);
+        assert!(matches!(
+            select_file(&list, &FileSelection::LargestVideo, None),
+            Err(TorrentError::NoFileSelected(_))
+        ));
+        assert_eq!(
+            select_file(&list, &FileSelection::Largest, None).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn hint_applies_to_automatic_selection_only_when_valid() {
+        let list = files(&[("ep1.mkv", 100), ("ep2.mkv", 200)]);
+        assert_eq!(
+            select_file(&list, &FileSelection::LargestVideo, Some(0)).unwrap(),
+            0
+        );
+        // Out-of-range hint is ignored, not an error.
+        assert_eq!(
+            select_file(&list, &FileSelection::LargestVideo, Some(9)).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn name_contains_is_case_insensitive() {
+        let list = files(&[("Show/S01E01.mkv", 100), ("Show/S01E02.MKV", 100)]);
+        assert_eq!(
+            select_file(&list, &FileSelection::NameContains("s01e02".into()), None).unwrap(),
+            1
+        );
+        assert!(select_file(&list, &FileSelection::NameContains("s02".into()), None).is_err());
+    }
+
+    #[test]
+    fn empty_file_list_is_an_error() {
+        assert!(select_file(&[], &FileSelection::Largest, None).is_err());
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "vein-torrent"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Torrent session for veinstream: magnet/info-hash in, streaming RangeReader out, engine behind a trait (librqbit adapter)."
+
+
+[features]
+default = ["librqbit"]
+# Real engine. Disable for the trait + fake only (no tokio, no network stack):
+#   forge test --manifest-path crates/vein-torrent/Cargo.toml --no-default-features
+librqbit = ["dep:librqbit", "dep:tokio"]
+
+[dependencies]
+vein-source = { path = "../vein-source" }
+# default-features=false drops http-api-client, but a TLS feature is
+# mandatory: without one, librqbit-sha1-wrapper fails to compile
+# (assert_cfg: exactly one of sha1-crypto-hash / sha1-ring).
+# rust-tls = ring SHA-1 + reqwest/rustls (needed for https trackers).
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "io-util"], optional = true }
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
