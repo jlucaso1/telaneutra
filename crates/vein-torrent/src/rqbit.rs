@@ -34,8 +34,8 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use librqbit::limits::LimitsConfig;
 use librqbit::ListenerOptions;
+use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ManagedTorrent, Session, SessionOptions,
     TorrentStatsState, ValidatedTorrentMetaV1Info,
