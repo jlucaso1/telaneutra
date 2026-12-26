@@ -44,10 +44,31 @@ impl std::fmt::Debug for Ffmpeg {
 }
 
 impl Ffmpeg {
-    /// Load the system FFmpeg, refusing GPL/nonfree builds and
-    /// unsupported ABI pairs with typed errors.
+    /// Load a usable FFmpeg, resolving in order: an explicit
+    /// `TELANEUTRA_AVCODEC_PATH`/`TELANEUTRA_AVUTIL_PATH` pin, a
+    /// previously provisioned selective LGPL build in the local
+    /// cache (see [`crate::provision`]), then the system libraries.
+    /// GPL/nonfree builds and unsupported ABI pairs are refused
+    /// with typed errors wherever they are found; when the system
+    /// build is the problem, the error message explains the remedy
+    /// instead of just refusing. Use [`crate::availability`] when
+    /// the caller wants to offer the download itself.
     pub fn load() -> Result<Self, DecodeError> {
-        Self::accept(sys::load_system()?)
+        match crate::availability() {
+            crate::Availability::Ready { source, .. } => match source {
+                crate::FfmpegSource::Cache(dir) => {
+                    let (codec, util) =
+                        crate::cached_pair_in(&dir).ok_or_else(|| DecodeError::LibraryLoad {
+                            path: dir,
+                            message: "cached FFmpeg libraries disappeared".to_owned(),
+                        })?;
+                    Self::load_from(&codec, &util)
+                }
+                // Env pin and system both resolve through load_system.
+                _ => Self::accept(sys::load_system()?),
+            },
+            crate::Availability::NeedsProvision { problem } => Err(problem.into_decode_error()),
+        }
     }
 
     /// Load specific library files (a bundled selective LGPL build),

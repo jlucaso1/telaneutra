@@ -663,6 +663,15 @@ mod sys {
         ) {
             return load_from(Path::new(&codec), Path::new(&util));
         }
+        // A selective LGPL build provisioned into the local cache
+        // (telaneutra-decode's provision module owns the download;
+        // the cache convention is shared so one build serves video
+        // and audio) wins over the system libraries, which on most
+        // distributions are a GPL build this crate must refuse.
+        // The verdict is still enforced by the caller on every load.
+        if let Some((codec, util)) = cached_pair() {
+            return load_from(&codec, &util);
+        }
         let avutil_lib = first_loadable(
             "libavutil",
             &candidates("avutil", &[61, 60, 59, 58, 57, 56]),
@@ -672,6 +681,81 @@ mod sys {
             &candidates("avcodec", &[63, 62, 61, 60, 59, 58]),
         )?;
         load_from_libraries(avcodec_lib, avutil_lib)
+    }
+
+    /// The provisioned `(libavcodec, libavutil)` pair in the local
+    /// cache, mirroring telaneutra-decode's cache convention:
+    /// `TELANEUTRA_FFMPEG_CACHE` overrides the root, otherwise the
+    /// platform cache directory; the newest subdirectory holding
+    /// both libraries wins, then the root itself.
+    fn cached_pair() -> Option<(PathBuf, PathBuf)> {
+        fn pair_in(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+            let codec = candidates("avcodec", &[63, 62, 61, 60, 59, 58])
+                .into_iter()
+                .map(|name| dir.join(name))
+                .find(|path| path.is_file())?;
+            let util = candidates("avutil", &[61, 60, 59, 58, 57, 56])
+                .into_iter()
+                .map(|name| dir.join(name))
+                .find(|path| path.is_file())?;
+            Some((codec, util))
+        }
+        let root = cache_root()?;
+        let mut newest: Option<(std::time::SystemTime, (PathBuf, PathBuf))> = None;
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(pair) = pair_in(&path) else { continue };
+                let modified = entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                if newest.as_ref().is_none_or(|(seen, _)| modified >= *seen) {
+                    newest = Some((modified, pair));
+                }
+            }
+        }
+        newest.map(|(_, pair)| pair).or_else(|| pair_in(&root))
+    }
+
+    fn cache_root() -> Option<PathBuf> {
+        if let Ok(dir) = std::env::var("TELANEUTRA_FFMPEG_CACHE")
+            && !dir.is_empty()
+        {
+            return Some(PathBuf::from(dir));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|base| PathBuf::from(base).join("telaneutra").join("ffmpeg"))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Caches")
+                    .join("telaneutra")
+                    .join("ffmpeg")
+            })
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+                && !xdg.is_empty()
+            {
+                return Some(PathBuf::from(xdg).join("telaneutra").join("ffmpeg"));
+            }
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home)
+                    .join(".cache")
+                    .join("telaneutra")
+                    .join("ffmpeg")
+            })
+        }
     }
 
     fn candidates(lib: &str, majors: &[u32]) -> Vec<String> {
