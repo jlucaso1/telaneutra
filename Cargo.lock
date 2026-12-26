@@ -3190,6 +3190,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vein-player"
+version = "0.1.0"
+dependencies = [
+ "vein-decode",
+ "vein-source",
+ "vein-video",
+]
+
+[[package]]
 name = "vein-source"
 version = "0.1.0"
 dependencies = [
@@ -3216,6 +3225,10 @@ dependencies = [
  "vein-account",
  "vein-addon",
  "vein-core",
+ "vein-player",
+ "vein-source",
+ "vein-torrent",
+ "vein-video",
 ]
 
 [[package]]

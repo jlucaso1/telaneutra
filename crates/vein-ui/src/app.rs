@@ -14,6 +14,9 @@
 
 use vein_account::{Descriptor, LibraryItem as AccountItem, Password};
 use vein_core::{AddonRef, HardwareDecoding, Library, Preferences, Theme, Title};
+use vein_video::time::TimeDelta;
+
+use crate::playback::{OpenOptions, PlaybackCommand, Snapshot, StreamChoice};
 
 /// Top-level screens, in nav order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,6 +31,11 @@ pub enum Screen {
     Settings,
     /// Account sign-in (link first, password fallback).
     Login,
+    /// Stream choices for one work. Overlay screen: reached from a
+    /// work row, not from the nav column.
+    Streams,
+    /// Full-screen playback with HUD. Overlay screen.
+    Playback,
 }
 
 impl Screen {
@@ -49,6 +57,8 @@ impl Screen {
             Screen::Addons => "Addons",
             Screen::Settings => "Settings",
             Screen::Login => "Login",
+            Screen::Streams => "Streams",
+            Screen::Playback => "Playback",
         }
     }
 
@@ -86,6 +96,16 @@ pub enum Input {
     Text(char),
     /// Delete the last typed scalar.
     Backspace,
+    /// Playback: pause/resume toggle (Space/P in the shell).
+    TogglePause,
+    /// Playback: seek back 10 s (Left in the shell).
+    SeekBack,
+    /// Playback: seek forward 10 s (Right in the shell).
+    SeekForward,
+    /// Playback: cycle subtitle track (C in the shell).
+    CycleSubtitle,
+    /// Playback: stop and leave the player (S in the shell).
+    StopPlayback,
 }
 
 /// Work the UI thread must not do itself. Sent over a channel to the
@@ -118,6 +138,20 @@ pub enum Command {
     Logout,
     /// Persist preferences.
     SavePreferences(Preferences),
+    /// Ask every installed addon for streams for this work. The
+    /// references travel with the command because the worker does not
+    /// own the installed-addon list; their `Debug` stays masked.
+    LoadStreams {
+        /// Catalog work id.
+        work_id: String,
+        /// Media type (`movie`, `series`, ...).
+        media_type: String,
+        /// Installed addons to query, in list order.
+        addons: Vec<AddonRef>,
+    },
+    /// Playback engine command. The shell routes these to the
+    /// playback thread, not the worker.
+    Playback(PlaybackCommand),
 }
 
 /// Results from the worker, applied to state on the UI thread.
@@ -177,6 +211,35 @@ pub enum Event {
         /// Failure message.
         message: String,
     },
+    /// Streams collected from the addons for `work_id`. Stale results
+    /// (the user already left or picked another work) are ignored.
+    StreamsLoaded {
+        /// Work the streams belong to.
+        work_id: String,
+        /// Playable choices, addon order preserved.
+        streams: Vec<StreamChoice>,
+        /// Per-addon failures / skipped unplayable streams.
+        notes: Vec<String>,
+    },
+    /// No addon could be queried at all.
+    StreamsFailed {
+        /// Work the failure belongs to.
+        work_id: String,
+        /// Failure message, secret-free.
+        message: String,
+    },
+    /// Playback HUD refresh from the engine.
+    PlaybackSnapshot(Box<Snapshot>),
+    /// Stream ended on its own.
+    PlaybackEnded {
+        /// Title that ended.
+        title: String,
+    },
+    /// Playback open/pipeline failure.
+    PlaybackFailed {
+        /// Failure message, secret-free.
+        message: String,
+    },
 }
 
 /// Where an installed addon in the list came from.
@@ -225,12 +288,18 @@ pub enum LoginPhase {
 pub enum RowKind {
     /// Display only (empty states, account summary).
     Info,
-    /// A work from the library/continue-watching. Playback is not
-    /// wired yet; confirming only reports that in the status line.
+    /// A work from the library/continue-watching. Confirming loads
+    /// its streams from the installed addons.
     Work {
         /// Catalog work id.
         id: String,
+        /// Media type for the stream query.
+        media_type: String,
     },
+    /// One playable stream (index into the loaded choices).
+    Stream(usize),
+    /// One playback control row.
+    PlaybackAction(PlaybackAction),
     /// The install-by-URL text field.
     UrlField,
     /// Submit the URL field.
@@ -249,6 +318,57 @@ pub enum RowKind {
     LoginButton,
     /// Sign out.
     LogoutButton,
+}
+
+/// Playback control rows, in focus order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackAction {
+    /// Pause/resume.
+    TogglePause,
+    /// Seek back 10 s.
+    SeekBack,
+    /// Seek forward 10 s.
+    SeekForward,
+    /// Cycle subtitle track.
+    CycleSubtitle,
+    /// Stop and return to the stream list.
+    Stop,
+}
+
+/// Stream-list state for one work.
+#[derive(Debug)]
+pub struct StreamsState {
+    /// Work id being queried.
+    pub work_id: String,
+    /// Work title for the header.
+    pub title: String,
+    /// Loading, loaded choices, or failure.
+    pub phase: StreamsPhase,
+}
+
+/// Phase of a stream query.
+#[derive(Debug)]
+pub enum StreamsPhase {
+    /// Worker is querying the addons.
+    Loading,
+    /// Choices ready (possibly empty, with notes explaining why).
+    Loaded {
+        /// Playable choices.
+        streams: Vec<StreamChoice>,
+        /// Per-addon failures / skipped streams.
+        notes: Vec<String>,
+    },
+    /// Query failed outright.
+    Failed(String),
+}
+
+/// Playback screen state: title plus the engine's latest snapshot.
+#[derive(Debug)]
+pub struct PlaybackState {
+    /// Stream title.
+    pub title: String,
+    /// Latest HUD snapshot, once the engine reports one.
+    pub snapshot: Option<Snapshot>,
 }
 
 /// Preference rows on the Settings screen.
@@ -295,6 +415,9 @@ pub struct App {
     addons: Vec<AddonEntry>,
     url_field: String,
     installing: bool,
+    streams: Option<StreamsState>,
+    playback: Option<PlaybackState>,
+    return_screen: Screen,
     email_field: String,
     password_field: String,
     login: LoginPhase,
@@ -322,6 +445,9 @@ impl App {
             addons: Vec::new(),
             url_field: String::new(),
             installing: false,
+            streams: None,
+            playback: None,
+            return_screen: Screen::Home,
             email_field: String::new(),
             password_field: String::new(),
             login: LoginPhase::SignedOut,
@@ -376,6 +502,18 @@ impl App {
         &self.login
     }
 
+    /// Stream-list state, when a work was opened.
+    #[must_use]
+    pub fn streams(&self) -> Option<&StreamsState> {
+        self.streams.as_ref()
+    }
+
+    /// Playback state, while the playback screen is up.
+    #[must_use]
+    pub fn playback(&self) -> Option<&PlaybackState> {
+        self.playback.as_ref()
+    }
+
     /// Whether an install fetch is in flight.
     #[must_use]
     pub const fn installing(&self) -> bool {
@@ -425,6 +563,8 @@ impl App {
             Screen::Addons => self.addon_rows(),
             Screen::Settings => self.setting_rows(),
             Screen::Login => self.login_rows(),
+            Screen::Streams => self.stream_rows(),
+            Screen::Playback => self.playback_rows(),
         }
     }
 
@@ -457,7 +597,10 @@ impl App {
             rows.push(Row {
                 label: item.name().unwrap_or(id).to_owned(),
                 detail,
-                kind: RowKind::Work { id: id.to_owned() },
+                kind: RowKind::Work {
+                    id: id.to_owned(),
+                    media_type: item.media_type().unwrap_or("movie").to_owned(),
+                },
             });
         }
         let local: Vec<&vein_core::LibraryItem> = if continue_only {
@@ -478,6 +621,7 @@ impl App {
                 detail,
                 kind: RowKind::Work {
                     id: item.id().as_str().to_owned(),
+                    media_type: item.media_type().as_str().to_owned(),
                 },
             });
         }
@@ -659,8 +803,142 @@ impl App {
         }
     }
 
+    fn stream_rows(&self) -> Vec<Row> {
+        let Some(streams) = &self.streams else {
+            return vec![Row {
+                label: "No work selected".to_owned(),
+                detail: String::new(),
+                kind: RowKind::Info,
+            }];
+        };
+        match &streams.phase {
+            StreamsPhase::Loading => vec![Row {
+                label: format!("Loading streams for {}...", streams.title),
+                detail: "Asking installed addons".to_owned(),
+                kind: RowKind::Info,
+            }],
+            StreamsPhase::Failed(message) => vec![Row {
+                label: "Could not load streams".to_owned(),
+                detail: message.clone(),
+                kind: RowKind::Info,
+            }],
+            StreamsPhase::Loaded {
+                streams: choices,
+                notes,
+            } => {
+                let mut rows: Vec<Row> = choices
+                    .iter()
+                    .enumerate()
+                    .map(|(index, choice)| Row {
+                        label: choice.title.clone(),
+                        detail: format!("{} - {}", choice.kind_label(), choice.detail),
+                        kind: RowKind::Stream(index),
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    rows.push(Row {
+                        label: "No playable streams".to_owned(),
+                        detail: "Addons returned nothing this client can play".to_owned(),
+                        kind: RowKind::Info,
+                    });
+                }
+                for note in notes {
+                    rows.push(Row {
+                        label: note.clone(),
+                        detail: String::new(),
+                        kind: RowKind::Info,
+                    });
+                }
+                rows
+            }
+        }
+    }
+
+    fn playback_rows(&self) -> Vec<Row> {
+        let snapshot = self.playback.as_ref().and_then(|p| p.snapshot.as_ref());
+        let (toggle_label, state_detail) = match snapshot {
+            Some(snap) => {
+                let playing = snap.state == vein_player::StateKind::Playing;
+                (
+                    if playing { "Pause" } else { "Play" }.to_owned(),
+                    format!(
+                        "{} {} / {}",
+                        snap.state.name(),
+                        fmt_clock(snap.position.as_secs_f64()),
+                        snap.duration
+                            .map(|d| fmt_clock(d.as_secs_f64()))
+                            .unwrap_or_else(|| "--:--".to_owned())
+                    ),
+                )
+            }
+            None => ("Play".to_owned(), "opening...".to_owned()),
+        };
+        let buffered_detail = snapshot.map_or_else(String::new, |snap| {
+            format!("buffered {:.1}s", snap.buffered.as_nanos() as f64 / 1e9)
+        });
+        let metrics_detail = snapshot.map_or_else(String::new, |snap| {
+            let ttff = snap
+                .metrics
+                .ttff
+                .map(|t| format!("ttff {}ms", t.as_nanos() / 1_000_000))
+                .unwrap_or_else(|| "ttff -".to_owned());
+            format!(
+                "{ttff} - stalls {} ({:.1}s) - frames {}",
+                snap.metrics.stalls,
+                snap.metrics.stall_duration.as_nanos() as f64 / 1e9,
+                snap.metrics.frames_presented
+            )
+        });
+        let subtitle_detail = snapshot.map_or_else(String::new, |snap| match snap.subtitle_track {
+            Some(track) => {
+                let language = snap
+                    .subtitle_tracks
+                    .iter()
+                    .find(|t| t.number == track)
+                    .and_then(|t| t.language.clone())
+                    .unwrap_or_default();
+                format!("track {track} {language}")
+            }
+            None if snap.subtitle_tracks.is_empty() => "no subtitle tracks".to_owned(),
+            None => "off".to_owned(),
+        });
+        let stop_detail = snapshot
+            .and_then(|snap| snap.notice.clone())
+            .unwrap_or_default();
+        vec![
+            Row {
+                label: toggle_label,
+                detail: state_detail,
+                kind: RowKind::PlaybackAction(PlaybackAction::TogglePause),
+            },
+            Row {
+                label: "Back 10s".to_owned(),
+                detail: buffered_detail,
+                kind: RowKind::PlaybackAction(PlaybackAction::SeekBack),
+            },
+            Row {
+                label: "Forward 10s".to_owned(),
+                detail: metrics_detail,
+                kind: RowKind::PlaybackAction(PlaybackAction::SeekForward),
+            },
+            Row {
+                label: "Subtitles".to_owned(),
+                detail: subtitle_detail,
+                kind: RowKind::PlaybackAction(PlaybackAction::CycleSubtitle),
+            },
+            Row {
+                label: "Stop".to_owned(),
+                detail: stop_detail,
+                kind: RowKind::PlaybackAction(PlaybackAction::Stop),
+            },
+        ]
+    }
+
     /// Apply one user action; returns commands for the worker.
     pub fn handle_input(&mut self, input: Input) -> Vec<Command> {
+        if self.screen == Screen::Playback {
+            return self.handle_playback_input(input);
+        }
         match input {
             Input::Text(ch) => {
                 self.type_char(ch);
@@ -683,6 +961,9 @@ impl App {
                 Vec::new()
             }
             Input::Left => {
+                if self.screen == Screen::Streams {
+                    return self.back();
+                }
                 if let Focus::Content(_) = self.focus {
                     self.focus = Focus::Nav(self.screen.index());
                 }
@@ -690,7 +971,50 @@ impl App {
             }
             Input::Back => self.back(),
             Input::Confirm => self.confirm(),
+            // Playback-only inputs are inert elsewhere.
+            Input::TogglePause
+            | Input::SeekBack
+            | Input::SeekForward
+            | Input::CycleSubtitle
+            | Input::StopPlayback => Vec::new(),
         }
+    }
+
+    fn handle_playback_input(&mut self, input: Input) -> Vec<Command> {
+        match input {
+            Input::Up | Input::Down => {
+                self.move_vertical(input == Input::Down);
+                Vec::new()
+            }
+            Input::Confirm => self.confirm(),
+            Input::TogglePause => vec![Command::Playback(PlaybackCommand::TogglePause)],
+            Input::Left | Input::SeekBack => vec![Command::Playback(PlaybackCommand::SeekBy {
+                delta: TimeDelta::from_secs(-10),
+            })],
+            Input::Right | Input::SeekForward => vec![Command::Playback(PlaybackCommand::SeekBy {
+                delta: TimeDelta::from_secs(10),
+            })],
+            Input::CycleSubtitle => {
+                vec![Command::Playback(PlaybackCommand::CycleSubtitle)]
+            }
+            Input::StopPlayback | Input::Back => self.leave_playback(),
+            Input::Text(_) | Input::Backspace => Vec::new(),
+        }
+    }
+
+    /// Stop the engine and return to the stream list (or wherever the
+    /// work was opened from when there is no list).
+    fn leave_playback(&mut self) -> Vec<Command> {
+        self.playback = None;
+        if self.streams.is_some() {
+            self.screen = Screen::Streams;
+            self.focus = Focus::Content(0);
+            self.clamp_focus();
+        } else {
+            self.screen = self.return_screen;
+            self.focus = Focus::Nav(self.return_screen.index());
+        }
+        vec![Command::Playback(PlaybackCommand::Stop)]
     }
 
     fn move_vertical(&mut self, down: bool) {
@@ -721,6 +1045,11 @@ impl App {
     }
 
     fn back(&mut self) -> Vec<Command> {
+        if self.screen == Screen::Streams {
+            self.screen = self.return_screen;
+            self.focus = Focus::Nav(self.return_screen.index());
+            return Vec::new();
+        }
         if matches!(self.login, LoginPhase::WaitingLink { .. }) && self.screen == Screen::Login {
             self.login = LoginPhase::SignedOut;
             self.status = Some("Link sign-in cancelled".to_owned());
@@ -766,10 +1095,77 @@ impl App {
         };
         match row.kind {
             RowKind::Info => Vec::new(),
-            RowKind::Work { id } => {
-                self.status = Some(format!("Playback not wired yet ({id})"));
-                Vec::new()
+            RowKind::Work { id, media_type } => {
+                if self.addons.is_empty() {
+                    self.status = Some("Install an addon first to get streams".to_owned());
+                    return Vec::new();
+                }
+                self.return_screen = self.screen;
+                self.streams = Some(StreamsState {
+                    work_id: id.clone(),
+                    title: row.label.clone(),
+                    phase: StreamsPhase::Loading,
+                });
+                self.screen = Screen::Streams;
+                self.focus = Focus::Content(0);
+                self.status = None;
+                vec![Command::LoadStreams {
+                    work_id: id,
+                    media_type,
+                    addons: self
+                        .addons
+                        .iter()
+                        .map(|entry| entry.reference.clone())
+                        .collect(),
+                }]
             }
+            RowKind::Stream(index) => {
+                let Some(choice) = self
+                    .streams
+                    .as_ref()
+                    .and_then(|streams| match &streams.phase {
+                        StreamsPhase::Loaded { streams, .. } => streams.get(index).cloned(),
+                        _ => None,
+                    })
+                else {
+                    return Vec::new();
+                };
+                let options = OpenOptions {
+                    subtitles_enabled: self.preferences.subtitles_enabled,
+                    subtitle_language: Some(
+                        self.preferences
+                            .subtitle_language
+                            .as_ref()
+                            .unwrap_or(&self.preferences.language)
+                            .as_str()
+                            .to_owned(),
+                    ),
+                    hardware: self.preferences.hardware_decoding,
+                };
+                self.playback = Some(PlaybackState {
+                    title: choice.title.clone(),
+                    snapshot: None,
+                });
+                self.screen = Screen::Playback;
+                self.focus = Focus::Content(0);
+                self.status = None;
+                vec![Command::Playback(PlaybackCommand::Open { choice, options })]
+            }
+            RowKind::PlaybackAction(action) => match action {
+                PlaybackAction::TogglePause => {
+                    vec![Command::Playback(PlaybackCommand::TogglePause)]
+                }
+                PlaybackAction::SeekBack => vec![Command::Playback(PlaybackCommand::SeekBy {
+                    delta: TimeDelta::from_secs(-10),
+                })],
+                PlaybackAction::SeekForward => vec![Command::Playback(PlaybackCommand::SeekBy {
+                    delta: TimeDelta::from_secs(10),
+                })],
+                PlaybackAction::CycleSubtitle => {
+                    vec![Command::Playback(PlaybackCommand::CycleSubtitle)]
+                }
+                PlaybackAction::Stop => self.leave_playback(),
+            },
             RowKind::UrlField | RowKind::InstallButton => self.submit_install(),
             RowKind::Addon(index) => {
                 if let Some(entry) = self.addons.get(index) {
@@ -968,6 +1364,59 @@ impl App {
             Event::Failed { message } => {
                 self.status = Some(message);
             }
+            Event::StreamsLoaded {
+                work_id,
+                streams,
+                notes,
+            } => {
+                if let Some(state) = &mut self.streams
+                    && state.work_id == work_id
+                {
+                    state.phase = StreamsPhase::Loaded { streams, notes };
+                    if self.screen == Screen::Streams {
+                        self.focus = Focus::Content(0);
+                    }
+                }
+            }
+            Event::StreamsFailed { work_id, message } => {
+                if let Some(state) = &mut self.streams
+                    && state.work_id == work_id
+                {
+                    state.phase = StreamsPhase::Failed(message);
+                }
+            }
+            Event::PlaybackSnapshot(snapshot) => {
+                if let Some(playback) = &mut self.playback {
+                    playback.snapshot = Some(*snapshot);
+                }
+            }
+            Event::PlaybackEnded { title } => {
+                if self.screen == Screen::Playback {
+                    self.status = Some(format!("Finished {title}"));
+                    // Engine already closed the session; no Stop needed.
+                    self.playback = None;
+                    if self.streams.is_some() {
+                        self.screen = Screen::Streams;
+                        self.focus = Focus::Content(0);
+                    } else {
+                        self.screen = self.return_screen;
+                        self.focus = Focus::Nav(self.return_screen.index());
+                    }
+                }
+            }
+            Event::PlaybackFailed { message } => {
+                self.status = Some(message);
+                if self.screen == Screen::Playback {
+                    self.playback = None;
+                    if self.streams.is_some() {
+                        self.screen = Screen::Streams;
+                        self.focus = Focus::Content(0);
+                    } else {
+                        self.screen = self.return_screen;
+                        self.focus = Focus::Nav(self.return_screen.index());
+                    }
+                }
+            }
         }
         self.clamp_focus();
         Vec::new()
@@ -982,6 +1431,17 @@ impl App {
             Some(existing) => *existing = entry,
             None => self.addons.push(entry),
         }
+    }
+}
+
+/// `m:ss` / `h:mm:ss` clock for HUD rows.
+fn fmt_clock(seconds: f64) -> String {
+    let total = seconds.max(0.0) as u64;
+    let (h, m, sec) = (total / 3600, (total % 3600) / 60, total % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{sec:02}")
+    } else {
+        format!("{m}:{sec:02}")
     }
 }
 
@@ -1322,5 +1782,116 @@ mod tests {
         });
         // SignedIn also navigates Home with nav focus.
         assert_eq!(app.focus(), Focus::Nav(0));
+    }
+
+    #[test]
+    fn work_opens_streams_then_playback_controls_and_stop_returns() {
+        use crate::playback::{ChoiceSource, StreamChoice};
+
+        let mut app = App::new();
+        let mut library = Library::new();
+        library.upsert(LibraryItem::new(
+            WorkId::new("tt9").unwrap(),
+            MediaType::Movie,
+            Title::new("Local Film").unwrap(),
+            None,
+            Timestamp::EPOCH,
+        ));
+        app.set_library(library);
+        goto(&mut app, Screen::Library);
+        app.handle_input(Input::Right);
+
+        // No addon installed: confirming explains instead of querying.
+        let commands = app.handle_input(Input::Confirm);
+        assert!(commands.is_empty());
+        assert!(app.status().unwrap().contains("Install an addon"));
+
+        app.addons.push(AddonEntry {
+            reference: AddonRef::new("https://addons.example.com/manifest.json").unwrap(),
+            manifest_id: Some("org.example".to_owned()),
+            source: AddonSource::Local,
+        });
+        let commands = app.handle_input(Input::Confirm);
+        assert_eq!(app.screen(), Screen::Streams);
+        let [
+            Command::LoadStreams {
+                work_id,
+                media_type,
+                addons,
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected LoadStreams, got {commands:?}");
+        };
+        assert_eq!(work_id, "tt9");
+        assert_eq!(media_type, "movie");
+        assert_eq!(addons.len(), 1);
+        assert!(app.content_rows()[0].label.contains("Loading streams"));
+
+        // Stale result for another work is ignored.
+        app.handle_event(Event::StreamsLoaded {
+            work_id: "tt-other".to_owned(),
+            streams: Vec::new(),
+            notes: Vec::new(),
+        });
+        assert!(matches!(
+            app.streams().unwrap().phase,
+            StreamsPhase::Loading
+        ));
+
+        app.handle_event(Event::StreamsLoaded {
+            work_id: "tt9".to_owned(),
+            streams: vec![StreamChoice {
+                title: "1080p".to_owned(),
+                detail: "movie.mkv".to_owned(),
+                source: ChoiceSource::Torrent {
+                    info_hash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                    file_idx: None,
+                    sources: Vec::new(),
+                },
+            }],
+            notes: vec!["OtherAddon: timeout".to_owned()],
+        });
+        let rows = app.content_rows();
+        assert_eq!(rows[0].label, "1080p");
+        assert!(
+            rows[0].detail.starts_with("torrent - "),
+            "{}",
+            rows[0].detail
+        );
+        assert_eq!(rows[1].label, "OtherAddon: timeout");
+
+        let commands = app.handle_input(Input::Confirm);
+        assert_eq!(app.screen(), Screen::Playback);
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::Playback(PlaybackCommand::Open { .. })]
+        ));
+        assert_eq!(app.content_rows().len(), 5);
+
+        // Direct playback inputs map to engine commands.
+        assert!(matches!(
+            app.handle_input(Input::TogglePause).as_slice(),
+            [Command::Playback(PlaybackCommand::TogglePause)]
+        ));
+        assert!(matches!(
+            app.handle_input(Input::SeekForward).as_slice(),
+            [Command::Playback(PlaybackCommand::SeekBy { .. })]
+        ));
+        assert!(matches!(
+            app.handle_input(Input::CycleSubtitle).as_slice(),
+            [Command::Playback(PlaybackCommand::CycleSubtitle)]
+        ));
+
+        // Stop returns to the stream list; Back returns to Library.
+        let commands = app.handle_input(Input::StopPlayback);
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::Playback(PlaybackCommand::Stop)]
+        ));
+        assert_eq!(app.screen(), Screen::Streams);
+        app.handle_input(Input::Back);
+        assert_eq!(app.screen(), Screen::Library);
+        assert_eq!(app.focus(), Focus::Nav(Screen::Library.index()));
     }
 }

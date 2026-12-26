@@ -20,6 +20,7 @@ use vein_account::{
 use vein_core::{Preferences, Title};
 
 use crate::app::{Command, Event};
+use crate::playback::choice_from_addon_stream;
 
 /// Paths the worker owns. The shell resolves platform dirs; the worker
 /// just uses what it is given.
@@ -156,6 +157,20 @@ fn run(
                 let _ = session.logout();
                 emit(Event::SignedOut);
             }
+            Command::LoadStreams {
+                work_id,
+                media_type,
+                addons,
+            } => {
+                emit(load_streams(&work_id, &media_type, &addons));
+            }
+            Command::Playback(_) => {
+                // Routed to the playback engine by the shell; reaching
+                // the worker is a shell bug, reported not swallowed.
+                emit(Event::Failed {
+                    message: "playback command reached the worker".to_owned(),
+                });
+            }
             Command::SavePreferences(preferences) => {
                 match save_preferences(&config.preferences_path, &preferences) {
                     Ok(()) => emit(Event::PreferencesSaved),
@@ -166,6 +181,69 @@ fn run(
     }
     if let Some(pending) = pending_link {
         pending.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Query every installed addon for streams for one work, in list
+/// order. Sequential on purpose: addon counts are small, the worker
+/// already serializes account work, and parallel fan-out would need
+/// its own budget/cancellation story. Per-addon failures become
+/// notes (masked URLs only); the event fails outright only when no
+/// addon could even be constructed.
+fn load_streams(work_id: &str, media_type: &str, addons: &[vein_core::AddonRef]) -> Event {
+    /// Bound the list: a hostile addon must not flood the UI state.
+    const MAX_STREAMS: usize = 200;
+    let mut streams = Vec::new();
+    let mut notes = Vec::new();
+    let mut queried = 0usize;
+    for reference in addons {
+        let name = reference
+            .name()
+            .map_or_else(|| reference.masked_url(), |t| t.as_str().to_owned());
+        let client = match vein_addon::AddonClient::new(
+            reference.expose_url(),
+            vein_addon::ClientConfig::default(),
+        ) {
+            Ok(client) => client,
+            Err(error) => {
+                notes.push(format!("{name}: {error}"));
+                continue;
+            }
+        };
+        queried += 1;
+        match client.streams(media_type, work_id) {
+            Ok(response) => {
+                let mut skipped = 0usize;
+                for stream in &response.streams {
+                    match choice_from_addon_stream(stream, &name) {
+                        Some(choice) => {
+                            if streams.len() < MAX_STREAMS {
+                                streams.push(choice);
+                            }
+                        }
+                        None => skipped += 1,
+                    }
+                }
+                if skipped > 0 {
+                    notes.push(format!("{name}: {skipped} stream(s) not playable inline"));
+                }
+            }
+            Err(error) => notes.push(format!("{name}: {error}")),
+        }
+    }
+    if queried == 0 {
+        return Event::StreamsFailed {
+            work_id: work_id.to_owned(),
+            message: notes
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "no addons installed".to_owned()),
+        };
+    }
+    Event::StreamsLoaded {
+        work_id: work_id.to_owned(),
+        streams,
+        notes,
     }
 }
 
