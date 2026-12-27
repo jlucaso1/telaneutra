@@ -411,6 +411,34 @@ fn track_frame_duration<R: SourceRangeReader>(
 /// counted, never blocks video.
 const MAX_AUDIO_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Frames the scheduler byte budget never takes away. The
+/// scheduler's own floor is four frames regardless of size, which
+/// at 4K P010 (24,883,200 bytes a frame) retains ~94.9 MiB
+/// against a 64 MiB budget: the budget never binds. Two frames
+/// (one to present, one behind it for decode jitter) is the
+/// smallest queue that does not starve the presenter, and at 4K
+/// P010 it retains ~47.5 MiB, inside the budget. Below this floor
+/// the queue admits regardless of bytes; above it the budget is a
+/// ceiling the next frame must fit under, not a threshold crossed
+/// by the frame that overshoots it.
+const BYTE_BUDGET_FLOOR_FRAMES: usize = 2;
+
+/// Whether one more clear frame of `next_bytes` may join a queue
+/// holding `queued` frames / `queued_bytes` under `budget`
+/// (zero budget disables the bound; zero `next_bytes` is a
+/// protected frame, bounded by the count cap only). The single
+/// decision point for the byte-aware floor: the pump's
+/// decode-ahead stop, buffering satisfaction, and the push into
+/// the scheduler all consult it, so a queue the budget caps at
+/// two huge frames still counts as full for startup instead of
+/// deadlocking in Buffering below the seconds threshold.
+fn queue_admits(queued: usize, queued_bytes: usize, next_bytes: usize, budget: usize) -> bool {
+    budget == 0
+        || next_bytes == 0
+        || queued < BYTE_BUDGET_FLOOR_FRAMES
+        || queued_bytes.saturating_add(next_bytes) <= budget
+}
+
 /// Audio catch-up after a runtime track switch.
 ///
 /// The demux cursor runs seconds ahead of the playhead (the
@@ -478,6 +506,12 @@ struct Session<R: SourceRangeReader, D> {
     decoder_eos: bool,
     pending_input: Option<PendingInput>,
     pending_frame: Option<PendingFrame>,
+    /// CPU bytes of the most recent decoded clear frame (zero
+    /// before the first frame, or for protected frames). The pump
+    /// sizes the next frame with it, so it can stop before
+    /// decoding a frame the byte budget cannot admit instead of
+    /// parking that frame as pending against a full queue.
+    frame_bytes: usize,
     /// Recycled frame buffer handed to the decoder on receive;
     /// refilled from the pool's free list (released leases).
     spare_frame: Vec<u8>,
@@ -856,6 +890,7 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
             decoder_eos: false,
             pending_input: None,
             pending_frame: None,
+            frame_bytes: 0,
             spare_frame: Vec::new(),
             spare_packet: Vec::new(),
             sent_meta: VecDeque::new(),
@@ -1038,7 +1073,20 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         // Buffering forever.
         self.buffered_at(now) >= self.threshold(session.buffer_reason)
             || session.decoder_eos
-            || session.scheduler.is_full()
+            || self.queue_full(session)
+    }
+
+    /// True when presenting is the only way to make room: the
+    /// scheduler's count cap, or the byte budget refusing the
+    /// next frame at the session's frame size.
+    fn queue_full(&self, session: &Session<R, F::Decoder>) -> bool {
+        session.scheduler.is_full()
+            || !queue_admits(
+                session.scheduler.queued(),
+                session.scheduler.queued_bytes(),
+                session.frame_bytes,
+                self.config.scheduler.max_queued_bytes,
+            )
     }
 
     fn stream_ended(&self, now: MonotonicInstant) -> bool {
@@ -1183,7 +1231,7 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                 && self
                     .session
                     .as_ref()
-                    .is_some_and(|session| session.scheduler.is_full())
+                    .is_some_and(|session| self.queue_full(session))
             {
                 outcome.buffer_full = true;
                 break;
@@ -1755,6 +1803,16 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         };
         let pts = lease.pts();
         let end = lease.end_pts().unwrap_or(pts);
+        session.frame_bytes = lease.cpu_bytes();
+        if !queue_admits(
+            session.scheduler.queued(),
+            session.scheduler.queued_bytes(),
+            lease.cpu_bytes(),
+            self.config.scheduler.max_queued_bytes,
+        ) {
+            session.pending_frame = Some(PendingFrame::Lease(lease));
+            return Ok(QueueResult::Backpressure);
+        }
         match session.scheduler.push(lease) {
             Ok(()) => {
                 session.buffered_until = Some(match session.buffered_until {
@@ -2965,5 +3023,51 @@ impl<F: DecoderFactory, R: SourceRangeReader> AnyPlayer<F, R> {
             Some(AnyInner::Seeking(_)) => "seeking",
             None => "idle",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::queue_admits;
+
+    const BUDGET: usize = 64 * 1024 * 1024;
+    /// 3840x2160 P010: 3 bytes per pixel.
+    const FRAME_4K_P010: usize = 3840 * 2160 * 3;
+    /// 1920x1080 I420: 1.5 bytes per pixel.
+    const FRAME_1080P_I420: usize = 1920 * 1080 * 3 / 2;
+
+    fn admitted_frames(frame_bytes: usize, budget: usize) -> usize {
+        let mut queued = 0;
+        while queue_admits(queued, queued * frame_bytes, frame_bytes, budget) {
+            queued += 1;
+            assert!(queued < 1024, "admission must terminate");
+        }
+        queued
+    }
+
+    #[test]
+    fn byte_budget_floor_admits_two_4k_p010_frames() {
+        // The scheduler's size-blind floor of four retained
+        // 4 * 24,883,200 = ~94.9 MiB against this budget. The
+        // byte-aware floor admits two (~47.5 MiB) and refuses the
+        // third, which would take the queue to ~71.2 MiB.
+        const { assert!(FRAME_4K_P010 == 24_883_200) };
+        const { assert!(2 * FRAME_4K_P010 <= BUDGET && 3 * FRAME_4K_P010 > BUDGET) };
+        assert_eq!(admitted_frames(FRAME_4K_P010, BUDGET), 2);
+    }
+
+    #[test]
+    fn byte_budget_is_a_ceiling_below_the_floor_sizes() {
+        // 1080p I420 fits 21 frames under 64 MiB; the 22nd would
+        // overshoot, so admission stops at 21 instead of crossing
+        // the budget and refusing the frame after.
+        assert_eq!(admitted_frames(FRAME_1080P_I420, BUDGET), 21);
+        // A frame larger than the whole budget still gets the
+        // two-frame floor: one to present, one behind it.
+        assert_eq!(admitted_frames(BUDGET + 1, BUDGET), 2);
+        // Zero budget disables the bound; protected frames (zero
+        // CPU bytes) are bounded by the count cap only.
+        assert!(queue_admits(100, usize::MAX / 2, FRAME_4K_P010, 0));
+        assert!(queue_admits(100, usize::MAX / 2, 0, BUDGET));
     }
 }

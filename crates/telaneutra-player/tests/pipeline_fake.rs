@@ -938,6 +938,55 @@ fn full_queue_satisfies_buffering_when_threshold_exceeds_queue_span() {
     assert!(outcome.buffered < TimeDelta::from_millis(750));
 }
 
+#[test]
+fn byte_budget_floor_starts_playback_on_two_huge_frames() {
+    // Scaled-down 4K P010: the fake frame is 64x64 NV12 (6,144
+    // bytes) and the budget holds 2.7 frames, the same ratio as
+    // 64 MiB against a 24,883,200-byte 4K P010 frame. The
+    // scheduler's size-blind floor would queue four frames
+    // (~94.9 MiB at 4K) before the budget binds; the player's
+    // byte-aware floor queues two (~47.5 MiB), counts that as a
+    // full queue for startup, and does not decode a third frame
+    // to park against it.
+    let frame_bytes = 64 * 64 * 3 / 2;
+    let bytes = build_mkv(4, &[]);
+    let mut config = test_config();
+    config.buffer = BufferPolicy::new(
+        TimeDelta::from_millis(750),
+        TimeDelta::from_secs(3),
+        TimeDelta::from_millis(750),
+        TimeDelta::from_secs(10),
+    )
+    .expect("policy");
+    config.scheduler.max_queued = 32;
+    config.scheduler.max_queued_bytes = frame_bytes * 27 / 10;
+    config.frame_pool_capacity = 36;
+    let mut player = AnyPlayer::new(config, FakeFactory::new(HwMode::Works)).expect("player");
+    player
+        .open(MemoryReader::from(bytes), mono_ms(0))
+        .expect("open");
+    let outcome = player.pump(mono_ms(0)).expect("pump");
+    // Two 40 ms frames span 80 ms, far below the 750 ms startup
+    // threshold: playback starts because the queue is full under
+    // the byte budget, not because the threshold was met.
+    assert_eq!(player.state(), StateKind::Playing);
+    assert_eq!(outcome.queued_frames, 2);
+    assert!(outcome.buffer_full);
+    assert!(outcome.buffered < TimeDelta::from_millis(750));
+    // No third frame was decoded to wait as pending.
+    assert_eq!(player.metrics(mono_ms(0)).frames_decoded, 2);
+
+    // Presenting one frame makes room for exactly one more.
+    let mut presenter = presented_at_pts;
+    match player.present_next(mono_ms(0), &mut presenter) {
+        PresentNextOutcome::Completed(PresentCompletion::Presented { .. }) => {}
+        other => panic!("expected presented, got {other:?}"),
+    }
+    let outcome = player.pump(mono_ms(0)).expect("pump");
+    assert_eq!(outcome.queued_frames, 2);
+    assert_eq!(player.metrics(mono_ms(0)).frames_decoded, 3);
+}
+
 // ---------- audio selection / demux ----------
 
 fn two_audio_tracks() -> Vec<u8> {
