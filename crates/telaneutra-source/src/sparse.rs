@@ -110,6 +110,9 @@ pub struct SparseReader {
     /// piece-aligned coordinates for the picker.
     shift: u64,
     config: SparseConfig,
+    /// Live read timeout: open/probe waits long for head/tail,
+    /// pump reads stay short so a stall surfaces fast.
+    read_timeout_ms: std::sync::atomic::AtomicU64,
     clock: Clock,
     state: Mutex<State>,
 }
@@ -176,6 +179,7 @@ impl SparseReader {
             first_piece,
             local_pieces,
             shift: file_offset % piece_len as u64,
+            read_timeout_ms: std::sync::atomic::AtomicU64::new(config.read_timeout_ms),
             config,
             clock,
             state: Mutex::new(State {
@@ -452,6 +456,11 @@ impl SparseReader {
         Ok(())
     }
 
+    pub fn set_read_timeout_ms(&self, ms: u64) {
+        self.read_timeout_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn set_bitrate(&self, bitrate_bps: u64) {
         self.lock().bitrate_bps = bitrate_bps;
     }
@@ -544,7 +553,11 @@ impl RangeReader for SparseReader {
             let _ = self.set_playhead(offset);
         }
         let want = buf.len().min((self.file_len - offset) as usize);
-        let deadline = Instant::now() + Duration::from_millis(self.config.read_timeout_ms);
+        let deadline = Instant::now()
+            + Duration::from_millis(
+                self.read_timeout_ms
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
         let mut filled = 0usize;
         while filled < want {
             let pos = offset + filled as u64;

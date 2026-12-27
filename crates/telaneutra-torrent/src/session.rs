@@ -182,6 +182,10 @@ impl TorrentReader {
         self.sparse.seek(offset).map_err(Into::into)
     }
 
+    pub fn set_read_timeout_ms(&self, ms: u64) {
+        self.sparse.set_read_timeout_ms(ms);
+    }
+
     pub fn set_bitrate_bps(&self, bitrate_bps: u64) {
         self.sparse.set_bitrate(bitrate_bps);
     }

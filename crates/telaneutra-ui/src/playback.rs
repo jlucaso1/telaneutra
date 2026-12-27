@@ -81,8 +81,13 @@ const SOURCE_RETRY: Duration = Duration::from_millis(50);
 /// torrent stats move, and identical snapshots are not emitted.
 const PAUSED_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 /// Sparse-reader piece wait inside one pump (see module docs).
-#[cfg(feature = "torrent-engine")]
+#[allow(dead_code)]
 const PIECE_WAIT_MS: u64 = 1_500;
+/// Demux open probes head/tail/cues on a cold swarm: one short
+/// pump timeout per piece made open fail (and tear the swarm
+/// down) before the first piece could arrive on a thin swarm.
+#[allow(dead_code)]
+const OPEN_PIECE_WAIT_MS: u64 = 30_000;
 
 /// One selectable stream, as the streams screen lists it and the
 /// engine opens it. `Debug` never prints the URL or tracker sources:
@@ -580,7 +585,11 @@ where
 
 /// Reader plus the torrent handle keeping its swarm alive, when the
 /// source is a torrent.
-type OpenedReader = (Arc<dyn RangeReader>, Option<Arc<dyn TorrentHandle>>);
+type OpenedReader = (
+    Arc<dyn RangeReader>,
+    Option<Arc<dyn TorrentHandle>>,
+    Option<telaneutra_torrent::TorrentReader>,
+);
 
 struct Session<F: DecoderFactory> {
     player: AnyPlayer<F, Arc<dyn RangeReader>>,
@@ -1002,7 +1011,10 @@ impl<F: DecoderFactory> Engine<F> {
         let config = player_config(options);
         let mut player =
             AnyPlayer::new(config, factory).map_err(|e| format!("player config: {e}"))?;
-        let (reader, handle) = self.open_reader(choice)?;
+        let (reader, handle, torrent_reader) = self.open_reader(choice)?;
+        if let Some(torrent_reader) = &torrent_reader {
+            torrent_reader.set_read_timeout_ms(OPEN_PIECE_WAIT_MS);
+        }
         if let Err(error) = player.open(reader, self.now()) {
             // The reader/swarm already started; undo it completely
             // instead of dropping the handle and hoping.
@@ -1013,6 +1025,9 @@ impl<F: DecoderFactory> Engine<F> {
                 self.remove_torrent(info_hash);
             }
             return Err(format!("open failed: {error}"));
+        }
+        if let Some(torrent_reader) = &torrent_reader {
+            torrent_reader.set_read_timeout_ms(PIECE_WAIT_MS);
         }
         let (duration, subtitle_tracks, audio_tracks) = match player.media() {
             Some(media) => (
@@ -1066,7 +1081,7 @@ impl<F: DecoderFactory> Engine<F> {
 
     fn open_reader(&mut self, choice: &StreamChoice) -> Result<OpenedReader, String> {
         match &choice.source {
-            ChoiceSource::Reader(reader) => Ok((Arc::clone(reader), None)),
+            ChoiceSource::Reader(reader) => Ok((Arc::clone(reader), None, None)),
             ChoiceSource::Url(url) => {
                 let config = HttpConfig {
                     // Bounded so a stalled server becomes a stall the
@@ -1077,7 +1092,7 @@ impl<F: DecoderFactory> Engine<F> {
                 };
                 let reader = HttpRangeReader::open(url.clone(), config, None)
                     .map_err(|e| format!("stream URL failed: {e}"))?;
-                Ok((Arc::new(reader), None))
+                Ok((Arc::new(reader), None, None))
             }
             ChoiceSource::Torrent {
                 info_hash,
@@ -1116,7 +1131,7 @@ impl<F: DecoderFactory> Engine<F> {
                         return Err(format!("torrent reader failed: {error}"));
                     }
                 };
-                Ok((Arc::new(reader), Some(handle)))
+                Ok((Arc::new(reader.clone()), Some(handle), Some(reader)))
             }
         }
     }
