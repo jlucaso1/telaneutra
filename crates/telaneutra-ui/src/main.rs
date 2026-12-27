@@ -195,9 +195,17 @@ fn main() -> DrawResult {
                         let events = input;
                         for event in &events[..count] {
                             let event = *event;
-                            for action in
-                                translate(event, &app, &mut pointer, &mut modifiers, window.size())
-                            {
+                            for action in translate(
+                                event,
+                                &app,
+                                &mut pointer,
+                                &mut modifiers,
+                                Viewport::new(
+                                    window.size(),
+                                    window.logical_size(),
+                                    window.buffer_scale(),
+                                ),
+                            ) {
                                 if action == Input::Back && matches!(app.focus(), Focus::Nav(_)) {
                                     exit = true;
                                     break 'drain;
@@ -257,7 +265,10 @@ fn main() -> DrawResult {
                         rows = app.content_rows();
                         rows_dirty = false;
                     }
-                    let size = window.size().map(|n| n as f32);
+                    let buffer_size = window.size().map(|n| n as f32);
+                    let viewport =
+                        Viewport::new(window.size(), window.logical_size(), window.buffer_scale());
+                    let size = viewport.logical;
                     scene.reset();
                     textured.clear();
                     if app.screen() == Screen::Playback {
@@ -265,7 +276,7 @@ fn main() -> DrawResult {
                         if let Some((texture, image)) = &video {
                             textured.draw_image(
                                 *texture,
-                                fit_rect(size, [image.width(), image.height()]),
+                                fit_rect(buffer_size, [image.width(), image.height()]),
                                 [255, 255, 255, 255],
                             )?;
                         }
@@ -273,6 +284,7 @@ fn main() -> DrawResult {
                     } else {
                         draw(&mut scene, size, font, &app, &pointer, &rows)?;
                     }
+                    viewport.scale_overlay(&mut scene);
                     let presented = renderer.present(&Composition {
                         clear: scene.clear,
                         camera: Camera::default(),
@@ -426,15 +438,58 @@ fn field_caret_index(
     Some((start + offset).min(chars))
 }
 
+/// Logical UI units vs buffer pixels. Layout, drawing and hit
+/// testing all live in logical units (the geometry constants were
+/// designed at 1x); risco reports pointer positions in buffer
+/// pixels and presents buffer-sized frames. Conversion happens
+/// only at this shell boundary: input divided by `factor`,
+/// overlay vertices multiplied by it. At 1x both are identity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Viewport {
+    logical: [f32; 2],
+    factor: [f32; 2],
+}
+
+impl Viewport {
+    fn new(buffer: [i32; 2], logical: [i32; 2], buffer_scale: f32) -> Self {
+        let buffer = buffer.map(|n| n.max(1) as f32);
+        let logical = if logical[0] > 0 && logical[1] > 0 {
+            logical.map(|n| n as f32)
+        } else if buffer_scale > 0. {
+            buffer.map(|n| n / buffer_scale)
+        } else {
+            buffer
+        };
+        Self {
+            logical,
+            factor: [buffer[0] / logical[0], buffer[1] / logical[1]],
+        }
+    }
+
+    fn to_logical(self, position: [f32; 2]) -> [f32; 2] {
+        [position[0] / self.factor[0], position[1] / self.factor[1]]
+    }
+
+    fn scale_overlay(self, scene: &mut Scene) {
+        if self.factor == [1., 1.] {
+            return;
+        }
+        for vertex in scene.overlay.vertices_mut() {
+            vertex.position[0] *= self.factor[0];
+            vertex.position[1] *= self.factor[1];
+        }
+    }
+}
+
 fn translate(
     event: InputEvent,
     app: &App,
     pointer: &mut Pointer,
     modifiers: &mut Modifiers,
-    size: [i32; 2],
+    viewport: Viewport,
 ) -> Vec<Input> {
     let layout = |app: &App| {
-        let size = size.map(|n| n as f32);
+        let size = viewport.logical;
         if app.screen() == Screen::Playback {
             Layout::playback(size, app.row_count())
         } else if app.screen() == Screen::Streams {
@@ -445,6 +500,7 @@ fn translate(
     };
     match event {
         InputEvent::PointerEnter { position } | InputEvent::PointerMotion { position } => {
+            let position = viewport.to_logical(position);
             let layout = layout(app);
             if let Some(target) = pointer.selecting() {
                 let index = field_caret_index(app, layout, target, position).unwrap_or(0);
@@ -494,7 +550,7 @@ fn translate(
         }
         InputEvent::PointerAxis { axis, value } => {
             if axis == PointerAxis::VERTICAL {
-                pointer.wheel(value, app.focus())
+                pointer.wheel(value / viewport.factor[1], app.focus())
             } else {
                 Vec::new()
             }
@@ -833,8 +889,22 @@ const VOICE_BG: Color = [18, 74, 66, 255];
 /// Mini flag colour blocks for a language chip: identity without
 /// an emoji font or image assets.
 fn flag_blocks(batch: &mut risco::Batch, code: &str, x: f32, y: f32) -> DrawResult {
+    // Brazil is not horizontal stripes: green field, yellow
+    // diamond, blue disc. Stripes read as another flag entirely
+    // at chip size.
+    if code == "PT-BR" {
+        const GREEN: Color = [0, 156, 59, 255];
+        const YELLOW: Color = [255, 223, 0, 255];
+        const BLUE: Color = [0, 39, 118, 255];
+        batch.rect(x, y, 16., 12., GREEN)?;
+        // Diamond as stacked rows, widest at the middle.
+        for (row, half) in [(0., 1.), (2., 3.), (4., 5.), (6., 5.), (8., 3.), (10., 1.)] {
+            batch.rect(x + 8. - half, y + row, half * 2., 2., YELLOW)?;
+        }
+        batch.rect(x + 6., y + 4., 4., 4., BLUE)?;
+        return Ok(());
+    }
     let stripes: &[Color] = match code {
-        "PT-BR" => &[[0, 156, 59, 255], [255, 223, 0, 255], [0, 39, 118, 255]],
         "EN" => &[[178, 34, 52, 255], [245, 245, 245, 255], [60, 59, 110, 255]],
         "ES" => &[[170, 21, 27, 255], [241, 191, 0, 255], [170, 21, 27, 255]],
         "FR" => &[[0, 85, 164, 255], [245, 245, 245, 255], [239, 65, 53, 255]],
@@ -1657,7 +1727,7 @@ mod tests {
         let mut app = App::new();
         let mut pointer = Pointer::new();
         let mut modifiers = Modifiers::default();
-        let size = [1280, 720];
+        let size = Viewport::new([1280, 720], [1280, 720], 1.);
 
         let mut before = Scene::default();
         draw(
@@ -1733,13 +1803,95 @@ mod tests {
     }
 
     #[test]
+    fn scaled_pointer_hits_logical_layout_and_overlay_scales() {
+        // 150% Wayland: buffer 1920x1080, logical 1280x720.
+        // Risco reports buffer px; layout/drawing are logical.
+        let viewport = Viewport::new([1920, 1080], [1280, 720], 1.5);
+        assert_eq!(viewport.factor, [1.5, 1.5]);
+        let mut app = App::new();
+        let mut pointer = Pointer::new();
+        let mut modifiers = Modifiers::default();
+        let logical = Layout::shell([1280., 720.], app.focus(), app.content_rows().len())
+            .nav_rect(3)
+            .center();
+        let buffer = [logical[0] * 1.5, logical[1] * 1.5];
+        for event in [
+            InputEvent::PointerMotion { position: buffer },
+            InputEvent::PointerButton {
+                button: PointerButton::LEFT,
+                pressed: true,
+            },
+            InputEvent::PointerButton {
+                button: PointerButton::LEFT,
+                pressed: false,
+            },
+        ] {
+            for action in translate(event, &app, &mut pointer, &mut modifiers, viewport) {
+                app.handle_input(action);
+            }
+        }
+        assert_eq!(app.screen(), Screen::Settings);
+        assert_eq!(pointer.position(), Some(logical));
+
+        // Overlay vertices scale back to buffer space; 1x is identity.
+        let font = BitmapFont::new(&glyphs::GLYPHS, Some('?')).unwrap();
+        let mut scene = Scene::default();
+        draw(
+            &mut scene,
+            [1280., 720.],
+            font,
+            &app,
+            &pointer,
+            &app.content_rows(),
+        )
+        .unwrap();
+        let before: Vec<_> = scene.overlay.vertices().to_vec();
+        viewport.scale_overlay(&mut scene);
+        for (scaled, original) in scene.overlay.vertices().iter().zip(&before) {
+            assert_eq!(scaled.position[0], original.position[0] * 1.5);
+            assert_eq!(scaled.position[1], original.position[1] * 1.5);
+        }
+        let mut identity = Scene::default();
+        draw(
+            &mut identity,
+            [1280., 720.],
+            font,
+            &app,
+            &pointer,
+            &app.content_rows(),
+        )
+        .unwrap();
+        let copy = identity.overlay.vertices().to_vec();
+        Viewport::new([1280, 720], [1280, 720], 1.).scale_overlay(&mut identity);
+        assert_eq!(identity.overlay.vertices(), copy.as_slice());
+    }
+
+    #[test]
+    fn brazil_flag_is_diamond_not_stripes() {
+        let mut batch = risco::Batch::default();
+        flag_blocks(&mut batch, "PT-BR", 0., 0.).unwrap();
+        let vertices = batch.vertices();
+        // Green field first, full 16x12.
+        assert!(vertices[..4].iter().all(|v| v.color == [0, 156, 59, 255]));
+        // No full-width yellow or blue stripe (that reads as
+        // another flag); yellow/blue stay inside the diamond/disc.
+        for vertex in vertices {
+            if vertex.color == [255, 223, 0, 255] || vertex.color == [0, 39, 118, 255] {
+                assert!(vertex.position[0] > 0. && vertex.position[0] < 16.);
+            }
+        }
+        assert!(vertices.iter().any(|v| v.color == [255, 223, 0, 255]));
+        assert!(vertices.iter().any(|v| v.color == [0, 39, 118, 255]));
+    }
+
+    #[test]
     fn fake_clipboard_paste_copy_cut_through_translate_and_route() {
         // Headless interaction: exact risco key events in, fake
         // clipboard as the system boundary, app state out.
         let mut app = App::new();
         let mut pointer = Pointer::new();
         let mut modifiers = Modifiers::default();
-        let size = [1280, 720];
+        let size = Viewport::new([1280, 720], [1280, 720], 1.);
         let fake = clipboard::FakeClipboard::with_text("https://addons.example.com/manifest.json");
         let (commands, _worker_rx) = std::sync::mpsc::channel::<Command>();
         let (playback_commands, _playback_rx) = std::sync::mpsc::channel::<PlaybackCommand>();
