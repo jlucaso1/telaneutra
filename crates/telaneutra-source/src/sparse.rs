@@ -5,8 +5,11 @@
 //! - a bitmap tracks pieces that are verified **and retained** in the
 //!   byte-capped LRU cache (eviction clears the bit, so the piece can be
 //!   re-requested);
-//! - head and tail pieces are pinned in the cache (demux probing reads
-//!   them repeatedly and they must never be evicted);
+//! - the first and last pieces are pinned in the cache (demux probing
+//!   reads them repeatedly and they must never be evicted; pinning
+//!   the whole head/tail picker zones would retain 4 pieces forever,
+//!   32 MiB on an 8 MiB-piece torrent, for probing that only needs
+//!   the container header and the tail index);
 //! - the playhead window drives the pure picker: critical/lookahead zones
 //!   and deadlines derive from bitrate and buffered-ahead bytes;
 //! - a seek bumps the generation and cancels the previous generation's
@@ -43,8 +46,14 @@ pub fn monotonic_clock() -> Clock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SparseConfig {
     pub picker: PickerConfig,
-    /// LRU cap in bytes. Must hold at least one piece; pinned head/tail
-    /// may exceed it (see `PieceCache`).
+    /// LRU cap in bytes. Must hold at least one piece; the effective
+    /// cap is raised to four pieces when pieces are large (pinned
+    /// first/last plus the current and next sequential piece —
+    /// below that, every packet read re-fetches a whole piece
+    /// through the engine). The cache duplicates bytes the engine
+    /// already holds on disk, so it is sized for re-reads (demux
+    /// probing, seek-back), not as a download buffer: the picker
+    /// window and the engine's disk cache are the buffer.
     pub cache_cap_bytes: u64,
     /// How long a blocking read waits for a missing piece.
     pub read_timeout_ms: u64,
@@ -56,7 +65,7 @@ impl Default for SparseConfig {
     fn default() -> Self {
         Self {
             picker: PickerConfig::default(),
-            cache_cap_bytes: 64 * 1024 * 1024,
+            cache_cap_bytes: 32 * 1024 * 1024,
             read_timeout_ms: 30_000,
             bitrate_bps: 0,
         }
@@ -170,7 +179,10 @@ impl SparseReader {
             config,
             clock,
             state: Mutex::new(State {
-                cache: PieceCache::new(config.cache_cap_bytes),
+                // Floor of four pieces (see `cache_cap_bytes`):
+                // proportional to piece size, so a large-piece
+                // torrent retains its working set and no more.
+                cache: PieceCache::new(config.cache_cap_bytes.max(4 * u64::from(piece_len))),
                 bitmap: PieceBitmap::new(local_pieces),
                 in_flight: HashMap::new(),
                 playhead: 0,
@@ -190,8 +202,9 @@ impl SparseReader {
     }
 
     fn is_pinned_piece(&self, local: u32) -> bool {
-        let cfg = &self.config.picker;
-        local < cfg.head_pieces || local >= self.local_pieces.saturating_sub(cfg.tail_pieces)
+        // First/last only, narrower than the picker's head/tail
+        // download zones: priority is cheap, pinning is retention.
+        local == 0 || local + 1 == self.local_pieces
     }
 
     fn expected_piece_len(&self, local: u32) -> usize {
@@ -985,6 +998,17 @@ mod tests {
         reader.read_at(0, &mut buf).unwrap();
         assert_eq!(reader.generation(), 1);
         assert_eq!(engine.cancels(), vec![0]);
+    }
+
+    #[test]
+    fn cache_cap_floors_at_four_pieces() {
+        // A cap below the working set (pinned first/last + current
+        // + next) would re-fetch a whole piece per packet read.
+        let engine = FakeEngine::new(data(), 1_000);
+        let mut cfg = config();
+        cfg.cache_cap_bytes = 1_000;
+        let reader = SparseReader::new(engine, 0, 20_000, cfg).unwrap();
+        assert_eq!(reader.stats().cache_cap_bytes, 4_000);
     }
 
     #[test]

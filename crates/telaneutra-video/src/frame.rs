@@ -233,6 +233,11 @@ struct FrameInner {
 
 /// Released buffers retained for reuse (see `PoolState::recycle`).
 const FREE_BUFFER_CAP: usize = 4;
+/// Byte ceiling for that free list beyond the first buffer. A
+/// count cap alone retains 4 x 25 MiB at 4K P010 after a seek
+/// flush; one buffer is always kept (the next decode target, so
+/// steady state allocates nothing), the rest must fit here.
+const FREE_BUFFER_BYTES_CAP: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 struct PoolState {
@@ -266,8 +271,13 @@ impl PoolState {
         // Retain only a pipeline's worth: the free list exists so
         // the next decode/convert reuses a buffer, not to keep a
         // whole queue of decoded frames resident after a flush
-        // (36 x 1080p NV12 is ~112 MB of idle retention).
-        if free.len() < self.capacity.min(FREE_BUFFER_CAP) {
+        // (36 x 1080p NV12 is ~112 MB of idle retention). Count
+        // and bytes both cap it; the first buffer always stays.
+        let retained: usize = free.iter().map(Vec::capacity).sum();
+        if free.is_empty()
+            || (free.len() < self.capacity.min(FREE_BUFFER_CAP)
+                && retained + buffer.capacity() <= FREE_BUFFER_BYTES_CAP)
+        {
             free.push(buffer);
         }
     }
@@ -291,6 +301,8 @@ pub struct FramePoolStats {
     pub in_flight: usize,
     /// Buffers currently held for reuse (at most `capacity`).
     pub free_buffers: usize,
+    /// Bytes those buffers retain (their capacities).
+    pub free_bytes: usize,
     /// Fresh buffer allocations by `acquire`.
     pub allocations: u64,
     /// `acquire` calls served from the free list.
@@ -369,15 +381,16 @@ impl FramePool {
 
     /// Pool counters (allocations vs reuses vs adoptions).
     pub fn stats(&self) -> FramePoolStats {
+        let free = self
+            .state
+            .free_buffers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         FramePoolStats {
             capacity: self.state.capacity,
             in_flight: self.in_flight(),
-            free_buffers: self
-                .state
-                .free_buffers
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .len(),
+            free_buffers: free.len(),
+            free_bytes: free.iter().map(Vec::capacity).sum(),
             allocations: self.state.allocations.load(Ordering::Acquire),
             reuses: self.state.reuses.load(Ordering::Acquire),
             adopted: self.state.adopted.load(Ordering::Acquire),
@@ -658,7 +671,18 @@ impl<S> FrameLease<S> {
         }
     }
 
-    /// CPU bytes of a clear frame; `None` for protected/GPU frames.
+    /// CPU bytes this lease retains: the clear buffer's capacity,
+    /// zero for protected (GPU-resident) frames. The queue's byte
+    /// budget accounts with this, not the layout length, so an
+    /// over-capacity recycled buffer cannot hide retention.
+    pub fn cpu_bytes(&self) -> usize {
+        match &self.inner.storage {
+            Storage::Clear(data) => data.capacity(),
+            Storage::Protected { .. } | Storage::Gpu { .. } => 0,
+        }
+    }
+
+    /// CPU bytes of a clear frame; `None` for protected frames.
     pub fn cpu_data(&self) -> Option<&[u8]> {
         match &self.inner.storage {
             Storage::Clear(data) => Some(data),
@@ -1151,6 +1175,33 @@ mod tests {
         );
         assert_eq!(pool.stats().free_buffers, 0, "GPU surface never recycled");
         assert_eq!(pool.in_flight(), 0);
+    }
+
+    #[test]
+    fn free_list_byte_cap_keeps_one_large_buffer() {
+        // 4K P010: one buffer is ~25 MiB, so the byte cap admits
+        // exactly one free buffer where the count cap allowed 4
+        // (~100 MiB retained after a seek flush).
+        let pool = FramePool::new(36);
+        let layout = FrameLayout::compute(
+            PixelFormat::P010,
+            Dimensions::new(3840, 2160).expect("dims"),
+            1,
+        )
+        .expect("layout");
+        let len = layout.total_len();
+        for i in 0..4 {
+            let desc = FrameDescriptor::clear(
+                layout,
+                Timestamp::from_millis(i * 40),
+                ColorDescription::BT709_SDR,
+            );
+            let lease = pool.adopt(desc, vec![7u8; len]).expect("adopt");
+            let _ = lease.discard();
+        }
+        let stats = pool.stats();
+        assert_eq!(stats.free_buffers, 1);
+        assert!(stats.free_bytes >= len && stats.free_bytes < 2 * len);
     }
 
     #[test]

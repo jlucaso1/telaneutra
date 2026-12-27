@@ -141,9 +141,37 @@ pub trait RangeReader {
                 total: self.len(),
             });
         }
-        let mut buf = vec![0u8; range.len as usize];
-        self.read_exact_at(range.offset, &mut buf)?;
+        let mut buf = Vec::new();
+        self.read_range_into(range, cap, &mut buf)?;
         Ok(buf)
+    }
+
+    /// [`Self::read_range`] into a caller-recycled buffer: the
+    /// per-packet demux path reuses one allocation instead of
+    /// allocating (and zeroing) a fresh payload vec per packet.
+    /// On error `buf` keeps its capacity; its contents are stale.
+    fn read_range_into(
+        &self,
+        range: ByteRange,
+        cap: u64,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), ReaderError> {
+        if range.len > cap {
+            return Err(ReaderError::TooLarge {
+                requested: range.len,
+                cap,
+            });
+        }
+        if range.end() > self.len() {
+            return Err(ReaderError::OutOfBounds {
+                offset: range.offset,
+                total: self.len(),
+            });
+        }
+        // Resize only grows the zeroed region once, at the largest
+        // packet seen; same-or-smaller packets just truncate.
+        buf.resize(range.len as usize, 0);
+        self.read_exact_at(range.offset, buf)
     }
 }
 

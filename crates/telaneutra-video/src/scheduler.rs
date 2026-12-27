@@ -19,11 +19,28 @@ use crate::time::{MonotonicInstant, TimeDelta, Timestamp};
 use std::collections::VecDeque;
 use std::fmt;
 
+/// Frames the byte budget never takes away: below this many queued
+/// frames the queue accepts regardless of bytes, so one huge frame
+/// format cannot shrink the queue to a single frame and starve the
+/// presenter on any decode jitter. The budget bounds retention
+/// beyond this floor, it does not promise an absolute ceiling for
+/// formats whose floor alone exceeds it (4K 10-bit).
+const MIN_QUEUED_FRAMES: usize = 4;
+
 /// Scheduler tuning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedulerConfig {
     /// Maximum queued frames before backpressure.
     pub max_queued: usize,
+    /// Maximum CPU bytes of queued clear frames before
+    /// backpressure. A frame-count cap alone scales with
+    /// resolution: 32 queued frames are ~44 MiB at 720p I420 but
+    /// ~100 MiB at 1080p and ~760 MiB at 4K P010, so the count
+    /// that spans the buffer thresholds at film rates is not a
+    /// memory bound. Protected (GPU-resident) frames hold no CPU
+    /// bytes and are bounded by `max_queued` only. Zero disables
+    /// the byte budget.
+    pub max_queued_bytes: usize,
     /// How early a frame may be and still present at this vsync.
     /// Absorbs timestamp jitter; keep well under a frame interval.
     pub early_tolerance: TimeDelta,
@@ -33,6 +50,7 @@ impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
             max_queued: 8,
+            max_queued_bytes: 64 * 1024 * 1024,
             early_tolerance: TimeDelta::from_micros(500),
         }
     }
@@ -136,6 +154,24 @@ impl VsyncScheduler {
         self.queue.len()
     }
 
+    /// CPU bytes retained by queued clear frames.
+    pub fn queued_bytes(&self) -> usize {
+        self.queue.iter().map(|frame| frame.cpu_bytes()).sum()
+    }
+
+    /// True when another frame would meet backpressure: the count
+    /// cap, or the byte budget once the floor is queued. The pump
+    /// checks this before demuxing more instead of decoding a
+    /// frame only to hold it as pending against a full queue.
+    pub fn is_full(&self) -> bool {
+        if self.queue.len() >= self.config.max_queued {
+            return true;
+        }
+        self.config.max_queued_bytes > 0
+            && self.queue.len() >= MIN_QUEUED_FRAMES
+            && self.queued_bytes() >= self.config.max_queued_bytes
+    }
+
     /// Diagnostic counters.
     pub fn stats(&self) -> SchedulerStats {
         self.stats
@@ -155,7 +191,7 @@ impl VsyncScheduler {
                 kind: PushErrorKind::OutOfOrder,
             });
         }
-        if self.queue.len() >= self.config.max_queued {
+        if self.is_full() {
             let droppable = self
                 .queue
                 .iter()
@@ -399,6 +435,47 @@ mod tests {
             .expect("push makes room");
         assert_eq!(sched.stats().dropped, 1);
         assert_eq!(sched.queued(), 2);
+    }
+
+    #[test]
+    fn byte_budget_bounds_queue_below_count_cap() {
+        let pool = FramePool::new(36);
+        let frame_bytes = frame(&pool, 0, ReferenceKind::Reference).cpu_bytes();
+        let mut sched = VsyncScheduler::new(SchedulerConfig {
+            max_queued: 32,
+            max_queued_bytes: 4 * frame_bytes,
+            ..SchedulerConfig::default()
+        });
+        for i in 0..4 {
+            sched
+                .push(frame(&pool, i * 40, ReferenceKind::Reference))
+                .expect("push within budget");
+        }
+        assert!(sched.is_full());
+        assert_eq!(sched.queued_bytes(), 4 * frame_bytes);
+        let err = sched
+            .push(frame(&pool, 160, ReferenceKind::Reference))
+            .expect_err("byte budget is backpressure");
+        assert_eq!(err.kind, PushErrorKind::Backpressure);
+        drop(err.lease);
+        // The floor: a budget smaller than one frame still queues
+        // MIN_QUEUED_FRAMES before refusing.
+        let mut sched = VsyncScheduler::new(SchedulerConfig {
+            max_queued: 32,
+            max_queued_bytes: 1,
+            ..SchedulerConfig::default()
+        });
+        for i in 0..MIN_QUEUED_FRAMES {
+            sched
+                .push(frame(&pool, i as i64 * 40, ReferenceKind::Reference))
+                .expect("floor frame");
+        }
+        assert!(sched.is_full());
+        assert!(
+            sched
+                .push(frame(&pool, 999, ReferenceKind::Reference))
+                .is_err()
+        );
     }
 
     #[test]

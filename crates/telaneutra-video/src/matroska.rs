@@ -1744,6 +1744,14 @@ impl<R: RangeReader> MatroskaDemuxer<R> {
             .reader
             .read_range(range, self.limits.max_frame_payload_len)?)
     }
+
+    /// [`Self::read_frame_range`] into a recycled buffer (the
+    /// per-packet path; see `RangeReader::read_range_into`).
+    pub fn read_frame_range_into(&self, range: ByteRange, buf: &mut Vec<u8>) -> Result<()> {
+        Ok(self
+            .reader
+            .read_range_into(range, self.limits.max_frame_payload_len, buf)?)
+    }
 }
 
 #[cfg(test)]

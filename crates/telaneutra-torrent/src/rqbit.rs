@@ -54,7 +54,7 @@ use telaneutra_source::TorrentMetadata as SourceMetadata;
 use telaneutra_source::{InfoHash, PieceRequest, SparseConfig, TorrentEngine, TorrentFile, Zone};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 use crate::error::{Result, TorrentError};
 use crate::input::TorrentInput;
@@ -412,7 +412,10 @@ pub struct RqbitEngine {
     file_index: usize,
     ready_cap_bytes: u64,
     inner: Mutex<EngineInner>,
-    anchor_tx: mpsc::UnboundedSender<Vec<u64>>,
+    /// Latest anchor set only: a watch channel, not a queue, so a
+    /// burst of seeks cannot backlog stale anchor sets (and the
+    /// streams they would position) behind the anchor task.
+    anchor_tx: watch::Sender<Vec<u64>>,
 }
 
 impl RqbitEngine {
@@ -424,7 +427,14 @@ impl RqbitEngine {
         file_index: usize,
         ready_cap_bytes: u64,
     ) -> Self {
-        let (anchor_tx, mut anchor_rx) = mpsc::unbounded_channel::<Vec<u64>>();
+        // The ready stash is a hand-off, not a cache: `wait_piece`
+        // stashes one piece and the sparse reader takes it into
+        // its own capped cache. Two pieces cover concurrent
+        // waiters; inheriting the sparse cap here would retain a
+        // second full cache of pieces nobody has taken.
+        let piece_len = u64::from(metadata.piece_len).max(1);
+        let ready_cap_bytes = ready_cap_bytes.min(2 * piece_len).max(piece_len);
+        let (anchor_tx, mut anchor_rx) = watch::channel::<Vec<u64>>(Vec::new());
         // Anchor task owns the FileStreams (their type is not nameable
         // outside librqbit) and keeps them positioned at the zone
         // anchors; dropping a stream withdraws its priority window.
@@ -447,7 +457,8 @@ impl RqbitEngine {
                 let _ = stream.seek(SeekFrom::Start(file_len)).await;
                 streams.push(stream);
             }
-            while let Some(positions) = anchor_rx.recv().await {
+            while anchor_rx.changed().await.is_ok() {
+                let positions = anchor_rx.borrow_and_update().clone();
                 let positions = if positions.is_empty() {
                     vec![file_len]
                 } else {
@@ -588,7 +599,7 @@ impl TorrentEngine for RqbitEngine {
         if anchors != inner.anchors {
             inner.anchors = anchors.clone();
             drop(inner);
-            let _ = self.anchor_tx.send(anchors);
+            self.anchor_tx.send_replace(anchors);
         }
         Ok(())
     }
@@ -598,7 +609,7 @@ impl TorrentEngine for RqbitEngine {
         if inner.generation == generation && !inner.anchors.is_empty() {
             inner.anchors.clear();
             drop(inner);
-            let _ = self.anchor_tx.send(Vec::new());
+            self.anchor_tx.send_replace(Vec::new());
         }
     }
 
@@ -606,6 +617,15 @@ impl TorrentEngine for RqbitEngine {
         let mut inner = self.lock();
         let data = inner.ready.remove(&piece)?;
         inner.ready_bytes = inner.ready_bytes.saturating_sub(data.len() as u64);
+        // Taken pieces leave their id in `ready_order`; without
+        // compaction it grows one entry per piece read for the
+        // whole session. Rebuild amortized, only when stale ids
+        // dominate.
+        if inner.ready_order.len() > 64 && inner.ready_order.len() > inner.ready.len() * 4 {
+            let mut order = std::mem::take(&mut inner.ready_order);
+            order.retain(|id| inner.ready.contains_key(id));
+            inner.ready_order = order;
+        }
         Some(data)
     }
 

@@ -36,7 +36,10 @@ pub struct TorrentConfig {
     /// How long `add` waits for metadata before
     /// [`crate::TorrentError::MetadataTimeout`].
     pub metadata_timeout: Duration,
-    /// Max connected peers per torrent, when the engine supports it.
+    /// Max connected peers per torrent, when the engine supports
+    /// it. `None` is the engine default (librqbit: 128), whose
+    /// per-peer buffers/tasks a single streaming file does not
+    /// need; [`TorrentConfig::new`] caps it at 64.
     pub peer_limit: Option<usize>,
     /// Rate limits in bytes/sec; `None` = unlimited.
     pub download_bps: Option<u32>,
@@ -50,7 +53,7 @@ impl TorrentConfig {
         Self {
             cache,
             metadata_timeout: Duration::from_secs(60),
-            peer_limit: None,
+            peer_limit: Some(64),
             download_bps: None,
             upload_bps: None,
             sparse: SparseConfig::default(),

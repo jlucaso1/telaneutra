@@ -770,7 +770,9 @@ impl<F: DecoderFactory> Engine<F> {
                 presented,
                 recycle,
             } => {
-                if recycle.capacity() > self.spare_rgba.capacity() {
+                // A late ack after stop must not resurrect the
+                // full-frame buffer `end_session` just released.
+                if self.session.is_some() && recycle.capacity() > self.spare_rgba.capacity() {
                     self.spare_rgba = recycle;
                 }
                 let now = self.now();
@@ -957,6 +959,11 @@ impl<F: DecoderFactory> Engine<F> {
         }
         self.torrent_session = None;
         self.wait = None;
+        // The recycled RGBA buffer is a full frame (33 MiB at 4K);
+        // keeping it for a hypothetical next stream is idle
+        // retention for as long as the app sits on a menu. The
+        // next open reallocates it once.
+        self.spare_rgba = Vec::new();
     }
 
     fn open(&mut self, choice: StreamChoice, options: &OpenOptions) {
@@ -974,8 +981,7 @@ impl<F: DecoderFactory> Engine<F> {
                 if let Some(info_hash) = previous {
                     self.remove_torrent(info_hash);
                 }
-                self.torrent_session = None;
-                self.wait = None;
+                self.end_session();
                 self.emit(PlaybackEvent::Failed { message });
             }
         }
@@ -1375,12 +1381,14 @@ fn real_torrent_session(_config: &PlaybackConfig) -> Result<Arc<dyn TorrentSessi
 fn player_config(options: &OpenOptions) -> PlayerConfig {
     let mut config = PlayerConfig::default();
     // Sized for this pipeline's decoded-frame queue: buffered seconds
-    // are the queue span, so the queue must span the thresholds at
-    // film rates (32 frames = 1.3 s at 24 fps) without holding
-    // unbounded decoded video (32 x 1080p I420 is ~100 MB worst case,
-    // reached only when the source runs that far ahead). Compressed
+    // are the queue span, so the count must span the thresholds at
+    // film rates (32 frames = 1.3 s at 24 fps), while the byte
+    // budget is the actual memory bound (32 x 1080p I420 would be
+    // ~100 MiB, 32 x 4K P010 ~760 MiB; the budget holds ~20 frames
+    // at 1080p and the 4-frame floor at 4K 10-bit). Compressed
     // packet buffering ahead of decode is future telaneutra-player work.
     config.scheduler.max_queued = 32;
+    config.scheduler.max_queued_bytes = 64 * 1024 * 1024;
     config.frame_pool_capacity = 36;
     if let Ok(buffer) = BufferPolicy::new(
         TimeDelta::from_millis(600),

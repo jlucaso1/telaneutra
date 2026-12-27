@@ -481,6 +481,10 @@ struct Session<R: SourceRangeReader, D> {
     /// Recycled frame buffer handed to the decoder on receive;
     /// refilled from the pool's free list (released leases).
     spare_frame: Vec<u8>,
+    /// Recycled compressed-payload buffer: demux reads into it,
+    /// the accepted packet's allocation returns here, so steady
+    /// state allocates no payload vec per packet.
+    spare_packet: Vec<u8>,
     sent_meta: VecDeque<SentMeta>,
     buffered_until: Option<Timestamp>,
     last_queued_pts: Option<Timestamp>,
@@ -847,6 +851,7 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
             pending_input: None,
             pending_frame: None,
             spare_frame: Vec::new(),
+            spare_packet: Vec::new(),
             sent_meta: VecDeque::new(),
             buffered_until: None,
             last_queued_pts: None,
@@ -1027,7 +1032,7 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         // Buffering forever.
         self.buffered_at(now) >= self.threshold(session.buffer_reason)
             || session.decoder_eos
-            || session.scheduler.queued() >= self.config.scheduler.max_queued
+            || session.scheduler.is_full()
     }
 
     fn stream_ended(&self, now: MonotonicInstant) -> bool {
@@ -1162,6 +1167,21 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                 outcome.buffer_full = true;
                 break;
             }
+            // A full queue (count or byte budget) is also settled:
+            // demuxing/decoding one more frame only parks it as
+            // pending against the queue, retaining a decoded frame
+            // the presenter cannot take yet. Presenting drains the
+            // queue and the next pump resumes. Draining at EOS is
+            // exempt: those frames must still be received.
+            if !draining
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.scheduler.is_full())
+            {
+                outcome.buffer_full = true;
+                break;
+            }
             if draining && !has_pending_input {
                 steps += 1;
                 self.receive_one(&mut outcome, now)?;
@@ -1210,6 +1230,11 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                                     duration: packet.duration,
                                     keyframe: packet.keyframe,
                                 });
+                                // The decoder copied/refcounted the
+                                // payload; recycle its allocation.
+                                if packet.data.capacity() > session.spare_packet.capacity() {
+                                    session.spare_packet = packet.data;
+                                }
                             }
                             Some(PendingInput::Drain) => session.draining = true,
                             None => {}
@@ -1613,8 +1638,12 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                 }
             }
 
-            match session.demuxer.read_frame_range(frame_range) {
-                Ok(data) => {
+            let mut data = std::mem::take(&mut session.spare_packet);
+            match session
+                .demuxer
+                .read_frame_range_into(frame_range, &mut data)
+            {
+                Ok(()) => {
                     session.frame_index += 1;
                     if session.frame_index >= block_frames {
                         session.block_index += 1;
@@ -1630,6 +1659,7 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                     }));
                 }
                 Err(err) => {
+                    session.spare_packet = data;
                     if let Some(fault) = session.demuxer.reader().take_fault()
                         && fault.is_transient()
                     {
