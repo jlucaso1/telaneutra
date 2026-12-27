@@ -122,6 +122,14 @@ pub trait TorrentSession: Send + Sync {
     /// paths stay unconditional.
     fn remove(&self, info_hash: InfoHash) -> Result<()>;
 
+    /// Like [`TorrentSession::remove`], but also deletes the cached
+    /// files: the heal for a cache hole (a piece the engine believes
+    /// it has reads back as zeros and fails hash verification).
+    /// Re-adding after a purge re-downloads from scratch.
+    fn purge(&self, info_hash: InfoHash) -> Result<()> {
+        self.remove(info_hash)
+    }
+
     /// Enforces the cache cap, protecting the given open torrents.
     fn enforce_cache_cap(&self, protected: &[InfoHash]) -> Result<EvictionReport> {
         self.config().cache.enforce_cap(protected)

@@ -979,6 +979,10 @@ const MAX_URL_CHARS: usize = 2048;
 const MAX_EMAIL_CHARS: usize = 254;
 const MAX_PASSWORD_CHARS: usize = 256;
 
+/// Playback action chips: toggle, seek back/forward, subtitles,
+/// audio, mute, stop. Single source for draw and hit-test counts.
+pub const PLAYBACK_ACTION_COUNT: usize = 7;
+
 /// The whole UI state.
 #[derive(Debug)]
 pub struct App {
@@ -1272,7 +1276,10 @@ impl App {
                     }
                 }
             }
-            Screen::Playback => 5,
+            // Must equal playback_rows().len(): draw uses the
+            // rows, hit-testing uses this count, and a mismatch
+            // offsets every chip (7 drawn vs 5 hit was the bug).
+            Screen::Playback => PLAYBACK_ACTION_COUNT,
         }
     }
 
@@ -1763,7 +1770,7 @@ impl App {
         let stop_detail = snapshot
             .and_then(|snap| snap.notice.clone())
             .unwrap_or_default();
-        vec![
+        let rows = vec![
             Row {
                 label: toggle_label,
                 detail: state_detail,
@@ -1803,7 +1810,9 @@ impl App {
                 detail: stop_detail,
                 kind: RowKind::PlaybackAction(PlaybackAction::Stop),
             },
-        ]
+        ];
+        debug_assert_eq!(rows.len(), PLAYBACK_ACTION_COUNT);
+        rows
     }
 
     /// Apply one user action; returns commands for the worker.
@@ -3022,6 +3031,14 @@ mod tests {
             goto(&mut app, screen);
             assert_eq!(app.row_count(), app.content_rows().len(), "{screen:?}");
         }
+        // Overlay screens are not in ALL; playback chips are drawn
+        // from content_rows but hit-tested from row_count, so a
+        // mismatch offsets every button (7 drawn vs 5 hit).
+        app.screen = Screen::Playback;
+        assert_eq!(app.row_count(), PLAYBACK_ACTION_COUNT);
+        assert_eq!(app.row_count(), app.content_rows().len());
+        app.screen = Screen::Streams;
+        assert_eq!(app.row_count(), app.content_rows().len());
     }
 
     #[test]
@@ -3166,6 +3183,7 @@ mod tests {
                 source: ChoiceSource::Torrent {
                     info_hash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                     file_idx: None,
+                    filename: None,
                     sources: Vec::new(),
                 },
             }],

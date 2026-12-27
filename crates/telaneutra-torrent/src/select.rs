@@ -14,6 +14,16 @@ use crate::error::{Result, TorrentError};
 pub enum FileSelection {
     /// Exact index into the metadata file list (addon `fileIdx`).
     Index(usize),
+    /// Addon hint pair: `fileIdx` plus the expected file name
+    /// (`behaviorHints.filename`). The name wins when it matches a
+    /// file, because addon index numbering may or may not count
+    /// BEP 47 padding files; an index landing on padding (zero
+    /// bytes) or a non-video file falls back to the largest video
+    /// instead of streaming zeros into the demuxer.
+    Preferred {
+        index: Option<usize>,
+        filename: Option<String>,
+    },
     /// Largest file with a video extension, samples/trailers deprioritised.
     #[default]
     LargestVideo,
@@ -61,6 +71,23 @@ pub fn select_file(
         ));
     }
     match selection {
+        FileSelection::Preferred { index, filename } => {
+            if let Some(name) = filename.as_deref().map(basename).filter(|n| !n.is_empty())
+                && let Some(found) = files
+                    .iter()
+                    .position(|f| !f.padding && basename(&f.path).eq_ignore_ascii_case(name))
+            {
+                return Ok(found);
+            }
+            if let Some(index) = index
+                && let Some(file) = files.get(*index)
+                && !file.padding
+                && is_video(&file.path)
+            {
+                return Ok(*index);
+            }
+            largest(files, true)
+        }
         FileSelection::Index(index) => {
             if *index < files.len() {
                 Ok(*index)
@@ -75,7 +102,7 @@ pub fn select_file(
             let needle = needle.to_ascii_lowercase();
             files
                 .iter()
-                .position(|f| f.path.to_ascii_lowercase().contains(&needle))
+                .position(|f| !f.padding && f.path.to_ascii_lowercase().contains(&needle))
                 .ok_or_else(|| {
                     TorrentError::NoFileSelected(format!("no file path contains {needle:?}"))
                 })
@@ -89,12 +116,19 @@ pub fn select_file(
     }
 }
 
+fn basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 fn largest(files: &[TorrentFile], video_only: bool) -> Result<usize> {
     // Rank: real content before samples, then size. Ties keep the earlier
     // index so the choice is deterministic for a given file list.
     let mut best: Option<(bool, u64, usize)> = None;
     for (index, file) in files.iter().enumerate() {
         if video_only && !is_video(&file.path) {
+            continue;
+        }
+        if file.padding {
             continue;
         }
         let candidate = (!looks_like_sample(&file.path), file.len, index);
@@ -128,6 +162,7 @@ mod tests {
                     path: (*path).to_string(),
                     len: *len,
                     offset,
+                    padding: path.starts_with(".pad/") || path.contains("/.pad/"),
                 };
                 offset += len;
                 file
@@ -212,6 +247,60 @@ mod tests {
             1
         );
         assert!(select_file(&list, &FileSelection::NameContains("s02".into()), None).is_err());
+    }
+
+    #[test]
+    fn preferred_filename_wins_over_padding_shifted_index() {
+        // Hybrid torrent: padding before the movie. Addon numbering
+        // that counts padding puts the movie at 1; numbering that
+        // does not puts it at 0, which here is the padding file
+        // itself (zero bytes). The filename disambiguates both.
+        let list = files(&[
+            (".pad/1048576", 1_048_576),
+            ("Movie/The Movie 2004.mkv", 25_000_000_000),
+            ("Movie/subs.srt", 100_000),
+        ]);
+        for index in [Some(0), Some(1), None] {
+            assert_eq!(
+                select_file(
+                    &list,
+                    &FileSelection::Preferred {
+                        index,
+                        filename: Some("The Movie 2004.mkv".into()),
+                    },
+                    None,
+                )
+                .unwrap(),
+                1,
+                "index {index:?}"
+            );
+        }
+        // No filename: an index on padding must not stream zeros.
+        assert_eq!(
+            select_file(
+                &list,
+                &FileSelection::Preferred {
+                    index: Some(0),
+                    filename: None,
+                },
+                None,
+            )
+            .unwrap(),
+            1
+        );
+        // Index on a subtitle likewise falls back to the movie.
+        assert_eq!(
+            select_file(
+                &list,
+                &FileSelection::Preferred {
+                    index: Some(2),
+                    filename: None,
+                },
+                None,
+            )
+            .unwrap(),
+            1
+        );
     }
 
     #[test]

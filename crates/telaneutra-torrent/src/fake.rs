@@ -28,6 +28,9 @@ pub struct FakeTorrent {
     /// When false, requested pieces stay missing until `release`d
     /// through the handle (slow-swarm simulation).
     pub auto_release: bool,
+    /// Simulate a cache hole: the first piece reads back as zeros
+    /// (hash mismatch) until the session purges the torrent.
+    pub hole_until_purge: bool,
     pub peers_connected: usize,
     pub download_bps: u64,
 }
@@ -38,6 +41,7 @@ impl FakeTorrent {
             piece_len,
             files,
             auto_release: true,
+            hole_until_purge: false,
             peers_connected: 0,
             download_bps: 0,
         }
@@ -56,6 +60,8 @@ pub struct FakeSession {
 struct FakeLifecycle {
     adds: u64,
     removes: u64,
+    purges: u64,
+    purged: HashSet<InfoHash>,
     active: HashMap<InfoHash, u64>,
 }
 
@@ -81,6 +87,10 @@ impl FakeSession {
     /// hashes, so a double teardown is visible, not hidden).
     pub fn remove_count(&self) -> u64 {
         self.lifecycle().removes
+    }
+
+    pub fn purge_count(&self) -> u64 {
+        self.lifecycle().purges
     }
 
     /// Torrents added and not yet removed: the fake's stand-in for
@@ -124,15 +134,21 @@ impl TorrentSession for FakeSession {
                 path: path.clone(),
                 len: bytes.len() as u64,
                 offset,
+                padding: path.starts_with(".pad/") || path.contains("/.pad/"),
             });
             offset += bytes.len() as u64;
             data.extend_from_slice(bytes);
         }
+        let piece_hashes = data
+            .chunks(torrent.piece_len as usize)
+            .map(telaneutra_source::sha1)
+            .collect();
         let metadata = TorrentMetadata {
             piece_len: torrent.piece_len,
             total_len: data.len() as u64,
             piece_count: (data.len() as u64).div_ceil(torrent.piece_len as u64) as u32,
             files,
+            piece_hashes,
         };
         let selected = select_file(&metadata.files, selection, input.file_index_hint)?;
         {
@@ -140,9 +156,14 @@ impl TorrentSession for FakeSession {
             lifecycle.adds += 1;
             *lifecycle.active.entry(input.info_hash).or_default() += 1;
         }
+        let mut served = data;
+        if torrent.hole_until_purge && !self.lifecycle().purged.contains(&input.info_hash) {
+            let hole = (torrent.piece_len as usize).min(served.len());
+            served[..hole].fill(0);
+        }
         let engine = Arc::new(FakeEngine {
             metadata: metadata.clone(),
-            data: Arc::from(data.into_boxed_slice()),
+            data: Arc::from(served.into_boxed_slice()),
             auto_release: torrent.auto_release,
             inner: Mutex::new(FakeInner::default()),
             changed: Condvar::new(),
@@ -156,6 +177,19 @@ impl TorrentSession for FakeSession {
             peers_connected: torrent.peers_connected,
             download_bps: torrent.download_bps,
         }))
+    }
+
+    fn purge(&self, info_hash: InfoHash) -> Result<()> {
+        let mut lifecycle = self.lifecycle();
+        lifecycle.purges += 1;
+        lifecycle.purged.insert(info_hash);
+        if let Some(active) = lifecycle.active.get_mut(&info_hash) {
+            *active = active.saturating_sub(1);
+            if *active == 0 {
+                lifecycle.active.remove(&info_hash);
+            }
+        }
+        Ok(())
     }
 
     fn remove(&self, info_hash: InfoHash) -> Result<()> {

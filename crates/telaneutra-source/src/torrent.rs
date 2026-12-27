@@ -31,6 +31,10 @@ pub struct TorrentFile {
     pub len: u64,
     /// Byte offset of this file inside the torrent's concatenated stream.
     pub offset: u64,
+    /// BEP 47 padding file: synthetic zero bytes aligning the next
+    /// file to a piece boundary. Never playable content, and addon
+    /// `fileIdx` numbering may or may not count it.
+    pub padding: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +43,11 @@ pub struct TorrentMetadata {
     pub total_len: u64,
     pub piece_count: u32,
     pub files: Vec<TorrentFile>,
+    /// SHA-1 of every piece, in order. Empty when the engine does
+    /// not expose hashes (fakes); when present, `SparseReader`
+    /// verifies every piece before exposing it, so a hole in the
+    /// on-disk cache can never reach the demuxer as zero bytes.
+    pub piece_hashes: Vec<[u8; 20]>,
 }
 
 impl TorrentMetadata {
@@ -94,6 +103,7 @@ mod tests {
             total_len: 2_500,
             piece_count: 3,
             files: vec![],
+            piece_hashes: vec![],
         };
         assert_eq!(md.piece_size(0), Some(1_000));
         assert_eq!(md.piece_size(2), Some(500));

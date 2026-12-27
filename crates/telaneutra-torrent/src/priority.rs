@@ -150,13 +150,16 @@ mod tests {
                     path: "readme.txt".into(),
                     len: 512 * 1024,
                     offset: 0,
+                    padding: false,
                 },
                 TorrentFile {
                     path: "movie.mkv".into(),
                     len: 40 * 1024 * 1024,
                     offset: 512 * 1024,
+                    padding: false,
                 },
             ],
+            piece_hashes: vec![],
         }
     }
 

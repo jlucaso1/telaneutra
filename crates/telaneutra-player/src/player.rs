@@ -687,6 +687,9 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                     Some(SourceFault::Cancelled { .. }) => {
                         PlayerError::SourceUnavailable { piece: None }
                     }
+                    Some(SourceFault::PieceCorrupt { piece }) => {
+                        PlayerError::SourceCorrupt { piece }
+                    }
                     _ => PlayerError::Demux(err),
                 });
             }
@@ -797,6 +800,9 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                         }
                         Some(SourceFault::Cancelled { .. }) => {
                             PlayerError::SourceUnavailable { piece: None }
+                        }
+                        Some(SourceFault::PieceCorrupt { piece }) => {
+                            PlayerError::SourceCorrupt { piece }
                         }
                         _ => PlayerError::Demux(err.into()),
                     });

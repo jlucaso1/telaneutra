@@ -627,6 +627,27 @@ mod tests {
     }
 
     #[test]
+    fn press_rehit_tests_when_screen_changed_without_motion() {
+        // Regression: entering playback without moving the mouse
+        // left hover on the previous screen's row; the press must
+        // hit the chip under the pointer, not the stale target.
+        let shell = Layout::shell(SIZE, Focus::Content(0), 5);
+        let playback = Layout::playback(SIZE, 5);
+        let chip = playback.chip_rect(2).center();
+        let mut pointer = Pointer::new();
+        pointer.motion(shell, chip);
+        assert_ne!(pointer.hover(), Some(Focus::Content(2)));
+        assert_eq!(
+            pointer.press(playback, Button::Primary, pointer.position()),
+            vec![Input::FocusOn(Focus::Content(2))]
+        );
+        assert_eq!(
+            pointer.release(playback, Button::Primary, pointer.position()),
+            vec![Input::Activate(Focus::Content(2))]
+        );
+    }
+
+    #[test]
     fn wheel_accumulates_fractional_deltas_and_targets_hovered_column() {
         let layout = Layout::shell(SIZE, Focus::Nav(0), 5);
         let mut pointer = Pointer::new();

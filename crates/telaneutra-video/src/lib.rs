@@ -23,6 +23,7 @@
 //!
 //! The crate is std-only and forbids `unsafe`.
 
+#![feature(portable_simd)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

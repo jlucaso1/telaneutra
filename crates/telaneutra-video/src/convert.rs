@@ -134,7 +134,7 @@ pub fn planes_to_rgba_into(
                 let y_row = &data[yp.offset + y * yp.stride..][..w];
                 let uv_row = &data[chroma_row(y)..][..dims.chroma_width() as usize * 2];
                 let out_row = &mut out[y * w * 4..(y + 1) * w * 4];
-                write_pairs8(&coeff, y_row, uv_row.as_chunks::<2>().0.iter(), out_row);
+                write_nv12_row(&coeff, y_row, uv_row, out_row);
             }
         }
         PixelFormat::I420 => {
@@ -164,6 +164,109 @@ pub fn planes_to_rgba_into(
         }
     }
     Ok((dims.width(), dims.height()))
+}
+
+/// Convert downscaling to fit `max_dims` (never upscaling): the
+/// shell only ever displays the frame inside its window, so
+/// converting a 4K source at full size to show it in a 1080p
+/// window pays 4x the CPU, copy and upload for pixels nobody
+/// sees. Integer 2x2 box luma, nearest chroma; a source that
+/// already fits takes the exact full-size path.
+pub fn planes_to_rgba_fit_into(
+    layout: FrameLayout,
+    data: &[u8],
+    cicp: Cicp,
+    max_dims: [u32; 2],
+    out_buf: &mut Vec<u8>,
+) -> Result<(u32, u32), ConvertError> {
+    let dims = layout.dimensions();
+    let (sw, sh) = (dims.width(), dims.height());
+    if max_dims[0] == 0 || max_dims[1] == 0 || (sw <= max_dims[0] && sh <= max_dims[1]) {
+        return planes_to_rgba_into(layout, data, cicp, out_buf);
+    }
+    let scale =
+        (f64::from(max_dims[0]) / f64::from(sw)).min(f64::from(max_dims[1]) / f64::from(sh));
+    let ow = ((f64::from(sw) * scale).floor() as u32).max(1);
+    let oh = ((f64::from(sh) * scale).floor() as u32).max(1);
+    let Some(coeff) = Coeff::new(cicp, layout.format().bit_depth()) else {
+        return Err(ConvertError::UnsupportedMatrix(cicp.matrix));
+    };
+    if data.len() < layout.total_len() {
+        return Err(ConvertError::ShortBuffer {
+            needed: layout.total_len(),
+            got: data.len(),
+        });
+    }
+    if out_buf.len() != ow as usize * oh as usize * 4 {
+        out_buf.resize(ow as usize * oh as usize * 4, 0);
+    }
+    let plane = |index: usize| layout.plane(index).expect("format plane");
+    let (yp, cp) = (plane(0), plane(1));
+    let (sw, sh, ow, oh) = (sw as usize, sh as usize, ow as usize, oh as usize);
+    // Integer 2x2 box for luma (exact at 4K -> 1080p, the common
+    // case) and nearest chroma (already half resolution), with
+    // fixed-point source coordinates stepped incrementally. A
+    // float bilinear version measured 4.6x slower than the
+    // full-size convert it was meant to beat.
+    let x_step = ((sw as u64) << 16) / ow as u64;
+    let y_step = ((sh as u64) << 16) / oh as u64;
+    macro_rules! run {
+        ($luma:expr, $chroma:expr) => {{
+            let luma = $luma;
+            let chroma = $chroma;
+            let mut y_fixed = y_step / 2;
+            for oy in 0..oh {
+                let sy = ((y_fixed >> 16) as usize).min(sh - 1);
+                y_fixed += y_step;
+                let sy1 = (sy + 1).min(sh - 1);
+                let cy = (sy / 2).min(dims.chroma_height() as usize - 1);
+                let mut x_fixed = x_step / 2;
+                for ox in 0..ow {
+                    let sx = ((x_fixed >> 16) as usize).min(sw - 1);
+                    x_fixed += x_step;
+                    let sx1 = (sx + 1).min(sw - 1);
+                    let y =
+                        (luma(sy, sx) + luma(sy, sx1) + luma(sy1, sx) + luma(sy1, sx1) + 2) >> 2;
+                    let (u, v) = chroma(cy, sx / 2);
+                    let at = (oy * ow + ox) * 4;
+                    coeff.pixel(&mut out_buf[at..at + 4], y, coeff.chroma(u, v));
+                }
+            }
+        }};
+    }
+    match layout.format() {
+        PixelFormat::Nv12 => run!(
+            |y: usize, x: usize| i32::from(data[yp.offset + y * yp.stride + x]),
+            |y: usize, x: usize| {
+                let at = cp.offset + y * cp.stride + x * 2;
+                (i32::from(data[at]), i32::from(data[at + 1]))
+            }
+        ),
+        PixelFormat::I420 => {
+            let vp = plane(2);
+            run!(
+                |y: usize, x: usize| i32::from(data[yp.offset + y * yp.stride + x]),
+                |y: usize, x: usize| {
+                    (
+                        i32::from(data[cp.offset + y * cp.stride + x]),
+                        i32::from(data[vp.offset + y * vp.stride + x]),
+                    )
+                }
+            )
+        }
+        PixelFormat::P010 => run!(
+            |y: usize, x: usize| {
+                let at = yp.offset + y * yp.stride + x * 2;
+                i32::from(u16::from_le_bytes([data[at], data[at + 1]]) >> 6)
+            },
+            |y: usize, x: usize| {
+                let at = cp.offset + y * cp.stride + x * 4;
+                let sample = |b: &[u8]| i32::from(u16::from_le_bytes([b[0], b[1]]) >> 6);
+                (sample(&data[at..at + 2]), sample(&data[at + 2..at + 4]))
+            }
+        ),
+    }
+    Ok((ow as u32, oh as u32))
 }
 
 /// Fixed-point (16 fractional bits) form of [`yuv_to_rgb8`]'s affine
@@ -231,6 +334,42 @@ impl Coeff {
         )
     }
 
+    /// Eight pixels at once (portable SIMD): the scalar loop is
+    /// the 4K present bottleneck (CPU saturated converting P010
+    /// at full size). Same fixed-point math, bit-identical output.
+    fn pixels8(
+        &self,
+        out: &mut [u8],
+        y: std::simd::Simd<i32, 8>,
+        u: std::simd::Simd<i32, 8>,
+        v: std::simd::Simd<i32, 8>,
+    ) {
+        use std::simd::Simd;
+        use std::simd::cmp::SimdOrd;
+        use std::simd::num::SimdInt;
+        let base = Simd::splat(self.cy) * y;
+        let r = ((base + Simd::splat(self.crv) * v + Simd::splat(self.dr)) >> Simd::splat(16))
+            .simd_clamp(Simd::splat(0), Simd::splat(255))
+            .cast::<u8>()
+            .to_array();
+        let g =
+            ((base + Simd::splat(self.cgu) * u + Simd::splat(self.cgv) * v + Simd::splat(self.dg))
+                >> Simd::splat(16))
+            .simd_clamp(Simd::splat(0), Simd::splat(255))
+            .cast::<u8>()
+            .to_array();
+        let b = ((base + Simd::splat(self.cbu) * u + Simd::splat(self.db)) >> Simd::splat(16))
+            .simd_clamp(Simd::splat(0), Simd::splat(255))
+            .cast::<u8>()
+            .to_array();
+        for i in 0..8 {
+            out[i * 4] = r[i];
+            out[i * 4 + 1] = g[i];
+            out[i * 4 + 2] = b[i];
+            out[i * 4 + 3] = 255;
+        }
+    }
+
     fn pixel(&self, out: &mut [u8], y: i32, chroma: (i32, i32, i32)) {
         let base = self.cy * y;
         out[0] = ((base + chroma.0) >> 16).clamp(0, 255) as u8;
@@ -267,9 +406,90 @@ fn write_pairs8(
     }
 }
 
+/// One NV12 row, eight pixels per SIMD batch, scalar tail.
+fn write_nv12_row(coeff: &Coeff, y_row: &[u8], uv_row: &[u8], out_row: &mut [u8]) {
+    use std::simd::Simd;
+    use std::simd::num::SimdUint;
+    let batches = y_row.len() / 8;
+    for batch in 0..batches {
+        let y = Simd::<u8, 8>::from_slice(&y_row[batch * 8..]).cast::<i32>();
+        let uv = &uv_row[batch * 8..batch * 8 + 8];
+        let u = Simd::from_array([
+            i32::from(uv[0]),
+            i32::from(uv[0]),
+            i32::from(uv[2]),
+            i32::from(uv[2]),
+            i32::from(uv[4]),
+            i32::from(uv[4]),
+            i32::from(uv[6]),
+            i32::from(uv[6]),
+        ]);
+        let v = Simd::from_array([
+            i32::from(uv[1]),
+            i32::from(uv[1]),
+            i32::from(uv[3]),
+            i32::from(uv[3]),
+            i32::from(uv[5]),
+            i32::from(uv[5]),
+            i32::from(uv[7]),
+            i32::from(uv[7]),
+        ]);
+        coeff.pixels8(&mut out_row[batch * 32..batch * 32 + 32], y, u, v);
+    }
+    let done = batches * 8;
+    if done < y_row.len() {
+        write_pairs8(
+            coeff,
+            &y_row[done..],
+            uv_row[done..].as_chunks::<2>().0.iter(),
+            &mut out_row[done * 4..],
+        );
+    }
+}
+
 /// One P010 row: samples are 10 bits in the high bits of LE u16s.
 fn write_pairs10(coeff: &Coeff, y_row: &[u8], uv_row: &[u8], out_row: &mut [u8]) {
+    use std::simd::Simd;
     let sample = |bytes: &[u8]| i32::from(u16::from_le_bytes([bytes[0], bytes[1]]) >> 6);
+    // Eight pixels per SIMD batch; the scalar path below handles
+    // the tail (and odd widths).
+    let pixels = y_row.len() / 2;
+    let batches = pixels / 8;
+    for batch in 0..batches {
+        let yb = &y_row[batch * 16..batch * 16 + 16];
+        let mut y = [0i32; 8];
+        for (i, slot) in y.iter_mut().enumerate() {
+            *slot = sample(&yb[i * 2..i * 2 + 2]);
+        }
+        let uv = &uv_row[batch * 16..batch * 16 + 16];
+        let mut u = [0i32; 8];
+        let mut v = [0i32; 8];
+        for pair in 0..4 {
+            let (uu, vv) = (
+                sample(&uv[pair * 4..pair * 4 + 2]),
+                sample(&uv[pair * 4 + 2..pair * 4 + 4]),
+            );
+            u[pair * 2] = uu;
+            u[pair * 2 + 1] = uu;
+            v[pair * 2] = vv;
+            v[pair * 2 + 1] = vv;
+        }
+        coeff.pixels8(
+            &mut out_row[batch * 32..batch * 32 + 32],
+            Simd::from_array(y),
+            Simd::from_array(u),
+            Simd::from_array(v),
+        );
+    }
+    let done = batches * 8;
+    if done >= pixels {
+        return;
+    }
+    let (y_row, uv_row, out_row) = (
+        &y_row[done * 2..],
+        &uv_row[done * 2..],
+        &mut out_row[done * 4..],
+    );
     let (out_px, _) = out_row.as_chunks_mut::<4>();
     let mut out_px = out_px.iter_mut();
     let (y_pairs, y_rest) = y_row.as_chunks::<4>();
@@ -546,6 +766,72 @@ mod tests {
         println!("convert 1080p NV12: {per_frame:?}/frame checksum={checksum}");
     }
 
+    #[test]
+    fn fit_downscale_keeps_solid_color_and_aspect() {
+        let (_pool, frame) = solid_frame(PixelFormat::Nv12, 3840, 2160, |data, layout| {
+            let y = layout.plane(0).expect("y");
+            data[y.offset..y.offset + y.len].fill(63);
+            let uv = layout.plane(1).expect("uv");
+            for i in 0..uv.len {
+                data[uv.offset + i] = if i % 2 == 0 { 102 } else { 240 };
+            }
+        });
+        let layout = frame.layout();
+        let data = frame.cpu_data().expect("clear");
+        let mut out = Vec::new();
+        let dims =
+            planes_to_rgba_fit_into(layout, data, Cicp::BT709_LIMITED, [1920, 1080], &mut out)
+                .expect("fit");
+        assert_eq!(dims, (1920, 1080));
+        assert_eq!(out.len(), 1920 * 1080 * 4);
+        for px in out.as_chunks::<4>().0 {
+            assert_eq!(px, &[255, 1, 0, 255]);
+        }
+        // Fits already: exact full-size path, no resampling.
+        let dims =
+            planes_to_rgba_fit_into(layout, data, Cicp::BT709_LIMITED, [3840, 2160], &mut out)
+                .expect("full");
+        assert_eq!(dims, (3840, 2160));
+    }
+
+    /// Manual bench: `forge test --release -p telaneutra-video
+    /// bench_convert_4k -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual bench"]
+    fn bench_convert_4k_p010_full_vs_fit() {
+        let layout = FrameLayout::compute(
+            PixelFormat::P010,
+            Dimensions::new(3840, 2160).expect("dims"),
+            1,
+        )
+        .expect("layout");
+        let mut data = vec![0u8; layout.total_len()];
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        // Interleaved A/B: shared-VM load drift hits both arms.
+        let mut out = Vec::new();
+        let frames = 15;
+        let (mut full, mut fit) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        let mut checksum = 0u64;
+        for _ in 0..frames {
+            let start = std::time::Instant::now();
+            planes_to_rgba_fit_into(layout, &data, Cicp::BT709_LIMITED, [3840, 2160], &mut out)
+                .expect("full");
+            full += start.elapsed();
+            checksum = checksum.wrapping_add(u64::from(out[12345]));
+            let start = std::time::Instant::now();
+            planes_to_rgba_fit_into(layout, &data, Cicp::BT709_LIMITED, [1920, 1080], &mut out)
+                .expect("fit");
+            fit += start.elapsed();
+            checksum = checksum.wrapping_add(u64::from(out[12345]));
+        }
+        println!(
+            "convert 4K P010 full: {:?}/frame fit1080: {:?}/frame checksum={checksum}",
+            full / frames,
+            fit / frames
+        );
+    }
     #[test]
     fn protected_and_short_buffer_refused() {
         let pool = FramePool::new(1);

@@ -84,6 +84,7 @@ fn torrent_choice() -> StreamChoice {
         source: ChoiceSource::Torrent {
             info_hash: InfoHash(HASH).to_hex(),
             file_idx: None,
+            filename: None,
             sources: Vec::new(),
         },
     }
@@ -193,5 +194,36 @@ fn failed_open_removes_the_torrent_it_added() {
         assert_eq!(fake.remove_count(), cycle, "cycle {cycle}: add undone");
         assert_eq!(fake.active_count(), 0, "cycle {cycle}: no live swarm");
     }
+    engine.assert_silent();
+}
+
+#[test]
+fn cache_hole_purges_and_retries_once() {
+    // Regression: demux read 0x00 at offset 0 from a cache hole.
+    // The head piece now fails hash verification, the cached
+    // torrent is purged, and the open retries exactly once. The
+    // retry serves the real (garbage-container) bytes, so the
+    // final failure is the demux refusal, not corruption, and
+    // nothing stays active.
+    let fake = FakeSession::new(TorrentConfig::new(CacheConfig::new(
+        "/tmp/telaneutra-playback-failure-unused",
+    )));
+    let mut torrent = FakeTorrent::new(
+        16 * 1024,
+        vec![("movie.mkv".to_owned(), vec![0xAB; 64 * 1024])],
+    );
+    torrent.hole_until_purge = true;
+    fake.register(InfoHash(HASH), torrent);
+    let fake = Arc::new(fake);
+    let engine = spawn(&fake, Box::new(|| Ok(StubFactory)));
+
+    let message = engine.open_expect_failure();
+    assert!(
+        !message.contains("hash verification"),
+        "retry must get past the hole: {message}"
+    );
+    assert_eq!(fake.purge_count(), 1, "hole purged exactly once");
+    assert_eq!(fake.add_count(), 2, "open retried after purge");
+    assert_eq!(fake.active_count(), 0, "no live swarm after failure");
     engine.assert_silent();
 }

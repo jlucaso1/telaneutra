@@ -109,6 +109,7 @@ pub struct SparseReader {
     /// `file_offset % piece_len`: shifts file coordinates into
     /// piece-aligned coordinates for the picker.
     shift: u64,
+    piece_hashes: Vec<[u8; 20]>,
     config: SparseConfig,
     /// Live read timeout: open/probe waits long for head/tail,
     /// pump reads stay short so a stall surfaces fast.
@@ -171,6 +172,7 @@ impl SparseReader {
             (last - first_piece as u64 + 1) as u32
         };
         Ok(Self {
+            piece_hashes: meta.piece_hashes.clone(),
             engine,
             piece_len,
             total_len: meta.total_len,
@@ -250,6 +252,18 @@ impl SparseReader {
                 piece: self.first_piece + local,
                 expected,
                 got: data.len(),
+            });
+        }
+        // Never expose unverified bytes: a cache hole reads back as
+        // zeros through the engine, and the demuxer would report a
+        // bogus container error at offset 0 instead of the truth.
+        if let Some(expected_hash) = self.piece_hashes.get((self.first_piece + local) as usize)
+            && crate::sha1::sha1(&data) != *expected_hash
+        {
+            st.in_flight.remove(&local);
+            st.bitmap.clear(local);
+            return Err(SourceError::PieceCorrupt {
+                piece: self.first_piece + local,
             });
         }
         let pinned = self.is_pinned_piece(local);
@@ -598,6 +612,8 @@ mod tests {
         inner: Mutex<FakeInner>,
         changed: Condvar,
         wrong_len_piece: Option<u32>,
+        piece_hashes: Vec<[u8; 20]>,
+        zero_piece: Option<u32>,
     }
 
     #[derive(Default)]
@@ -618,6 +634,8 @@ mod tests {
                 inner: Mutex::new(FakeInner::default()),
                 changed: Condvar::new(),
                 wrong_len_piece: None,
+                piece_hashes: vec![],
+                zero_piece: None,
             })
         }
 
@@ -666,6 +684,7 @@ mod tests {
                 total_len: self.data.len() as u64,
                 piece_count: self.piece_count(),
                 files: self.files.clone(),
+                piece_hashes: self.piece_hashes.clone(),
             }
         }
 
@@ -693,6 +712,9 @@ mod tests {
             }
             let end = (start + self.piece_len as usize).min(self.data.len());
             let mut bytes = self.data[start..end].to_vec();
+            if self.zero_piece == Some(piece) {
+                bytes.fill(0);
+            }
             if self.wrong_len_piece == Some(piece) {
                 bytes.truncate(bytes.len() / 2);
             }
@@ -1022,6 +1044,33 @@ mod tests {
         cfg.cache_cap_bytes = 1_000;
         let reader = SparseReader::new(engine, 0, 20_000, cfg).unwrap();
         assert_eq!(reader.stats().cache_cap_bytes, 4_000);
+    }
+
+    #[test]
+    fn zero_hole_piece_is_rejected_by_hash_not_delivered() {
+        // Regression: a hole in the on-disk cache reads back as a
+        // full piece of zeros; the demuxer saw 0x00 at offset 0.
+        // With piece hashes present the reader must refuse it as
+        // corruption instead of delivering the zeros.
+        let mut engine = FakeEngine::new(data(), 1_000);
+        {
+            let engine = Arc::get_mut(&mut engine).unwrap();
+            engine.piece_hashes = (0..20)
+                .map(|piece| crate::sha1::sha1(&data()[piece * 1_000..(piece + 1) * 1_000]))
+                .collect();
+            engine.zero_piece = Some(0);
+        }
+        engine.release_all();
+        let reader = SparseReader::new(engine, 0, 20_000, config()).unwrap();
+        let mut buf = [0u8; 10];
+        match reader.read_at(0, &mut buf) {
+            Err(SourceError::PieceCorrupt { piece: 0 }) => {}
+            other => panic!("expected PieceCorrupt, got {other:?}"),
+        }
+        assert!(!reader.bitmap().get(0), "hole piece never marked have");
+        // A genuine piece still verifies and reads.
+        assert_eq!(reader.read_at(1_000, &mut buf).unwrap(), 10);
+        assert_eq!(&buf[..], &data()[1_000..1_010]);
     }
 
     #[test]

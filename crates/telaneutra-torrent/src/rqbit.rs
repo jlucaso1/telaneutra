@@ -34,9 +34,9 @@
 //! Verified pieces: a `FileStream` read only completes for pieces the
 //! chunk tracker has hash-verified, so `wait_piece` reads the piece
 //! through a stream and caches it; `take_verified_piece` serves only
-//! that cache. Bytes of a piece outside the selected file (shared with
-//! a neighbour file) are zero padding and are never exposed by the
-//! sparse reader, which slices strictly inside the file.
+//! that cache. Pieces are read whole, across neighbour files, so the
+//! sparse reader can verify the piece hash; it slices strictly
+//! inside the selected file before exposing bytes.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::SeekFrom;
@@ -69,8 +69,15 @@ pub struct RqbitSession {
 }
 
 impl RqbitSession {
-    /// Starts the engine (DHT with persistence, trackers, LSD, fastresume
-    /// inside the cache dir). No torrent is added yet.
+    /// Starts the engine (DHT with persistence, trackers, LSD).
+    /// No torrent is added yet. Session persistence stays off: with
+    /// it, librqbit's fastresume validation accepts a have-bitfield
+    /// whose sampled pieces fail their hash (`check_piece` returns
+    /// `Ok(false)`, the validator only treats `Err` as broken), so a
+    /// sparse cache hole would be served as verified zeros. Without
+    /// persistence every cold add runs the full initial check; the
+    /// sparse reader's own piece-hash verification covers the warm
+    /// path. Revisit when upstream fixes the validator.
     ///
     /// Must be called from a non-async thread: the adapter owns a tokio
     /// runtime and blocks on it.
@@ -88,7 +95,9 @@ impl RqbitSession {
             .build()
             .map_err(TorrentError::Cache)?;
         let options = SessionOptions {
-            fastresume: true,
+            // Inert without persistence (see above); kept false so
+            // nobody reads this as a working fastresume.
+            fastresume: false,
             // Incoming peer connections: without a listener the
             // session announces librqbit's fallback port (4240)
             // where nothing listens, so inbound reachability is
@@ -195,8 +204,8 @@ impl TorrentSession for RqbitSession {
     }
 
     fn remove(&self, info_hash: InfoHash) -> Result<()> {
-        // `delete_files = false`: the cache (and fastresume) survive,
-        // only the swarm stops. Absent hash is a no-op per the trait
+        // `delete_files = false`: the cached files survive, only
+        // the swarm stops. Absent hash is a no-op per the trait
         // contract, so check before deleting instead of matching
         // librqbit's error text.
         let id = librqbit::api::TorrentIdOrHash::Hash(librqbit::dht::Id20::new(info_hash.0));
@@ -206,6 +215,22 @@ impl TorrentSession for RqbitSession {
         self.runtime
             .block_on(self.session.delete(id, false))
             .map_err(TorrentError::engine)
+    }
+
+    fn purge(&self, info_hash: InfoHash) -> Result<()> {
+        let id = librqbit::api::TorrentIdOrHash::Hash(librqbit::dht::Id20::new(info_hash.0));
+        if self.session.get(id).is_some() {
+            self.runtime
+                .block_on(self.session.delete(id, true))
+                .map_err(TorrentError::engine)?;
+        }
+        // Whatever the engine left (or never held), the cached
+        // directory goes: a hole must not survive into the retry.
+        let dir = self.config.cache.torrent_dir(&info_hash);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        Ok(())
     }
 }
 
@@ -257,13 +282,23 @@ fn convert_metadata<Buf: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<Buf>) ->
             path: fd.details.filename.to_string(),
             len: fd.details.len,
             offset: fd.offset,
+            padding: fd.details.attrs().padding,
         })
         .collect();
+    let piece_hashes: Vec<[u8; 20]> = (0..lengths.total_pieces())
+        .map(|piece| {
+            info.info()
+                .get_hash(piece)
+                .and_then(|hash| <[u8; 20]>::try_from(hash).ok())
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
     SourceMetadata {
         piece_len: lengths.default_piece_length(),
         total_len: lengths.total_length(),
         piece_count: lengths.total_pieces(),
         files,
+        piece_hashes,
     }
 }
 
@@ -556,34 +591,39 @@ impl RqbitEngine {
         self.metadata.files.get(self.file_index)
     }
 
-    /// Reads one verified piece through a fresh stream. Blocks (async)
+    /// Reads one verified piece through fresh streams. Blocks (async)
     /// until librqbit has the piece; the stream position also
-    /// prioritises it. Only the overlap with the selected file is real
-    /// data; the rest is padding (see module docs).
+    /// prioritises it. The whole piece is read, across every file it
+    /// overlaps (padding segments are zero by definition), so the
+    /// sparse reader can verify the piece hash before exposing any
+    /// of it: a cache hole must surface as corruption, never as
+    /// zero bytes reaching the demuxer.
     async fn read_piece(
         managed: Arc<ManagedTorrent>,
         metadata: SourceMetadata,
         file_index: usize,
         piece: u32,
     ) -> Option<Arc<[u8]>> {
-        let file = metadata.files.get(file_index)?;
+        metadata.files.get(file_index)?;
         let size = metadata.piece_size(piece)?;
         let piece_start = piece as u64 * metadata.piece_len as u64;
         let piece_end = piece_start + size as u64;
-        let overlap_start = piece_start.max(file.offset);
-        let overlap_end = piece_end.min(file.offset + file.len);
-        if overlap_start >= overlap_end {
-            return None;
-        }
-        let mut stream = managed.stream(file_index).await.ok()?;
-        stream
-            .seek(SeekFrom::Start(overlap_start - file.offset))
-            .await
-            .ok()?;
         let mut buf = vec![0u8; size];
-        let dst_start = (overlap_start - piece_start) as usize;
-        let dst_end = dst_start + (overlap_end - overlap_start) as usize;
-        stream.read_exact(&mut buf[dst_start..dst_end]).await.ok()?;
+        for (index, file) in metadata.files.iter().enumerate() {
+            let overlap_start = piece_start.max(file.offset);
+            let overlap_end = piece_end.min(file.offset + file.len);
+            if overlap_start >= overlap_end || file.padding {
+                continue;
+            }
+            let mut stream = managed.clone().stream(index).await.ok()?;
+            stream
+                .seek(SeekFrom::Start(overlap_start - file.offset))
+                .await
+                .ok()?;
+            let dst_start = (overlap_start - piece_start) as usize;
+            let dst_end = dst_start + (overlap_end - overlap_start) as usize;
+            stream.read_exact(&mut buf[dst_start..dst_end]).await.ok()?;
+        }
         Some(Arc::from(buf.into_boxed_slice()))
     }
 
@@ -768,12 +808,14 @@ mod tests {
             path: "movie.mkv".into(),
             len: 40 * 1024 * 1024,
             offset: 512 * 1024,
+            padding: false,
         };
         let metadata = SourceMetadata {
             piece_len: 1024 * 1024,
             total_len: 100 * 1024 * 1024,
             piece_count: 100,
             files: vec![file.clone()],
+            piece_hashes: vec![],
         };
         (metadata, file)
     }

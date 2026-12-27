@@ -23,6 +23,7 @@ pub mod http;
 pub mod picker;
 pub mod range;
 pub mod resolver;
+pub mod sha1;
 pub mod sparse;
 pub mod torrent;
 
@@ -36,5 +37,6 @@ pub use resolver::{
     CandidateKind, InfoHash, Magnet, Ranking, ResolvedSource, ResolverPolicy, SourceCandidate,
     parse_magnet, rank, resolve,
 };
+pub use sha1::sha1;
 pub use sparse::{Clock, SparseConfig, SparseReader, SparseStats, monotonic_clock};
 pub use torrent::{TorrentEngine, TorrentFile, TorrentMetadata};

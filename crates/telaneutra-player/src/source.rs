@@ -30,6 +30,13 @@ pub enum SourceFault {
         /// Generation that was cancelled.
         generation: u64,
     },
+    /// A piece failed hash verification: a hole in the on-disk
+    /// cache. Healable by purging the cached torrent and retrying
+    /// the open once; never by serving the bytes.
+    PieceCorrupt {
+        /// Torrent piece index that failed verification.
+        piece: u32,
+    },
     /// Anything else: not retryable unchanged.
     Fatal(String),
 }
@@ -116,6 +123,10 @@ fn classify(err: SourceError, offset: u64, wanted: usize) -> (SourceFault, Reade
         SourceError::PieceUnavailable { piece } => (
             SourceFault::PieceUnavailable { piece },
             ReaderError::Io(format!("piece {piece} not available yet")),
+        ),
+        SourceError::PieceCorrupt { piece } => (
+            SourceFault::PieceCorrupt { piece },
+            ReaderError::Io(format!("piece {piece} failed hash verification")),
         ),
         SourceError::Cancelled { generation } => (
             SourceFault::Cancelled { generation },

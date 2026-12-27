@@ -29,6 +29,13 @@ pub enum PlayerError {
         /// Torrent piece index, when the source named one.
         piece: Option<u32>,
     },
+    /// A piece needed to open failed hash verification (cache
+    /// hole). The caller heals by purging the cached torrent and
+    /// retrying the open once.
+    SourceCorrupt {
+        /// Torrent piece index that failed verification.
+        piece: u32,
+    },
     /// No enabled video track in the container.
     NoVideoTrack,
     /// A video track exists but its codec is outside the decode set.
@@ -81,6 +88,12 @@ impl fmt::Display for PlayerError {
                 Some(piece) => write!(f, "source piece {piece} not available yet"),
                 None => write!(f, "source not available yet"),
             },
+            Self::SourceCorrupt { piece } => {
+                write!(
+                    f,
+                    "source piece {piece} failed hash verification (cache hole)"
+                )
+            }
             Self::NoVideoTrack => write!(f, "container has no enabled video track"),
             Self::UnsupportedVideoCodec { codec_id } => {
                 write!(f, "video codec {codec_id} is not in the decode set")

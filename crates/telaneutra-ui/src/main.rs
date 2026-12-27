@@ -118,6 +118,7 @@ fn main() -> DrawResult {
         // to rebuild every row label/detail to redraw the same list.
         let mut rows: Vec<Row> = Vec::new();
         let mut rows_dirty = true;
+        let mut display_size_sent = [0u32; 2];
         loop {
             match window.wait()? {
                 WindowEvent::Close => break,
@@ -180,6 +181,15 @@ fn main() -> DrawResult {
                                 }
                             }
                         }
+                    }
+                    let buffer_now = window.size().map(|n| n.max(0) as u32);
+                    if buffer_now != display_size_sent {
+                        display_size_sent = buffer_now;
+                        let _ = playback_commands.send(
+                            telaneutra_ui::playback::PlaybackCommand::SetDisplaySize {
+                                size: buffer_now,
+                            },
+                        );
                     }
                     // Drain until the queue is empty: one batch is
                     // capped at INPUT_QUEUE_CAPACITY and risco
@@ -535,17 +545,27 @@ fn translate(
             // against the current hover (none) and activates
             // nothing rather than guessing a target.
             let layout = layout(app);
+            // Re-hit-test at the press point against the current
+            // layout: hover was computed under whatever screen,
+            // size or row count was live at the last motion, and
+            // entering playback (or a resize) without moving the
+            // mouse left it pointing at the previous screen's
+            // target -- the playback chips activated offset.
+            let position = pointer.position();
+            if let Some(position) = position {
+                pointer.motion(layout, position);
+            }
             if pressed && button == Button::Primary {
-                if let (Some(target), Some(position)) = (pointer.hover(), pointer.position())
+                if let (Some(target), Some(position)) = (pointer.hover(), position)
                     && let Some(index) = field_caret_index(app, layout, target, position)
                 {
                     return pointer.press_caret(target, index);
                 }
-                pointer.press(layout, button, None)
+                pointer.press(layout, button, position)
             } else if pressed {
-                pointer.press(layout, button, None)
+                pointer.press(layout, button, position)
             } else {
-                pointer.release(layout, button, None)
+                pointer.release(layout, button, position)
             }
         }
         InputEvent::PointerAxis { axis, value } => {

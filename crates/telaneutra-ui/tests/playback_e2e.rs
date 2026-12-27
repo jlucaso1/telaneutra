@@ -342,6 +342,7 @@ fn torrent_mkv_plays_pauses_seeks_and_stops_headless() {
                 source: ChoiceSource::Torrent {
                     info_hash: info_hash.to_hex(),
                     file_idx: None,
+                    filename: None,
                     sources: Vec::new(),
                 },
             },

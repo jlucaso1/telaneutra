@@ -44,8 +44,8 @@ use std::time::{Duration, Instant};
 use telaneutra_core::HardwareDecoding;
 use telaneutra_player::{
     AnyPlayer, AudioPolicy, BufferPolicy, DecoderFactory, FfmpegDecoderFactory, HwPolicy, Metrics,
-    PlayerConfig, PlayerEvent, PresentTicket, PumpOutcome, StateKind, SubtitlePolicy, TrackSummary,
-    VsyncOutcome,
+    PlayerConfig, PlayerError, PlayerEvent, PresentTicket, PumpOutcome, StateKind, SubtitlePolicy,
+    TrackSummary, VsyncOutcome,
 };
 
 use crate::audio::{AudioConfig, AudioHandle, AudioNotice, AudioStatus};
@@ -55,7 +55,7 @@ use telaneutra_torrent::{
 };
 use telaneutra_video::Submitted;
 use telaneutra_video::color::{Cicp, MatrixCoefficients};
-use telaneutra_video::convert::{ConvertError, RgbaImage, planes_to_rgba_into};
+use telaneutra_video::convert::{ConvertError, RgbaImage, planes_to_rgba_fit_into};
 use telaneutra_video::frame::FrameLease;
 use telaneutra_video::present::PresentFeedback;
 use telaneutra_video::time::{MonotonicInstant, TimeDelta, Timestamp};
@@ -115,6 +115,9 @@ pub enum ChoiceSource {
         info_hash: String,
         /// Addon `fileIdx`; negative/absent picks the largest video.
         file_idx: Option<i64>,
+        /// Addon `behaviorHints.filename`: disambiguates `fileIdx`
+        /// numbering around padding files (see torrent selection).
+        filename: Option<String>,
         /// Tracker announce URLs from the addon.
         sources: Vec<String>,
     },
@@ -153,11 +156,13 @@ impl fmt::Debug for ChoiceSource {
             Self::Torrent {
                 info_hash,
                 file_idx,
+                filename,
                 sources,
             } => f
                 .debug_struct("Torrent")
                 .field("info_hash", info_hash)
                 .field("file_idx", file_idx)
+                .field("filename", filename)
                 .field("sources", &sources.len())
                 .finish(),
             Self::Url(url) => write!(f, "Url(<{} bytes>)", url.len()),
@@ -179,6 +184,7 @@ pub fn choice_from_addon_stream(
             ChoiceSource::Torrent {
                 info_hash: info_hash.trim().to_owned(),
                 file_idx: stream.file_idx,
+                filename: stream.behavior_hints.filename.clone(),
                 sources: stream.sources.clone(),
             }
         } else {
@@ -381,6 +387,13 @@ pub enum PlaybackCommand {
     /// Stop and close the session. No event follows; the app already
     /// knows it asked.
     Stop,
+    /// Display size in buffer pixels: frames convert downscaled to
+    /// fit it, never larger than the source. `[0, 0]` is unknown
+    /// (full-size conversion).
+    SetDisplaySize {
+        /// Window buffer width/height in pixels.
+        size: [u32; 2],
+    },
     /// The shell presented (or failed to present) frame `seq`.
     PresentAck {
         /// Sequence from [`FrameMsg::seq`].
@@ -417,6 +430,10 @@ impl fmt::Debug for PlaybackCommand {
                 .field("muted", muted)
                 .finish(),
             Self::Stop => f.write_str("Stop"),
+            Self::SetDisplaySize { size } => f
+                .debug_struct("SetDisplaySize")
+                .field("size", size)
+                .finish(),
             Self::PresentAck {
                 seq,
                 presented,
@@ -576,6 +593,7 @@ where
                 wake: Arc::new(wake),
                 wait: None,
                 spare_rgba: Vec::new(),
+                display_size: [0, 0],
             };
             engine.run(&command_rx);
         })
@@ -590,6 +608,23 @@ type OpenedReader = (
     Option<Arc<dyn TorrentHandle>>,
     Option<telaneutra_torrent::TorrentReader>,
 );
+
+/// One failed open attempt. `corrupt` names the torrent whose
+/// cached piece failed hash verification, when that is why the
+/// open failed: the caller purges it and retries once.
+struct OpenFailure {
+    message: String,
+    corrupt: Option<InfoHash>,
+}
+
+impl OpenFailure {
+    fn message(message: String) -> Self {
+        Self {
+            message,
+            corrupt: None,
+        }
+    }
+}
 
 struct Session<F: DecoderFactory> {
     player: AnyPlayer<F, Arc<dyn RangeReader>>,
@@ -640,6 +675,8 @@ struct Engine<F: DecoderFactory> {
     wait: Option<Duration>,
     /// Recycled RGBA conversion buffer (see `PresentAck::recycle`).
     spare_rgba: Vec<u8>,
+    /// Window buffer size for downscaled conversion.
+    display_size: [u32; 2],
 }
 
 impl<F: DecoderFactory> Engine<F> {
@@ -774,6 +811,9 @@ impl<F: DecoderFactory> Engine<F> {
                 self.snapshot(true);
             }
             PlaybackCommand::Stop => self.end_session(),
+            PlaybackCommand::SetDisplaySize { size } => {
+                self.display_size = size;
+            }
             PlaybackCommand::PresentAck {
                 seq,
                 presented,
@@ -953,13 +993,19 @@ impl<F: DecoderFactory> Engine<F> {
         }
     }
 
+    fn purge_torrent(&self, info_hash: InfoHash) {
+        if let Some(session) = self.torrent_session_ref() {
+            let _ = session.purge(info_hash);
+        }
+    }
+
     /// Terminal teardown, shared by Stop, Ended, playback failure
     /// and failed open: close the player, remove the torrent from
     /// its session (dropping the handle alone leaves the swarm
     /// downloading — the session owns it), and release the torrent
     /// engine itself (runtime, DHT, peer tasks) so idle keeps no
-    /// threads resident. The next open recreates it; fastresume on
-    /// disk keeps that cheap. After this the engine blocks on the
+    /// threads resident. The next open recreates it and re-checks
+    /// the cached files (no fastresume: see the torrent adapter). After this the engine blocks on the
     /// command channel: zero tick, wake or redraw until the user
     /// explicitly opens something else — failure never retries.
     fn end_session(&mut self) {
@@ -1001,30 +1047,63 @@ impl<F: DecoderFactory> Engine<F> {
         choice: &StreamChoice,
         options: &OpenOptions,
     ) -> Result<Session<F>, String> {
+        // A cache hole (piece hash mismatch at open) heals exactly
+        // once: purge the cached torrent and retry from scratch.
+        // A second mismatch is a real failure, not a loop.
+        match self.open_once(choice, options) {
+            Err(OpenFailure {
+                corrupt: Some(info_hash),
+                ..
+            }) => {
+                self.purge_torrent(info_hash);
+                self.open_once(choice, options)
+                    .map_err(|failure| failure.message)
+            }
+            other => other.map_err(|failure| failure.message),
+        }
+    }
+
+    fn open_once(
+        &mut self,
+        choice: &StreamChoice,
+        options: &OpenOptions,
+    ) -> Result<Session<F>, OpenFailure> {
         // Fail fast, before any side effect: the decoder is the one
         // dependency that can refuse outright (missing/GPL FFmpeg),
         // and validating it after opening the reader left a live
         // torrent swarm downloading behind the error. One factory
         // per session (AnyPlayer owns it); FFmpeg load is a dlopen
         // + probe paid once per stream open, not per frame.
-        let factory = (self.deps.make_decoder)()?;
+        let factory = (self.deps.make_decoder)().map_err(OpenFailure::message)?;
         let config = player_config(options);
-        let mut player =
-            AnyPlayer::new(config, factory).map_err(|e| format!("player config: {e}"))?;
-        let (reader, handle, torrent_reader) = self.open_reader(choice)?;
+        let mut player = AnyPlayer::new(config, factory)
+            .map_err(|e| OpenFailure::message(format!("player config: {e}")))?;
+        let (reader, handle, torrent_reader) =
+            self.open_reader(choice).map_err(OpenFailure::message)?;
         if let Some(torrent_reader) = &torrent_reader {
             torrent_reader.set_read_timeout_ms(OPEN_PIECE_WAIT_MS);
         }
         if let Err(error) = player.open(reader, self.now()) {
             // The reader/swarm already started; undo it completely
-            // instead of dropping the handle and hoping.
+            // instead of dropping the handle and hoping. A corrupt
+            // piece is reported up instead: the caller purges the
+            // cache and retries once, so removal here would keep
+            // the hole on disk.
             let info_hash = handle.as_ref().map(|handle| handle.info_hash());
+            let corrupt = matches!(error, PlayerError::SourceCorrupt { .. })
+                .then_some(info_hash)
+                .flatten();
             drop(handle);
             drop(player);
-            if let Some(info_hash) = info_hash {
+            if corrupt.is_none()
+                && let Some(info_hash) = info_hash
+            {
                 self.remove_torrent(info_hash);
             }
-            return Err(format!("open failed: {error}"));
+            return Err(OpenFailure {
+                message: format!("open failed: {error}"),
+                corrupt,
+            });
         }
         if let Some(torrent_reader) = &torrent_reader {
             torrent_reader.set_read_timeout_ms(PIECE_WAIT_MS);
@@ -1097,6 +1176,7 @@ impl<F: DecoderFactory> Engine<F> {
             ChoiceSource::Torrent {
                 info_hash,
                 file_idx,
+                filename,
                 sources,
             } => {
                 // Validate before creating the engine: a malformed
@@ -1105,11 +1185,11 @@ impl<F: DecoderFactory> Engine<F> {
                     .map_err(|_| "invalid torrent info-hash from addon".to_owned())?;
                 let session = self.torrent_session()?;
                 let input = TorrentInput::from_info_hash(hash, sources.clone());
-                let selection = match file_idx {
-                    Some(index) if *index >= 0 => {
-                        FileSelection::Index(usize::try_from(*index).unwrap_or(0))
-                    }
-                    _ => FileSelection::LargestVideo,
+                let selection = FileSelection::Preferred {
+                    index: file_idx
+                        .filter(|index| *index >= 0)
+                        .and_then(|index| usize::try_from(index).ok()),
+                    filename: filename.clone(),
                 };
                 // A failed add may still have registered the torrent
                 // inside the engine (metadata fetched, selection
@@ -1161,8 +1241,10 @@ impl<F: DecoderFactory> Engine<F> {
                 session,
                 seq,
                 spare_rgba,
+                display_size,
                 ..
             } = self;
+            let display_size = *display_size;
             let Some(session) = session.as_mut() else {
                 self.wait = None;
                 return;
@@ -1252,7 +1334,7 @@ impl<F: DecoderFactory> Engine<F> {
             if !close && session.pending.is_none() && session.player.state() == StateKind::Playing {
                 match session.player.on_vsync(now) {
                     VsyncOutcome::Present(ticket) => {
-                        match convert_frame(ticket.frame(), spare_rgba) {
+                        match convert_frame(ticket.frame(), spare_rgba, display_size) {
                             Ok(image) => {
                                 // Conversion copied the planes out; the
                                 // lease buffer is safe to release on ack.
@@ -1540,6 +1622,7 @@ fn notice_for(event: &PlayerEvent) -> Option<String> {
 fn convert_frame(
     frame: &FrameLease<Submitted>,
     spare: &mut Vec<u8>,
+    display_size: [u32; 2],
 ) -> Result<RgbaImage, ConvertError> {
     let data = frame.cpu_data().ok_or(if frame.is_gpu() {
         ConvertError::GpuSurfaceFrame
@@ -1554,7 +1637,7 @@ fn convert_frame(
             Cicp::BT601_LIMITED
         };
     }
-    let (width, height) = planes_to_rgba_into(frame.layout(), data, cicp, spare)?;
+    let (width, height) = planes_to_rgba_fit_into(frame.layout(), data, cicp, display_size, spare)?;
     Ok(RgbaImage {
         width,
         height,

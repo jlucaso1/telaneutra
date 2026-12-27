@@ -47,6 +47,13 @@ pub enum SourceError {
         expected: usize,
         got: usize,
     },
+    /// Engine handed over a piece whose SHA-1 does not match the
+    /// torrent metadata: a hole/corruption in the on-disk cache
+    /// (zero bytes where data should be). Never exposed; the
+    /// caller heals by purging the cached torrent and retrying.
+    PieceCorrupt {
+        piece: u32,
+    },
     /// A seek superseded the generation this read belonged to.
     Cancelled {
         generation: u64,
@@ -99,6 +106,9 @@ impl fmt::Display for SourceError {
                 expected,
                 got,
             } => write!(f, "piece {piece} has length {got}, expected {expected}"),
+            SourceError::PieceCorrupt { piece } => {
+                write!(f, "piece {piece} failed hash verification (cache hole)")
+            }
             SourceError::Cancelled { generation } => {
                 write!(f, "read cancelled by seek (generation {generation})")
             }
