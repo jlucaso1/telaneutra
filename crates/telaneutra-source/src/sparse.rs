@@ -242,12 +242,13 @@ impl SparseReader {
         ((self.file_offset + file_pos) / self.piece_len as u64) as u32 - self.first_piece
     }
 
-    /// Validates and caches a verified piece; returns the bytes regardless
-    /// of whether the cache could retain them.
-    fn ingest(&self, st: &mut State, local: u32, data: Arc<[u8]>) -> Result<Arc<[u8]>> {
+    /// Length + hash check for one piece. Pure over `&self` (the
+    /// hashes are immutable after construction), so callers run it
+    /// *without* the state lock: hashing an 8 MiB piece must not
+    /// stall playhead updates, stats or cache-hit reads behind it.
+    fn verify_piece(&self, local: u32, data: Arc<[u8]>) -> Result<Arc<[u8]>> {
         let expected = self.expected_piece_len(local);
         if data.len() != expected {
-            st.in_flight.remove(&local);
             return Err(SourceError::PieceLength {
                 piece: self.first_piece + local,
                 expected,
@@ -260,38 +261,81 @@ impl SparseReader {
         if let Some(expected_hash) = self.piece_hashes.get((self.first_piece + local) as usize)
             && crate::sha1::sha1(&data) != *expected_hash
         {
-            st.in_flight.remove(&local);
-            st.bitmap.clear(local);
             return Err(SourceError::PieceCorrupt {
                 piece: self.first_piece + local,
             });
         }
-        let pinned = self.is_pinned_piece(local);
-        match st.cache.insert(local, data.clone(), pinned) {
-            InsertOutcome::Stored { evicted } => {
-                st.bitmap.set(local);
-                for e in evicted {
-                    st.bitmap.clear(e);
-                }
-            }
-            InsertOutcome::RejectedOversize | InsertOutcome::RejectedNoRoom => {
-                // Usable for this read, just not retained.
-                st.bitmap.clear(local);
-            }
-        }
-        st.in_flight.remove(&local);
         Ok(data)
     }
 
+    /// Verifies a piece outside the lock, then commits the outcome
+    /// under it. `generation` is the generation the piece was
+    /// requested under: if a seek moved on while verification ran,
+    /// the new generation owns `in_flight`/bitmap bookkeeping, so a
+    /// stale outcome must not remove its entries or clear its bits.
+    /// Verified bytes are still cached — they are valid regardless
+    /// of generation — and the bitmap updates that follow from the
+    /// cache contents stay truthful under the lock.
+    /// Returns the bytes regardless of whether the cache retained
+    /// them.
+    fn ingest(&self, local: u32, data: Arc<[u8]>, generation: u64) -> Result<Arc<[u8]>> {
+        match self.verify_piece(local, data) {
+            Ok(data) => {
+                let pinned = self.is_pinned_piece(local);
+                let mut st = self.lock();
+                match st.cache.insert(local, data.clone(), pinned) {
+                    InsertOutcome::Stored { evicted } => {
+                        st.bitmap.set(local);
+                        for e in evicted {
+                            st.bitmap.clear(e);
+                        }
+                    }
+                    InsertOutcome::RejectedOversize | InsertOutcome::RejectedNoRoom => {
+                        // Usable for this read, just not retained.
+                        // Only clear the bit if the cache truly does
+                        // not hold the piece: a concurrent ingest may
+                        // have stored a copy in the meantime.
+                        if !st.cache.contains(local) {
+                            st.bitmap.clear(local);
+                        }
+                    }
+                }
+                if st.generation == generation {
+                    st.in_flight.remove(&local);
+                }
+                Ok(data)
+            }
+            Err(err) => {
+                let mut st = self.lock();
+                if st.generation == generation {
+                    st.in_flight.remove(&local);
+                    if matches!(err, SourceError::PieceCorrupt { .. }) && !st.cache.contains(local)
+                    {
+                        st.bitmap.clear(local);
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Collects any in-flight pieces the engine now has verified.
-    /// Returns how many arrived.
+    /// Returns how many arrived. The engine call and the hash
+    /// verification run without the state lock (see
+    /// [`SparseReader::ingest`]); only the snapshot and each commit
+    /// take it, briefly.
     pub fn poll(&self) -> Result<usize> {
-        let mut st = self.lock();
-        let pending: Vec<u32> = st.in_flight.keys().copied().collect();
+        let (pending, generation) = {
+            let st = self.lock();
+            (
+                st.in_flight.keys().copied().collect::<Vec<u32>>(),
+                st.generation,
+            )
+        };
         let mut arrived = 0;
         for local in pending {
             if let Some(data) = self.engine.take_verified_piece(self.first_piece + local) {
-                self.ingest(&mut st, local, data)?;
+                self.ingest(local, data, generation)?;
                 arrived += 1;
             }
         }
@@ -519,8 +563,7 @@ impl SparseReader {
             // Engine may already hold it (evicted earlier, or arrived
             // without being in flight).
             if let Some(data) = self.engine.take_verified_piece(self.first_piece + local) {
-                let mut st = self.lock();
-                return self.ingest(&mut st, local, data);
+                return self.ingest(local, data, generation);
             }
             self.drive()?;
             let now = Instant::now();
@@ -614,6 +657,10 @@ mod tests {
         wrong_len_piece: Option<u32>,
         piece_hashes: Vec<[u8; 20]>,
         zero_piece: Option<u32>,
+        /// When set, `take_verified_piece` calls back into this
+        /// reader (stats) before returning: it only completes if
+        /// the caller is not holding the reader's state lock.
+        probe: Mutex<Option<std::sync::Weak<SparseReader>>>,
     }
 
     #[derive(Default)]
@@ -636,6 +683,7 @@ mod tests {
                 wrong_len_piece: None,
                 piece_hashes: vec![],
                 zero_piece: None,
+                probe: Mutex::new(None),
             })
         }
 
@@ -703,6 +751,18 @@ mod tests {
         }
 
         fn take_verified_piece(&self, piece: u32) -> Option<Arc<[u8]>> {
+            if let Some(reader) = self
+                .probe
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|w| w.upgrade())
+            {
+                // Re-entrant read of reader state from inside the
+                // engine call: deadlocks if poll/ensure_piece hold
+                // the state lock across take + hash verification.
+                let _ = reader.stats();
+            }
             if !self.inner.lock().unwrap().released.contains(&piece) {
                 return None;
             }
@@ -1071,6 +1131,46 @@ mod tests {
         // A genuine piece still verifies and reads.
         assert_eq!(reader.read_at(1_000, &mut buf).unwrap(), 10);
         assert_eq!(&buf[..], &data()[1_000..1_010]);
+    }
+
+    #[test]
+    fn poll_does_not_hold_state_lock_across_engine_take_and_verify() {
+        // Regression: poll held the state lock while taking pieces
+        // from the engine and hashing them (tens of ms per 8 MiB
+        // piece), stalling playhead/stats/cache-hit reads behind
+        // verification. The fake engine probes reader state
+        // re-entrantly from inside take_verified_piece; that only
+        // completes when the lock is free. Run poll on a thread
+        // with a timeout so a regression fails instead of hanging.
+        let mut engine = FakeEngine::new(data(), 1_000);
+        {
+            let engine = Arc::get_mut(&mut engine).unwrap();
+            engine.piece_hashes = (0..20)
+                .map(|piece| crate::sha1::sha1(&data()[piece * 1_000..(piece + 1) * 1_000]))
+                .collect();
+        }
+        let reader = Arc::new(SparseReader::new(engine.clone(), 0, 20_000, config()).unwrap());
+        // Populate in_flight first (nothing released yet), then arm
+        // the probe and release everything for the poll under test.
+        assert!(reader.drive().unwrap() > 0);
+        assert!(reader.stats().in_flight > 0);
+        *engine.probe.lock().unwrap() = Some(Arc::downgrade(&reader));
+        engine.release_all();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let poller = {
+            let reader = reader.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(reader.poll());
+            })
+        };
+        let arrived = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("poll deadlocked: state lock held across engine take/verify")
+            .unwrap();
+        poller.join().unwrap();
+        assert!(arrived > 0);
+        assert_eq!(reader.stats().in_flight, 0);
+        assert!(reader.stats().have_pieces > 0);
     }
 
     #[test]
