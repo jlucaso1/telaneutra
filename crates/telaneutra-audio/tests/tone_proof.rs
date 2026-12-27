@@ -82,7 +82,11 @@ fn synthetic_tone_pcm_hash_and_rms() {
 }
 
 /// FNV-1a over the tone proof output; see test above.
-const TONE_HASH: u64 = 0xdbe5_dc38_e9cd_7061;
+/// Regenerated for the polyphase weight table: against the exact
+/// per-frame kernel its measured delta is max 2.1e-6 / RMS 7.9e-7
+/// on a 19 kHz tone plus pseudo-noise (pinned in resample.rs),
+/// which flips this hash without changing frame count or RMS.
+const TONE_HASH: u64 = 0x1185_bedc_f937_95c9;
 
 #[test]
 fn identity_pipeline_is_bit_exact_and_mute_silences() {
