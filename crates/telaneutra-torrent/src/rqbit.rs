@@ -54,7 +54,8 @@ use telaneutra_source::TorrentMetadata as SourceMetadata;
 use telaneutra_source::{InfoHash, PieceRequest, SparseConfig, TorrentEngine, TorrentFile, Zone};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::runtime::Runtime;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
 
 use crate::error::{Result, TorrentError};
 use crate::input::TorrentInput;
@@ -400,6 +401,12 @@ struct EngineInner {
     ready: HashMap<u32, Arc<[u8]>>,
     ready_order: VecDeque<u32>,
     ready_bytes: u64,
+    /// Persistent per-piece read tasks. A wait that times out must
+    /// not drop its FileStream: dropping withdraws the 32 MiB
+    /// priority window, and the sparse reader retries every
+    /// 100 ms, so stream churn kept resetting the very queue the
+    /// head piece needed (peers connected, download ~0).
+    pending: HashMap<u32, JoinHandle<()>>,
 }
 
 pub struct RqbitEngine {
@@ -411,7 +418,8 @@ pub struct RqbitEngine {
     metadata: SourceMetadata,
     file_index: usize,
     ready_cap_bytes: u64,
-    inner: Mutex<EngineInner>,
+    inner: Arc<Mutex<EngineInner>>,
+    ready_notify: Arc<Notify>,
     /// Latest anchor set only: a watch channel, not a queue, so a
     /// burst of seeks cannot backlog stale anchor sets (and the
     /// streams they would position) behind the anchor task.
@@ -490,13 +498,15 @@ impl RqbitEngine {
             metadata,
             file_index,
             ready_cap_bytes,
-            inner: Mutex::new(EngineInner {
+            inner: Arc::new(Mutex::new(EngineInner {
                 generation: 0,
                 anchors: Vec::new(),
                 ready: HashMap::new(),
                 ready_order: VecDeque::new(),
                 ready_bytes: 0,
-            }),
+                pending: HashMap::new(),
+            })),
+            ready_notify: Arc::new(Notify::new()),
             anchor_tx,
         }
     }
@@ -540,17 +550,22 @@ impl RqbitEngine {
     /// until librqbit has the piece; the stream position also
     /// prioritises it. Only the overlap with the selected file is real
     /// data; the rest is padding (see module docs).
-    async fn read_piece(&self, piece: u32) -> Option<Arc<[u8]>> {
-        let file = self.file()?;
-        let size = self.metadata.piece_size(piece)?;
-        let piece_start = piece as u64 * self.metadata.piece_len as u64;
+    async fn read_piece(
+        managed: Arc<ManagedTorrent>,
+        metadata: SourceMetadata,
+        file_index: usize,
+        piece: u32,
+    ) -> Option<Arc<[u8]>> {
+        let file = metadata.files.get(file_index)?;
+        let size = metadata.piece_size(piece)?;
+        let piece_start = piece as u64 * metadata.piece_len as u64;
         let piece_end = piece_start + size as u64;
         let overlap_start = piece_start.max(file.offset);
         let overlap_end = piece_end.min(file.offset + file.len);
         if overlap_start >= overlap_end {
             return None;
         }
-        let mut stream = self.managed.clone().stream(self.file_index).await.ok()?;
+        let mut stream = managed.stream(file_index).await.ok()?;
         stream
             .seek(SeekFrom::Start(overlap_start - file.offset))
             .await
@@ -562,13 +577,13 @@ impl RqbitEngine {
         Some(Arc::from(buf.into_boxed_slice()))
     }
 
-    fn stash(&self, piece: u32, data: Arc<[u8]>) {
-        let mut inner = self.lock();
+    fn stash(inner: &Mutex<EngineInner>, cap: u64, piece: u32, data: Arc<[u8]>) {
+        let mut inner = inner.lock().unwrap_or_else(|err| err.into_inner());
         if inner.ready.insert(piece, data.clone()).is_none() {
             inner.ready_order.push_back(piece);
             inner.ready_bytes += data.len() as u64;
         }
-        while inner.ready_bytes > self.ready_cap_bytes {
+        while inner.ready_bytes > cap {
             let Some(oldest) = inner.ready_order.pop_front() else {
                 break;
             };
@@ -595,6 +610,12 @@ impl TorrentEngine for RqbitEngine {
         };
         let anchors = anchor_positions(requests, &self.metadata, file);
         let mut inner = self.lock();
+        if inner.generation != generation {
+            // Seek: stale pending reads withdraw their windows.
+            for (_, task) in inner.pending.drain() {
+                task.abort();
+            }
+        }
         inner.generation = generation;
         if anchors != inner.anchors {
             inner.anchors = anchors.clone();
@@ -606,10 +627,15 @@ impl TorrentEngine for RqbitEngine {
 
     fn cancel_generation(&self, generation: u64) {
         let mut inner = self.lock();
-        if inner.generation == generation && !inner.anchors.is_empty() {
-            inner.anchors.clear();
-            drop(inner);
-            self.anchor_tx.send_replace(Vec::new());
+        if inner.generation == generation {
+            for (_, task) in inner.pending.drain() {
+                task.abort();
+            }
+            if !inner.anchors.is_empty() {
+                inner.anchors.clear();
+                drop(inner);
+                self.anchor_tx.send_replace(Vec::new());
+            }
         }
     }
 
@@ -633,22 +659,67 @@ impl TorrentEngine for RqbitEngine {
         if self.ensure_stream_only().is_err() {
             return false;
         }
-        if self.lock().ready.contains_key(&piece) {
-            return true;
-        }
-        // The read itself is the wait: it completes exactly when the
-        // piece is verified, and its stream position prioritises it.
-        let read = self.read_piece(piece);
-        match self
-            .runtime
-            .block_on(async { tokio::time::timeout(timeout, read).await })
         {
-            Ok(Some(data)) => {
-                self.stash(piece, data);
-                true
+            let mut inner = self.lock();
+            if inner.ready.contains_key(&piece) {
+                return true;
             }
-            _ => false,
+            // Cap concurrent pending streams: each queues a 32 MiB
+            // window, so unbounded stale waits dilute peer slots.
+            // Sequential demux + audio need at most a few.
+            const MAX_PENDING: usize = 4;
+            if !inner.pending.contains_key(&piece) && inner.pending.len() < MAX_PENDING {
+                let managed = self.managed.clone();
+                let metadata = self.metadata.clone();
+                let file_index = self.file_index;
+                let inner_arc = self.inner.clone();
+                let notify = self.ready_notify.clone();
+                let cap = self.ready_cap_bytes;
+                let task = self.runtime.spawn(async move {
+                    let data = Self::read_piece(managed, metadata, file_index, piece).await;
+                    if let Some(data) = data {
+                        Self::stash(&inner_arc, cap, piece, data);
+                    }
+                    inner_arc
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .pending
+                        .remove(&piece);
+                    notify.notify_waiters();
+                });
+                inner.pending.insert(piece, task);
+            }
         }
+        // Wait without owning the stream: a timeout here leaves
+        // the pending read (and its priority window) alive for
+        // the next retry instead of churning it every 100 ms.
+        let notify = self.ready_notify.clone();
+        let inner = self.inner.clone();
+        self.runtime.block_on(async move {
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                if inner
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .ready
+                    .contains_key(&piece)
+                {
+                    return true;
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                // Register before re-checking via the loop head on
+                // wake; a notify between check and wait is held by
+                // Notify's permit only for notify_one, so bound the
+                // sleep as a backstop.
+                let _ =
+                    tokio::time::timeout(remaining.min(Duration::from_millis(50)), notified).await;
+            }
+        })
     }
 }
 

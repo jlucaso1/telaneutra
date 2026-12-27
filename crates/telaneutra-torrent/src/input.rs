@@ -54,7 +54,7 @@ impl TorrentInput {
     pub fn from_info_hash(info_hash: InfoHash, trackers: Vec<String>) -> Self {
         Self {
             info_hash,
-            trackers,
+            trackers: normalize_trackers(trackers),
             display_name: None,
             file_index_hint: None,
         }
@@ -77,6 +77,31 @@ impl TorrentInput {
         }
         uri
     }
+}
+
+/// Addon `sources` are not bare tracker URLs: Stremio shape is
+/// `tracker:<announce-url>` plus `dht:<info-hash>` entries.
+/// Passing them verbatim into the magnet's `tr=` made every
+/// tracker unparseable, leaving DHT-only discovery (a handful
+/// of peers, download near zero). Keep only real announce URLs.
+fn normalize_trackers(sources: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for source in sources {
+        let url = source
+            .trim()
+            .strip_prefix("tracker:")
+            .unwrap_or(source.trim());
+        if (url.starts_with("udp://")
+            || url.starts_with("http://")
+            || url.starts_with("https://")
+            || url.starts_with("ws://")
+            || url.starts_with("wss://"))
+            && !out.iter().any(|existing| existing == url)
+        {
+            out.push(url.to_owned());
+        }
+    }
+    out
 }
 
 /// BEP 53: `so=0,2,4-6` selects file indices. We keep only the first
@@ -153,6 +178,31 @@ mod tests {
         let input = TorrentInput::parse(&uri).unwrap();
         let again = TorrentInput::parse(&input.to_magnet_uri()).unwrap();
         assert_eq!(again, input);
+    }
+
+    #[test]
+    fn addon_sources_normalize_to_tracker_urls() {
+        let hash = InfoHash::parse(HASH_HEX).unwrap();
+        let input = TorrentInput::from_info_hash(
+            hash,
+            vec![
+                format!("dht:{HASH_HEX}"),
+                "tracker:udp://tracker.example:1337/announce".into(),
+                "tracker:https://tracker2.example/announce".into(),
+                "udp://tracker.example:1337/announce".into(),
+                "not-a-tracker".into(),
+            ],
+        );
+        assert_eq!(
+            input.trackers,
+            vec![
+                "udp://tracker.example:1337/announce".to_string(),
+                "https://tracker2.example/announce".to_string(),
+            ]
+        );
+        let uri = input.to_magnet_uri();
+        assert!(uri.contains("tr=udp%3A%2F%2Ftracker.example"), "{uri}");
+        assert!(!uri.contains("tracker%3Audp"), "{uri}");
     }
 
     #[test]
