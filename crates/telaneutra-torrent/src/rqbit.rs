@@ -376,9 +376,17 @@ fn anchor_positions(
             .min_by_key(|r| (r.deadline_ms, r.piece))
             .map(|r| r.piece)
     };
-    let primary = earliest(Zone::Critical)
-        .or_else(|| earliest(Zone::Head))
-        .or_else(|| earliest(Zone::Lookahead));
+    // At cold start demux blocks on the head piece, so it owns
+    // the primary window, not the critical piece behind it. A
+    // head piece missing mid-playback (evicted) must not steal
+    // the window from the playhead, hence the adjacency bound.
+    let head = earliest(Zone::Head);
+    let critical = earliest(Zone::Critical);
+    let primary = match (head, critical) {
+        (Some(head), Some(critical)) if critical <= head + 4 => Some(head),
+        (_, Some(critical)) => Some(critical),
+        (head, None) => head.or_else(|| earliest(Zone::Lookahead)),
+    };
     let mut anchors = Vec::new();
     if let Some(piece) = primary {
         anchors.push(pos_of(piece));
@@ -407,6 +415,7 @@ struct EngineInner {
     /// 100 ms, so stream churn kept resetting the very queue the
     /// head piece needed (peers connected, download ~0).
     pending: HashMap<u32, JoinHandle<()>>,
+    pending_order: VecDeque<u32>,
 }
 
 pub struct RqbitEngine {
@@ -505,6 +514,7 @@ impl RqbitEngine {
                 ready_order: VecDeque::new(),
                 ready_bytes: 0,
                 pending: HashMap::new(),
+                pending_order: VecDeque::new(),
             })),
             ready_notify: Arc::new(Notify::new()),
             anchor_tx,
@@ -594,6 +604,21 @@ impl RqbitEngine {
     }
 }
 
+impl Drop for RqbitEngine {
+    fn drop(&mut self) {
+        // Pending reads hold the managed torrent; without this a
+        // dropped engine keeps downloading behind the next stream.
+        let mut inner = self.lock();
+        for (_, task) in inner.pending.drain() {
+            task.abort();
+        }
+        inner.pending_order.clear();
+        inner.anchors.clear();
+        drop(inner);
+        self.anchor_tx.send_replace(Vec::new());
+    }
+}
+
 impl TorrentEngine for RqbitEngine {
     fn metadata(&self) -> SourceMetadata {
         self.metadata.clone()
@@ -615,6 +640,7 @@ impl TorrentEngine for RqbitEngine {
             for (_, task) in inner.pending.drain() {
                 task.abort();
             }
+            inner.pending_order.clear();
         }
         inner.generation = generation;
         if anchors != inner.anchors {
@@ -631,6 +657,7 @@ impl TorrentEngine for RqbitEngine {
             for (_, task) in inner.pending.drain() {
                 task.abort();
             }
+            inner.pending_order.clear();
             if !inner.anchors.is_empty() {
                 inner.anchors.clear();
                 drop(inner);
@@ -668,7 +695,17 @@ impl TorrentEngine for RqbitEngine {
             // window, so unbounded stale waits dilute peer slots.
             // Sequential demux + audio need at most a few.
             const MAX_PENDING: usize = 4;
-            if !inner.pending.contains_key(&piece) && inner.pending.len() < MAX_PENDING {
+            if !inner.pending.contains_key(&piece) {
+                // Evict the oldest stale wait rather than refusing
+                // the piece the reader is blocked on now.
+                while inner.pending.len() >= MAX_PENDING {
+                    let Some(oldest) = inner.pending_order.pop_front() else {
+                        break;
+                    };
+                    if let Some(task) = inner.pending.remove(&oldest) {
+                        task.abort();
+                    }
+                }
                 let managed = self.managed.clone();
                 let metadata = self.metadata.clone();
                 let file_index = self.file_index;
@@ -680,13 +717,12 @@ impl TorrentEngine for RqbitEngine {
                     if let Some(data) = data {
                         Self::stash(&inner_arc, cap, piece, data);
                     }
-                    inner_arc
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .pending
-                        .remove(&piece);
+                    let mut inner = inner_arc.lock().unwrap_or_else(|err| err.into_inner());
+                    inner.pending.remove(&piece);
+                    inner.pending_order.retain(|p| *p != piece);
                     notify.notify_waiters();
                 });
+                inner.pending_order.push_back(piece);
                 inner.pending.insert(piece, task);
             }
         }
@@ -763,10 +799,10 @@ mod tests {
             request(22, Zone::Critical),
             request(60, Zone::Background),
         ];
-        // Two anchors only: earliest critical, then tail. Head gets
-        // none while critical is missing (a wait read streams it if
-        // actually read); lookahead is inside the primary stream's
-        // 32 MiB window; background never anchors.
+        // Two anchors only: earliest critical, then tail. The head
+        // here is far behind the playhead (evicted), so it must
+        // not steal the primary window; lookahead is inside the
+        // primary stream's 32 MiB window; background never anchors.
         assert_eq!(
             anchor_positions(&requests, &metadata, &file),
             vec![20 * 1024 * 1024 - 512 * 1024, 40 * 1024 * 1024 - 512 * 1024,]
@@ -776,8 +812,14 @@ mod tests {
     #[test]
     fn anchors_cold_start_head_plus_tail_then_tail_drops() {
         let (metadata, file) = metadata();
-        // Cold start: head missing, no critical yet in the set.
-        let cold = vec![request(0, Zone::Head), request(40, Zone::Tail)];
+        // Cold start: head missing with critical right behind it;
+        // demux blocks on head, so head owns the primary window.
+        let cold = vec![
+            request(0, Zone::Head),
+            request(1, Zone::Head),
+            request(2, Zone::Critical),
+            request(40, Zone::Tail),
+        ];
         assert_eq!(
             anchor_positions(&cold, &metadata, &file),
             vec![0, 40 * 1024 * 1024 - 512 * 1024]
