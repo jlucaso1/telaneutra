@@ -441,11 +441,17 @@ pub fn parse_ebml_header(bytes: &[u8]) -> std::result::Result<EbmlElementHeader,
         .first()
         .ok_or(DemuxError::UnexpectedEof { offset: 0 })?;
     if first == 0 {
-        return Err(DemuxError::InvalidElementId { offset: 0 });
+        return Err(DemuxError::InvalidElementId {
+            offset: 0,
+            byte: first,
+        });
     }
     let id_width = first.leading_zeros() as usize + 1;
     if id_width > 4 {
-        return Err(DemuxError::InvalidElementId { offset: 0 });
+        return Err(DemuxError::InvalidElementId {
+            offset: 0,
+            byte: first,
+        });
     }
     if bytes.len() < id_width + 1 {
         return Err(DemuxError::UnexpectedEof { offset: 0 });
@@ -499,6 +505,9 @@ pub enum DemuxError {
     InvalidElementId {
         /// Element offset.
         offset: u64,
+        /// First byte at that offset (0 = hole/zero padding,
+        /// small values = payload byte, i.e. misaligned parse).
+        byte: u8,
     },
     /// Element size vint is malformed.
     InvalidElementSize {
@@ -561,7 +570,9 @@ impl fmt::Display for DemuxError {
         match self {
             Self::Reader(e) => write!(f, "{e}"),
             Self::UnexpectedEof { offset } => write!(f, "unexpected EOF at {offset}"),
-            Self::InvalidElementId { offset } => write!(f, "invalid element ID at {offset}"),
+            Self::InvalidElementId { offset, byte } => {
+                write!(f, "invalid element ID {byte:#04x} at {offset}")
+            }
             Self::InvalidElementSize { offset } => {
                 write!(f, "invalid element size at {offset}")
             }
@@ -656,7 +667,9 @@ impl<R: RangeReader> Parser<'_, R> {
         self.reader.read_exact_at(offset, &mut buf[..to_read])?;
         let header = parse_ebml_header(&buf[..to_read]).map_err(|e| match e {
             DemuxError::UnexpectedEof { .. } => DemuxError::UnexpectedEof { offset },
-            DemuxError::InvalidElementId { .. } => DemuxError::InvalidElementId { offset },
+            DemuxError::InvalidElementId { byte, .. } => {
+                DemuxError::InvalidElementId { offset, byte }
+            }
             DemuxError::InvalidElementSize { .. } => DemuxError::InvalidElementSize { offset },
             other => other,
         })?;
