@@ -98,6 +98,9 @@ pub enum DecodeError {
     HwDecodeUnsupported {
         /// The hwaccel that was required.
         accel: crate::HwAccel,
+        /// Why it cannot be wired (undeclared, no integrated
+        /// device under the device policy, ABI discovery, ...).
+        message: String,
     },
     /// Hardware decode was required and opened, but decoding fell
     /// back to a software frame (hw format not offered for this
@@ -216,10 +219,10 @@ impl fmt::Display for DecodeError {
                 "opening {} decoder failed ({code}): {message}",
                 codec.name()
             ),
-            Self::HwDecodeUnsupported { accel } => write!(
+            Self::HwDecodeUnsupported { accel, message } => write!(
                 f,
-                "hardware decode via {accel:?} is not available for this \
-                 decoder/build; use HwPreference::Prefer for software fallback"
+                "hardware decode via {accel:?} is not available: {message}; \
+                 use HwPreference::Prefer for software fallback"
             ),
             Self::HwDecodeFailed { accel, message } => {
                 write!(f, "hardware decode via {accel:?} failed: {message}")

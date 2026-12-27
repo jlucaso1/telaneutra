@@ -232,8 +232,18 @@ pub enum ReceiveStep {
 
 /// A video decoder instance for one stream.
 pub trait VideoDecoder {
-    /// Which path this decoder is actually on.
+    /// Which path this decoder is actually on. Live, not cached
+    /// at open: a decoder that falls back mid-stream must say so
+    /// here, or metrics/HUD keep claiming hardware.
     fn backend(&self) -> DecodeBackend;
+
+    /// Human label for the hardware device actually in use
+    /// (`iGPU renderD128, download nv12`), when hardware is
+    /// active. For HUD/metrics; `None` in software or when the
+    /// decoder cannot name its device.
+    fn hw_device_label(&self) -> Option<String> {
+        None
+    }
 
     /// Send one packet, or `None` to start draining at end of stream.
     /// On [`SendStep::NeedReceiveFirst`] the packet was not consumed.
@@ -314,26 +324,43 @@ impl DecoderFactory for FfmpegDecoderFactory {
             codec: request.codec,
             extradata: request.codec_private.clone(),
             hw,
+            // Integrated-class GPU only: decode must not wake a
+            // discrete GPU. No integrated device is a typed
+            // fallback to software, recorded as such.
+            hw_device: telaneutra_decode::HwDevicePolicy::PreferIntegrated,
         };
         let inner = self.ffmpeg.open(config).map_err(map_decode_error)?;
-        // telaneutra-decode declares its own fallback; surface it as this
-        // seam's backend so the player records it as a metric.
-        let backend = DecodeBackend::Software {
-            fallback_from: inner.hw_fallback(),
-        };
-        Ok(FfmpegVideoDecoder { inner, backend })
+        Ok(FfmpegVideoDecoder { inner })
     }
 }
 
 /// A [`VideoDecoder`] backed by one FFmpeg decoder context.
 pub struct FfmpegVideoDecoder {
     inner: Decoder,
-    backend: DecodeBackend,
 }
 
 impl VideoDecoder for FfmpegVideoDecoder {
     fn backend(&self) -> DecodeBackend {
-        self.backend
+        // Live from telaneutra-decode's accounting: hardware only
+        // while a hw session is active and has not fallen back.
+        match self.inner.hw_active() {
+            Some(accel) => DecodeBackend::Hardware(accel),
+            None => DecodeBackend::Software {
+                fallback_from: self.inner.hw_fallback(),
+            },
+        }
+    }
+
+    fn hw_device_label(&self) -> Option<String> {
+        let stats = self.inner.hw_stats();
+        if !stats.active {
+            return None;
+        }
+        let device = stats.device?;
+        Some(match stats.download_format {
+            Some(format) => format!("{}, download {format}", device.label),
+            None => device.label,
+        })
     }
 
     fn send(&mut self, packet: Option<&EncodedPacket>) -> Result<SendStep, DecodeFailure> {
@@ -378,8 +405,15 @@ impl VideoDecoder for FfmpegVideoDecoder {
 
 fn map_decode_error(err: DecodeError) -> DecodeFailure {
     match &err {
-        DecodeError::HwDecodeUnsupported { accel } | DecodeError::HwDeviceFailed { accel, .. } => {
-            DecodeFailure::HardwareUnavailable {
+        DecodeError::HwDecodeUnsupported { accel, .. }
+        | DecodeError::HwDeviceFailed { accel, .. } => DecodeFailure::HardwareUnavailable {
+            accel: *accel,
+            message: err.to_string(),
+        },
+        // Mid-stream hw failures: the player may reopen in
+        // software under Prefer instead of ending playback.
+        DecodeError::HwDecodeFailed { accel, .. } | DecodeError::HwDownloadFailed { accel, .. } => {
+            DecodeFailure::HardwareFailed {
                 accel: *accel,
                 message: err.to_string(),
             }

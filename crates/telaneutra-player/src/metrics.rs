@@ -159,6 +159,11 @@ pub struct Metrics {
     pub generation: Generation,
     /// Actual decode backend, when a stream is open.
     pub backend: Option<DecodeBackend>,
+    /// Hardware device in use (`iGPU renderD128, download
+    /// nv12`), when hardware decode is active. Names the actual
+    /// device so a discrete GPU doing decode is visible, not
+    /// assumed away.
+    pub hw_device: Option<String>,
     /// Times hardware decode fell back to software (open + mid-stream).
     pub hw_fallbacks: u64,
     /// Mid-stream hardware failures recovered by reopening in
@@ -232,6 +237,7 @@ impl Default for Metrics {
         Self {
             generation: Generation::ZERO,
             backend: None,
+            hw_device: None,
             hw_fallbacks: 0,
             hw_recoveries: 0,
             ttff: None,

@@ -8,6 +8,9 @@ use std::sync::Arc;
 
 use telaneutra_video::{Codec, Dimensions, FrameLayout, PixelFormat};
 
+use crate::device::{
+    DeviceClass, HwDeviceInfo, HwDevicePolicy, scan_drm_devices, select_integrated,
+};
 use crate::error::DecodeError;
 use crate::probe::{self, HwAccel, LicenseVerdict, ProbeReport};
 use crate::sys::{self, DownloadAction, HwOpenError, HwSession, Loaded, PacketData, RawFrame};
@@ -101,11 +104,23 @@ impl Ffmpeg {
     }
 
     /// Runtime half of the hwaccel probe: try creating a device
-    /// context for `accel` and release it. A decoder declaring VAAPI
-    /// says nothing about whether a GPU/driver is usable in this
-    /// session; this does.
-    pub fn probe_hw_device(&self, accel: HwAccel) -> Result<(), DecodeError> {
-        self.loaded.probe_hw_device(accel)
+    /// context for `accel` under `policy` and release it. A decoder
+    /// declaring VAAPI says nothing about whether a GPU/driver is
+    /// usable in this session; this does. Under the default
+    /// [`HwDevicePolicy::PreferIntegrated`] only an integrated-class
+    /// device is opened, so probing cannot wake a discrete GPU.
+    pub fn probe_hw_device(
+        &self,
+        accel: HwAccel,
+        policy: &HwDevicePolicy,
+    ) -> Result<HwDeviceInfo, DecodeError> {
+        let (device_name, info) =
+            resolve_device(policy, accel).map_err(|fallback| DecodeError::HwDecodeUnsupported {
+                accel,
+                message: fallback.to_string(),
+            })?;
+        self.loaded.probe_hw_device(accel, device_name.as_deref())?;
+        Ok(info)
     }
 
     /// Open a decoder. See [`DecoderConfig`].
@@ -168,6 +183,86 @@ pub enum HwFallback {
     /// The hw format was offered, hwaccel initialisation failed, and
     /// FFmpeg retried `get_format` without it.
     HwInitFailed,
+    /// No integrated-class device exists to select under
+    /// [`HwDevicePolicy::PreferIntegrated`]. The default device is
+    /// not tried: it might be a discrete GPU.
+    NoIntegratedDevice,
+}
+
+impl std::fmt::Display for HwFallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotDeclared => f.write_str("decoder does not declare this hwaccel"),
+            Self::Unsupported(detail) => write!(f, "hwaccel unsupported here: {detail}"),
+            Self::DeviceFailed { code, message } => {
+                write!(f, "hw device creation failed ({code}): {message}")
+            }
+            Self::OpenFailed { code, message } => {
+                write!(
+                    f,
+                    "opening decoder with hw device failed ({code}): {message}"
+                )
+            }
+            Self::FormatNotOffered => f.write_str("hw surface format not offered for this stream"),
+            Self::HwInitFailed => f.write_str("hwaccel initialisation failed"),
+            Self::NoIntegratedDevice => {
+                f.write_str("no integrated GPU found; discrete GPU left asleep")
+            }
+        }
+    }
+}
+
+/// Resolve a device policy to the FFmpeg device string to open
+/// (`None` = FFmpeg default) plus its typed description. Pure
+/// apart from the sysfs scan under `PreferIntegrated`, which
+/// opens no device node (see [`crate::device`]).
+fn resolve_device(
+    policy: &HwDevicePolicy,
+    accel: HwAccel,
+) -> Result<(Option<String>, HwDeviceInfo), HwFallback> {
+    match policy {
+        HwDevicePolicy::DefaultDevice => Ok((
+            None,
+            HwDeviceInfo {
+                class: DeviceClass::Unknown,
+                label: "default device".to_owned(),
+            },
+        )),
+        HwDevicePolicy::Explicit(name) => Ok((
+            Some(name.clone()),
+            HwDeviceInfo {
+                class: DeviceClass::Unknown,
+                label: name.clone(),
+            },
+        )),
+        HwDevicePolicy::PreferIntegrated => match accel {
+            HwAccel::Vaapi => {
+                let devices = scan_drm_devices();
+                let chosen = select_integrated(&devices).ok_or(HwFallback::NoIntegratedDevice)?;
+                Ok((
+                    Some(chosen.render_node.display().to_string()),
+                    HwDeviceInfo {
+                        class: chosen.class(),
+                        label: chosen.label(),
+                    },
+                ))
+            }
+            // FFmpeg resolves a Vulkan device string by
+            // enumerating every physical device, loading every
+            // ICD including a sleeping discrete GPU's. Refuse
+            // typed; an explicit index from a presenter that
+            // already enumerated is the supported route.
+            HwAccel::Vulkan => Err(HwFallback::Unsupported(
+                "Vulkan device selection enumerates all physical devices; \
+                 pass HwDevicePolicy::Explicit(index) from presenter enumeration"
+                    .to_owned(),
+            )),
+            other => Err(HwFallback::Unsupported(format!(
+                "no integrated-device selection for {other:?}; \
+                 use HwDevicePolicy::Explicit or DefaultDevice"
+            ))),
+        },
+    }
 }
 
 /// Hardware-decode accounting for one decoder. Counters are exact,
@@ -189,6 +284,13 @@ pub struct HwStats {
     pub download_failures: u64,
     /// `get_format` invocations observed.
     pub get_format_calls: u64,
+    /// Device the hw session opened (class + label), when one did.
+    /// This is what the HUD names: `iGPU renderD128`, never a
+    /// guess.
+    pub device: Option<HwDeviceInfo>,
+    /// CPU format surfaces download to (`nv12`/`p010le`), once a
+    /// hw frame has been delivered.
+    pub download_format: Option<&'static str>,
 }
 
 /// Decoder opening parameters.
@@ -203,6 +305,11 @@ pub struct DecoderConfig {
     pub extradata: Option<Vec<u8>>,
     /// Hardware acceleration preference.
     pub hw: HwPreference,
+    /// Which hardware device may be opened. Defaults to
+    /// [`HwDevicePolicy::PreferIntegrated`]: an integrated-class
+    /// GPU is selected explicitly and a discrete GPU is never
+    /// opened (or woken) for decode.
+    pub hw_device: HwDevicePolicy,
 }
 
 impl DecoderConfig {
@@ -212,6 +319,7 @@ impl DecoderConfig {
             codec,
             extradata: None,
             hw: HwPreference::Software,
+            hw_device: HwDevicePolicy::default(),
         }
     }
 }
@@ -311,6 +419,11 @@ pub struct Decoder {
     codec: Codec,
     require_hw: bool,
     hw_session: Option<HwSession>,
+    /// Download format that worked for this stream, preset on
+    /// later transfers so each surface downloads exactly once
+    /// (a native-format mismatch would otherwise pay a second
+    /// full-surface transfer on every frame).
+    download_preset: Option<&'static str>,
     stats: HwStats,
     /// PTS of packets sent but not yet presented, for validating the
     /// frame PTS read from the struct prefix. Bounded: entries older
@@ -344,8 +457,9 @@ impl Decoder {
                 require_hw = matches!(config.hw, HwPreference::Require(_));
                 stats.accel = Some(accel);
                 match Self::open_hw(&loaded, decoder, &config, accel) {
-                    Ok((ctx, session)) => {
+                    Ok((ctx, session, device)) => {
                         stats.active = true;
+                        stats.device = Some(device);
                         hw_session = Some(session);
                         Some(ctx)
                     }
@@ -366,7 +480,10 @@ impl Decoder {
                                         message,
                                     }
                                 }
-                                _ => DecodeError::HwDecodeUnsupported { accel },
+                                other => DecodeError::HwDecodeUnsupported {
+                                    accel,
+                                    message: other.to_string(),
+                                },
                             });
                         }
                         stats.fallback = Some(fallback);
@@ -407,6 +524,7 @@ impl Decoder {
             codec: config.codec,
             require_hw,
             hw_session,
+            download_preset: None,
             stats,
             pending_pts: BTreeSet::new(),
             draining: false,
@@ -420,7 +538,7 @@ impl Decoder {
         decoder: *const std::ffi::c_void,
         config: &DecoderConfig,
         accel: HwAccel,
-    ) -> Result<(*mut std::ffi::c_void, HwSession), HwFallback> {
+    ) -> Result<(*mut std::ffi::c_void, HwSession, HwDeviceInfo), HwFallback> {
         let surface = loaded
             .report
             .decoder(config.codec)
@@ -431,13 +549,24 @@ impl Decoder {
             })
             .map(|c| c.surface_format.clone())
             .ok_or(HwFallback::NotDeclared)?;
-        loaded
-            .open_context_hw(decoder, config.extradata.as_deref(), accel, &surface)
+        // Device policy resolves before any device is created:
+        // under PreferIntegrated only the selected integrated
+        // render node is ever opened.
+        let (device_name, device_info) = resolve_device(&config.hw_device, accel)?;
+        let (ctx, session) = loaded
+            .open_context_hw(
+                decoder,
+                config.extradata.as_deref(),
+                accel,
+                &surface,
+                device_name.as_deref(),
+            )
             .map_err(|e| match e {
                 HwOpenError::Unsupported(detail) => HwFallback::Unsupported(detail),
                 HwOpenError::Device { code, message } => HwFallback::DeviceFailed { code, message },
                 HwOpenError::Open { code, message } => HwFallback::OpenFailed { code, message },
-            })
+            })?;
+        Ok((ctx, session, device_info))
     }
 
     /// Codec this decoder decodes.
@@ -646,28 +775,61 @@ impl Decoder {
             })
             .unwrap_or(false);
 
-        // Native download first (NV12/P010 as the surface dictates).
-        let native = self.loaded.transfer_to_software(self.sw_frame, self.frame);
-        let result = match native {
-            Ok(()) => {
-                // SAFETY: sw_frame holds the downloaded picture.
-                let sw = unsafe { sys::read_frame(self.sw_frame) };
-                let name = self.loaded.pix_fmt_name(sw.format);
-                match sys::download_action(&name, ten_bit) {
-                    DownloadAction::Accept => self.map_frame(&sw, Some(accel), spare),
-                    DownloadAction::RetryPreset(preset) => {
-                        self.download_preset(raw, accel, preset, spare)
+        // Learned format: preset it so this surface downloads
+        // exactly once, in the format already proven for the
+        // stream. First frame (or a format change) takes the
+        // native path and learns.
+        let result = if let Some(preset) = self.download_preset {
+            self.download_preset(raw, accel, preset, spare)
+        } else {
+            // Native download first (NV12/P010 as the surface
+            // dictates).
+            match self.loaded.transfer_to_software(self.sw_frame, self.frame) {
+                Ok(()) => {
+                    // SAFETY: sw_frame holds the downloaded picture.
+                    let sw = unsafe { sys::read_frame(self.sw_frame) };
+                    let name = self.loaded.pix_fmt_name(sw.format);
+                    match sys::download_action(&name, ten_bit) {
+                        DownloadAction::Accept => {
+                            // Learn only the direct formats; a
+                            // planar native download stays native
+                            // (it already costs one transfer).
+                            self.download_preset = match name.as_str() {
+                                "nv12" => Some("nv12"),
+                                "p010le" => Some("p010le"),
+                                _ => None,
+                            };
+                            self.map_frame(&sw, Some(accel), spare)
+                        }
+                        DownloadAction::RetryPreset(preset) => {
+                            let frame = self.download_preset(raw, accel, preset, spare);
+                            if frame.is_ok() {
+                                self.download_preset = Some(preset);
+                            }
+                            frame
+                        }
                     }
                 }
-            }
-            Err(_) => {
-                let preset = if ten_bit { "p010le" } else { "nv12" };
-                self.download_preset(raw, accel, preset, spare)
+                Err(_) => {
+                    let preset = if ten_bit { "p010le" } else { "nv12" };
+                    let frame = self.download_preset(raw, accel, preset, spare);
+                    if frame.is_ok() {
+                        self.download_preset = Some(preset);
+                    }
+                    frame
+                }
             }
         };
         self.loaded.unref_frame(self.sw_frame);
-        if result.is_err() {
-            self.stats.download_failures += 1;
+        match &result {
+            Ok(frame) => {
+                self.stats.download_format = Some(match frame.format() {
+                    PixelFormat::Nv12 => "nv12",
+                    PixelFormat::P010 => "p010le",
+                    PixelFormat::I420 => "yuv420p",
+                });
+            }
+            Err(_) => self.stats.download_failures += 1,
         }
         result
     }
@@ -846,6 +1008,32 @@ fn layout_or_none(format: PixelFormat, dims: Dimensions) -> Option<FrameLayout> 
     FrameLayout::compute(format, dims, 64).ok()
 }
 
+/// Copy one plane into its layout slot. When the source stride
+/// equals the layout stride (the common VAAPI download at
+/// 64-aligned widths) the whole plane is one memcpy; otherwise
+/// rows copy individually, stripping source padding.
+fn copy_plane(
+    raw: &RawFrame,
+    plane: usize,
+    pl: telaneutra_video::format::PlaneLayout,
+    row_bytes: usize,
+    out: &mut [u8],
+) -> Option<()> {
+    let src_stride = usize::try_from(raw.linesize[plane]).ok()?;
+    if src_stride == pl.stride && !raw.data[plane].is_null() && src_stride >= row_bytes {
+        // SAFETY: same contract as plane_rows: decoder-owned
+        // plane, stride/rows validated against frame geometry.
+        let bytes = unsafe { std::slice::from_raw_parts(raw.data[plane], pl.len) };
+        out[pl.offset..pl.offset + pl.len].copy_from_slice(bytes);
+        return Some(());
+    }
+    for (y, row) in plane_rows(raw, plane, row_bytes, pl.height)?.enumerate() {
+        let start = pl.offset + y * pl.stride;
+        out[start..start + row_bytes].copy_from_slice(row);
+    }
+    Some(())
+}
+
 fn copy_semiplanar(
     dims: Dimensions,
     raw: &RawFrame,
@@ -861,11 +1049,7 @@ fn copy_semiplanar(
     prepare(out, layout);
     for plane in 0..2 {
         let pl = layout.plane(plane)?;
-        let row_bytes = pl.width as usize * bytes_per_sample;
-        for (y, row) in plane_rows(raw, plane, row_bytes, pl.height)?.enumerate() {
-            let start = pl.offset + y * pl.stride;
-            out[start..start + row_bytes].copy_from_slice(row);
-        }
+        copy_plane(raw, plane, pl, pl.width as usize * bytes_per_sample, out)?;
     }
     Some(())
 }
@@ -875,10 +1059,7 @@ fn copy_i420(dims: Dimensions, raw: &RawFrame, out: &mut Vec<u8>) -> Option<()> 
     prepare(out, layout);
     for plane in 0..3 {
         let pl = layout.plane(plane)?;
-        for (y, row) in plane_rows(raw, plane, pl.width as usize, pl.height)?.enumerate() {
-            let start = pl.offset + y * pl.stride;
-            out[start..start + pl.width as usize].copy_from_slice(row);
-        }
+        copy_plane(raw, plane, pl, pl.width as usize, out)?;
     }
     Some(())
 }

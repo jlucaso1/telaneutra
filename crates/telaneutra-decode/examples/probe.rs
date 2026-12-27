@@ -41,8 +41,12 @@ fn main() {
                 telaneutra_decode::HwAccel::Vaapi,
                 telaneutra_decode::HwAccel::Vulkan,
             ] {
-                match ffmpeg.probe_hw_device(accel) {
-                    Ok(()) => println!("hw device {accel:?}: created"),
+                // Default policy: integrated-class device only,
+                // so probing never wakes a discrete GPU.
+                match ffmpeg
+                    .probe_hw_device(accel, &telaneutra_decode::HwDevicePolicy::PreferIntegrated)
+                {
+                    Ok(info) => println!("hw device {accel:?}: created on {}", info.label),
                     Err(e) => println!("hw device {accel:?}: {e}"),
                 }
                 for hw in [

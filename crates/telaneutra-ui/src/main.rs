@@ -1483,11 +1483,7 @@ fn draw_playback(
                 .ttff
                 .map(|t| format!("{}ms", t.as_nanos() / 1_000_000))
                 .unwrap_or_else(|| "-".to_owned());
-            let backend = snap
-                .metrics
-                .backend
-                .map(|b| format!("{b:?}"))
-                .unwrap_or_else(|| "-".to_owned());
+            let backend = telaneutra_ui::playback::backend_label(&snap.metrics);
             let metrics = fill(
                 app.locale().strings().hud_metrics,
                 &[

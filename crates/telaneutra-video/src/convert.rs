@@ -67,9 +67,15 @@ fn to_u8(v: f32) -> u8 {
 }
 
 /// Convert a clear frame lease (any lifecycle state) to RGBA8.
-/// Protected frames are refused: they have no CPU pixels to convert.
+/// Protected and GPU-surface frames are refused typed: they have
+/// no CPU pixels to convert (GPU frames belong on the zero-copy
+/// import path, see [`crate::gpu`]).
 pub fn frame_to_rgba<S>(frame: &FrameLease<S>) -> Result<RgbaImage, ConvertError> {
-    let data = frame.cpu_data().ok_or(ConvertError::ProtectedFrame)?;
+    let data = frame.cpu_data().ok_or(if frame.is_gpu() {
+        ConvertError::GpuSurfaceFrame
+    } else {
+        ConvertError::ProtectedFrame
+    })?;
     planes_to_rgba(frame.layout(), data, frame.color().cicp)
 }
 
@@ -291,6 +297,9 @@ fn write_pairs10(coeff: &Coeff, y_row: &[u8], uv_row: &[u8], out_row: &mut [u8])
 pub enum ConvertError {
     /// Protected frames cannot be converted on CPU.
     ProtectedFrame,
+    /// GPU-surface frames cannot be converted on CPU; present
+    /// them through the import path or download explicitly.
+    GpuSurfaceFrame,
     /// The matrix has no reference implementation here.
     UnsupportedMatrix(crate::color::MatrixCoefficients),
     /// The plane buffer is smaller than the layout requires.
@@ -306,6 +315,7 @@ impl fmt::Display for ConvertError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ProtectedFrame => write!(f, "protected frame has no CPU pixels"),
+            Self::GpuSurfaceFrame => write!(f, "GPU surface frame has no CPU pixels"),
             Self::UnsupportedMatrix(m) => write!(f, "unsupported matrix {m:?}"),
             Self::ShortBuffer { needed, got } => {
                 write!(f, "plane buffer too short: need {needed}, got {got}")

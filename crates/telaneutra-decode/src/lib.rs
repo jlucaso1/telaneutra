@@ -32,8 +32,13 @@
 //!   Video (any accel the decoder declares with a device-context
 //!   config) decode on the GPU: device context installed,
 //!   `get_format` choosing the surface format, each surface
-//!   downloaded explicitly to NV12/P010 (telaneutra-video has no GPU lease
-//!   type). The `AVCodecContext` hw slots are discovered at runtime
+//!   downloaded explicitly to NV12/P010 (the telaneutra-video GPU
+//!   lease contract exists, but the risco presenter cannot import
+//!   surfaces yet; see `docs/hwdec.md`). Device selection defaults
+//!   to [`HwDevicePolicy::PreferIntegrated`]: an integrated-class
+//!   VAAPI render node is selected from sysfs and only it is
+//!   opened, so a discrete GPU is never woken for decode. The
+//!   `AVCodecContext` hw slots are discovered at runtime
 //!   and fail closed (see `sys` docs), so no header offsets are
 //!   hard-coded. [`HwPreference::Prefer`] falls back to software
 //!   with the reason and per-frame counters in
@@ -66,6 +71,7 @@
 #![warn(missing_docs)]
 
 mod decoder;
+mod device;
 mod error;
 mod probe;
 mod provision;
@@ -74,6 +80,10 @@ mod sys;
 pub use decoder::{
     DecodedFrame, Decoder, DecoderConfig, Ffmpeg, HwFallback, HwPreference, HwStats, Packet,
     ReceiveOutcome, SendOutcome, probe_from, probe_system,
+};
+pub use device::{
+    DeviceClass, DrmDevice, HwDeviceInfo, HwDevicePolicy, VulkanDeviceType, VulkanPhysicalDevice,
+    scan_drm_devices, scan_drm_devices_in, select_integrated, select_vulkan_integrated,
 };
 pub use error::{DecodeError, LicenseRejection};
 pub use probe::{

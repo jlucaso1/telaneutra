@@ -16,8 +16,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use telaneutra_decode::{
-    DecodeError, DecoderConfig, Ffmpeg, HwAccel, HwFallback, HwPreference, LicenseRejection,
-    Packet, ReceiveOutcome,
+    DecodeError, DecoderConfig, Ffmpeg, HwAccel, HwDevicePolicy, HwFallback, HwPreference,
+    LicenseRejection, Packet, ReceiveOutcome,
 };
 use telaneutra_video::{Codec, PixelFormat};
 
@@ -106,8 +106,14 @@ int av_get_pix_fmt(const char *name) {
 int av_strerror(int code, char *buf, size_t size) {
     (void)code; snprintf(buf, size, "fake ffmpeg error"); return 0;
 }
+static int transfer_count;
 int av_hwdevice_ctx_create(void **dev, int type, const char *device, void *opts, int flags) {
-    (void)type; (void)device; (void)opts; (void)flags;
+    (void)type; (void)opts; (void)flags;
+    if (env_on("FAKE_RESET_TRANSFERS")) transfer_count = 0;
+    /* Record the device string so tests prove which GPU would be
+       opened (explicit render node vs FFmpeg default). */
+    FILE *f = fopen("telaneutra-hwdec-device.txt", "w");
+    if (f) { fprintf(f, "%s", device ? device : "<null>"); fclose(f); }
     if (env_on("FAKE_HW_DEVICE_FAIL")) return -19; /* ENODEV */
     *dev = calloc(1, 16);
     return *dev ? 0 : -12;
@@ -133,6 +139,9 @@ const void *av_opt_next(const void *obj, const void *prev) {
 
 int av_hwframe_transfer_data(void *dst, const void *src, int flags) {
     (void)flags;
+    transfer_count++;
+    FILE *f = fopen("telaneutra-hwdec-transfers.txt", "w");
+    if (f) { fprintf(f, "%d", transfer_count); fclose(f); }
     if (env_on("FAKE_TRANSFER_FAIL")) return -5; /* EIO */
     int preset = frame_get_i32(dst, FRAME_FORMAT);
     int width = frame_get_i32((void *)src, FRAME_WIDTH);
@@ -310,9 +319,30 @@ fn load() -> Ffmpeg {
 }
 
 fn open(hw: HwPreference) -> Result<telaneutra_decode::Decoder, DecodeError> {
+    // Explicit device: deterministic on any machine (the default
+    // PreferIntegrated policy scans real sysfs; tested separately).
+    open_with(hw, HwDevicePolicy::Explicit("/dev/dri/renderD128".into()))
+}
+
+fn open_with(
+    hw: HwPreference,
+    policy: HwDevicePolicy,
+) -> Result<telaneutra_decode::Decoder, DecodeError> {
     let mut config = DecoderConfig::new(Codec::H264);
     config.hw = hw;
+    config.hw_device = policy;
     load().open(config)
+}
+
+fn recorded_device() -> String {
+    std::fs::read_to_string("telaneutra-hwdec-device.txt").unwrap_or_default()
+}
+
+fn transfer_count() -> u64 {
+    std::fs::read_to_string("telaneutra-hwdec-transfers.txt")
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 fn decode_one(
@@ -351,6 +381,12 @@ fn hwdec_fake_abi_scenarios() {
     assert!(stats.active && stats.fallback.is_none());
     assert_eq!((stats.hw_frames, stats.software_frames), (1, 0));
     assert!(stats.get_format_calls >= 1);
+    assert_eq!(recorded_device(), "/dev/dri/renderD128");
+    assert_eq!(
+        stats.device.map(|device| device.label),
+        Some("/dev/dri/renderD128".to_owned())
+    );
+    assert_eq!(stats.download_format, Some("nv12"));
     drop(decoder);
 
     // Require + Vulkan Video surface, same wiring.
@@ -361,12 +397,20 @@ fn hwdec_fake_abi_scenarios() {
     assert_eq!(frame.format(), PixelFormat::Nv12);
     drop(decoder);
 
-    // Native download in an unmappable format: preset retry to NV12.
-    scenario(&["FAKE_TRANSFER_NATIVE_BGRA"]);
+    // Native download in an unmappable format: preset retry to
+    // NV12 on the first frame (two transfers), then the learned
+    // preset downloads each later surface exactly once.
+    scenario(&["FAKE_TRANSFER_NATIVE_BGRA", "FAKE_RESET_TRANSFERS"]);
     let mut decoder = open(HwPreference::Require(HwAccel::Vaapi)).expect("hw opens");
+    let before = 0;
     let frame = decode_one(&mut decoder).expect("preset download");
     assert_eq!(frame.format(), PixelFormat::Nv12);
     assert_eq!(frame.hw_accel, Some(HwAccel::Vaapi));
+    assert_eq!(transfer_count() - before, 2, "native + preset retry");
+    let before = transfer_count();
+    let frame = decode_one(&mut decoder).expect("learned preset download");
+    assert_eq!(frame.format(), PixelFormat::Nv12);
+    assert_eq!(transfer_count() - before, 1, "learned preset: one transfer");
     drop(decoder);
 
     // Require failures are typed, never silent software.
@@ -455,6 +499,76 @@ fn hwdec_fake_abi_scenarios() {
     assert_eq!(decoder.hw_fallback(), Some(HwAccel::Vaapi));
     drop(decoder);
 
+    // PreferIntegrated + Vulkan: refused typed, because FFmpeg
+    // resolves Vulkan devices by enumerating all of them (loading
+    // a sleeping discrete GPU's ICD). Explicit index is the route.
+    scenario(&["FAKE_HW_VULKAN"]);
+    assert!(matches!(
+        open_with(
+            HwPreference::Require(HwAccel::Vulkan),
+            HwDevicePolicy::PreferIntegrated
+        ),
+        Err(DecodeError::HwDecodeUnsupported { .. })
+    ));
+    let mut decoder = open_with(
+        HwPreference::Prefer(HwAccel::Vulkan),
+        HwDevicePolicy::PreferIntegrated,
+    )
+    .expect("prefer falls back");
+    assert!(matches!(
+        decoder.hw_stats().fallback,
+        Some(HwFallback::Unsupported(_))
+    ));
+    let frame = decode_one(&mut decoder).expect("software frame");
+    assert_eq!(frame.hw_accel, None);
+    drop(decoder);
+
+    // PreferIntegrated + VAAPI: sysfs scan decides. With an
+    // integrated-class render node the fake device creation must
+    // receive exactly that node; without one, typed fallback and
+    // the default device is never opened.
+    scenario(&[]);
+    let devices = telaneutra_decode::scan_drm_devices();
+    match telaneutra_decode::select_integrated(&devices) {
+        Some(chosen) => {
+            let mut decoder = open_with(
+                HwPreference::Require(HwAccel::Vaapi),
+                HwDevicePolicy::PreferIntegrated,
+            )
+            .expect("integrated hw opens");
+            assert_eq!(recorded_device(), chosen.render_node.display().to_string());
+            assert_eq!(
+                decoder.hw_stats().device.map(|device| device.label),
+                Some(chosen.label())
+            );
+            let frame = decode_one(&mut decoder).expect("hw frame");
+            assert_eq!(frame.hw_accel, Some(HwAccel::Vaapi));
+            drop(decoder);
+        }
+        None => {
+            assert!(matches!(
+                open_with(
+                    HwPreference::Require(HwAccel::Vaapi),
+                    HwDevicePolicy::PreferIntegrated
+                ),
+                Err(DecodeError::HwDecodeUnsupported { .. })
+            ));
+            let mut decoder = open_with(
+                HwPreference::Prefer(HwAccel::Vaapi),
+                HwDevicePolicy::PreferIntegrated,
+            )
+            .expect("prefer falls back");
+            assert_eq!(
+                decoder.hw_stats().fallback,
+                Some(HwFallback::NoIntegratedDevice)
+            );
+            let frame = decode_one(&mut decoder).expect("software frame");
+            assert_eq!(frame.hw_accel, None);
+            assert_eq!(decoder.hw_stats().software_frames, 1);
+            drop(decoder);
+        }
+    }
+
     // The licensing gate is not weakened for hw: a GPL fake build is
     // refused before any decoder (hw or software) opens.
     scenario(&["FAKE_GPL"]);
@@ -468,4 +582,6 @@ fn hwdec_fake_abi_scenarios() {
     ));
 
     scenario(&[]);
+    let _ = std::fs::remove_file("telaneutra-hwdec-device.txt");
+    let _ = std::fs::remove_file("telaneutra-hwdec-transfers.txt");
 }

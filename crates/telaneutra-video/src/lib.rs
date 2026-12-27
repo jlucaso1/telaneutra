@@ -32,6 +32,7 @@ pub mod color;
 pub mod convert;
 pub mod format;
 pub mod frame;
+pub mod gpu;
 pub mod matroska;
 pub mod present;
 pub mod reader;
@@ -44,7 +45,11 @@ pub use color::{Cicp, ColorDescription, OutputColorState};
 pub use format::{Dimensions, FrameLayout, PixelFormat};
 pub use frame::{
     Acquired, Fence, FenceId, FenceSignal, FrameLease, FramePool, FramePoolStats, Released,
-    Submitted,
+    StorageKind, Submitted,
+};
+pub use gpu::{
+    CpuFallbackReason, GpuPlane, GpuSurfaceDescriptor, GpuSurfaceError, GpuSurfaceHandle,
+    GpuSurfaceKeepalive, GpuSurfaceKind, PresentPath, PresenterGpuCaps, negotiate_present_path,
 };
 pub use matroska::MatroskaDemuxer;
 pub use present::{PresentFeedback, PresentRequest};

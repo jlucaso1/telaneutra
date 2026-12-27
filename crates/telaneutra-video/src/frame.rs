@@ -24,6 +24,7 @@
 
 use crate::color::{ColorDescription, SideData};
 use crate::format::{FrameLayout, PlaneView};
+use crate::gpu::{GpuSurfaceDescriptor, GpuSurfaceHandle, GpuSurfaceKeepalive};
 use crate::present::{PresentFeedback, PresentOutcome, PresentRequest};
 use crate::time::{TimeDelta, Timestamp};
 use std::fmt;
@@ -84,6 +85,11 @@ pub enum StorageKind {
         /// Why it is protected.
         kind: ProtectionKind,
     },
+    /// GPU surface (NV12/P010) for zero-copy import by the
+    /// presenter; no CPU access. Acquire via
+    /// [`FramePool::acquire_gpu`], which attaches the surface
+    /// handle and its ownership token. See [`crate::gpu`].
+    Gpu(GpuSurfaceDescriptor),
 }
 
 /// Everything needed to acquire a frame lease.
@@ -197,6 +203,15 @@ enum Storage {
     Protected {
         handle: ProtectedHandle,
         kind: ProtectionKind,
+    },
+    Gpu {
+        descriptor: GpuSurfaceDescriptor,
+        handle: GpuSurfaceHandle,
+        /// Dropped (releasing the surface to the decoder) only
+        /// when the lease finishes with a signaled fence, or is
+        /// dropped unsignaled — never recycled by the pool.
+        /// Never read: ownership is the whole point.
+        _keepalive: GpuSurfaceKeepalive,
     },
 }
 
@@ -436,6 +451,11 @@ impl FramePool {
             .color
             .validate()
             .map_err(FrameError::InvalidColor)?;
+        if matches!(descriptor.storage, StorageKind::Gpu(_)) {
+            // A GPU surface needs its handle and ownership token;
+            // acquiring one without them would fake zero-copy.
+            return Err(FrameError::GpuNeedsHandle);
+        }
         self.reserve_slot()?;
         let storage = match descriptor.storage {
             StorageKind::Clear => {
@@ -454,8 +474,46 @@ impl FramePool {
                 Storage::Clear(buffer)
             }
             StorageKind::Protected { handle, kind } => Storage::Protected { handle, kind },
+            StorageKind::Gpu(_) => unreachable!("refused above"),
         };
         Ok(self.lease(descriptor, storage))
+    }
+
+    /// Acquire a lease over a GPU surface: zero CPU copies, zero
+    /// CPU access. The descriptor's storage must be
+    /// [`StorageKind::Gpu`] describing the same format/dimensions
+    /// as its layout. `keepalive` owns the surface until the lease
+    /// finishes (presenter fence signaled) or is dropped; the pool
+    /// never recycles it. Submission/fence rules are the same as
+    /// for clear frames, so the surface cannot return to the
+    /// decoder while the presenter may still sample it.
+    pub fn acquire_gpu(
+        &self,
+        descriptor: FrameDescriptor,
+        handle: GpuSurfaceHandle,
+        keepalive: GpuSurfaceKeepalive,
+    ) -> Result<FrameLease<Acquired>, FrameError> {
+        descriptor
+            .color
+            .validate()
+            .map_err(FrameError::InvalidColor)?;
+        let StorageKind::Gpu(surface) = descriptor.storage else {
+            return Err(FrameError::GpuNeedsHandle);
+        };
+        if surface.format != descriptor.layout.format()
+            || surface.dimensions != descriptor.layout.dimensions()
+        {
+            return Err(FrameError::GpuLayoutMismatch);
+        }
+        self.reserve_slot()?;
+        Ok(self.lease(
+            descriptor,
+            Storage::Gpu {
+                descriptor: surface,
+                handle,
+                _keepalive: keepalive,
+            },
+        ))
     }
 
     /// Acquire a lease by moving a decoder-owned buffer in: zero
@@ -471,7 +529,7 @@ impl FramePool {
             return Err((data, FrameError::InvalidColor(err)));
         }
         if !matches!(descriptor.storage, StorageKind::Clear) {
-            return Err((data, FrameError::AdoptProtected));
+            return Err((data, FrameError::AdoptNotClear));
         }
         let expected = descriptor.layout.total_len();
         if data.len() != expected {
@@ -501,6 +559,7 @@ impl<S> fmt::Debug for FrameLease<S> {
             .field("pts", &self.inner.pts)
             .field("format", &self.inner.layout.format())
             .field("protected", &self.is_protected())
+            .field("gpu", &self.is_gpu())
             .finish()
     }
 }
@@ -578,15 +637,32 @@ impl<S> FrameLease<S> {
     pub fn protected_handle(&self) -> Option<(ProtectedHandle, ProtectionKind)> {
         match self.inner.storage {
             Storage::Protected { handle, kind } => Some((handle, kind)),
-            Storage::Clear(_) => None,
+            Storage::Clear(_) | Storage::Gpu { .. } => None,
         }
     }
 
-    /// CPU bytes of a clear frame; `None` for protected frames.
+    /// True for GPU-surface storage (zero-copy import path).
+    pub fn is_gpu(&self) -> bool {
+        matches!(self.inner.storage, Storage::Gpu { .. })
+    }
+
+    /// The GPU surface descriptor and handle, for GPU frames.
+    /// The presenter imports `handle` per `descriptor`; ownership
+    /// stays with the lease until it finishes.
+    pub fn gpu_surface(&self) -> Option<(GpuSurfaceDescriptor, GpuSurfaceHandle)> {
+        match &self.inner.storage {
+            Storage::Gpu {
+                descriptor, handle, ..
+            } => Some((*descriptor, *handle)),
+            Storage::Clear(_) | Storage::Protected { .. } => None,
+        }
+    }
+
+    /// CPU bytes of a clear frame; `None` for protected/GPU frames.
     pub fn cpu_data(&self) -> Option<&[u8]> {
         match &self.inner.storage {
             Storage::Clear(data) => Some(data),
-            Storage::Protected { .. } => None,
+            Storage::Protected { .. } | Storage::Gpu { .. } => None,
         }
     }
 
@@ -643,7 +719,9 @@ impl<S> FrameLease<S> {
             self.inner.slot_held = false;
             // Pixels return to the pool's bounded free list; a
             // released lease is only a receipt. Callers reach here
-            // only with no fence or a signaled one (complete checks).
+            // only with no fence or a signaled one (complete
+            // checks), so dropping a GPU surface's keepalive here
+            // cannot recycle it under the presenter.
             if let Storage::Clear(buffer) =
                 std::mem::replace(&mut self.inner.storage, Storage::Clear(Vec::new()))
             {
@@ -656,11 +734,12 @@ impl<S> FrameLease<S> {
 }
 
 impl FrameLease<Acquired> {
-    /// Mutable CPU bytes of a clear frame; `None` for protected frames.
+    /// Mutable CPU bytes of a clear frame; `None` for
+    /// protected/GPU frames.
     pub fn cpu_data_mut(&mut self) -> Option<&mut [u8]> {
         match &mut self.inner.storage {
             Storage::Clear(data) => Some(data),
-            Storage::Protected { .. } => None,
+            Storage::Protected { .. } | Storage::Gpu { .. } => None,
         }
     }
 
@@ -787,9 +866,16 @@ pub enum FrameError {
         /// Buffer byte length handed in.
         got: usize,
     },
-    /// Adoption is for clear buffers; protected surfaces carry a
-    /// handle, not CPU bytes.
-    AdoptProtected,
+    /// Adoption is for clear buffers; protected/GPU surfaces carry
+    /// a handle, not CPU bytes.
+    AdoptNotClear,
+    /// GPU storage was acquired without a surface handle and
+    /// ownership token (use [`FramePool::acquire_gpu`]), or
+    /// `acquire_gpu` was given non-GPU storage.
+    GpuNeedsHandle,
+    /// GPU surface descriptor disagrees with the frame layout
+    /// (format or dimensions).
+    GpuLayoutMismatch,
 }
 
 impl fmt::Display for FrameError {
@@ -806,8 +892,14 @@ impl fmt::Display for FrameError {
             Self::AdoptLength { expected, got } => {
                 write!(f, "adopted buffer is {got} bytes, layout needs {expected}")
             }
-            Self::AdoptProtected => {
-                write!(f, "cannot adopt CPU bytes into a protected frame")
+            Self::AdoptNotClear => {
+                write!(f, "cannot adopt CPU bytes into a non-clear frame")
+            }
+            Self::GpuNeedsHandle => {
+                write!(f, "GPU surface lease needs a handle and keepalive")
+            }
+            Self::GpuLayoutMismatch => {
+                write!(f, "GPU surface descriptor disagrees with frame layout")
             }
         }
     }
@@ -993,6 +1085,72 @@ mod tests {
         let buffer = pool.take_buffer().expect("recycled buffer");
         assert_eq!(buffer.len(), len);
         assert_eq!(pool.stats().reuses, 1);
+    }
+
+    #[test]
+    fn gpu_lease_holds_surface_until_fence_signals() {
+        use crate::format::Dimensions;
+        use crate::gpu::{GpuPlane, GpuSurfaceHandle, GpuSurfaceKind};
+        use std::sync::atomic::AtomicBool;
+
+        struct Surface(Arc<AtomicBool>);
+        impl Drop for Surface {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let pool = FramePool::new(1);
+        let mut desc = descriptor(0);
+        let surface = GpuSurfaceDescriptor::new(
+            desc.layout.format(),
+            Dimensions::new(64, 64).expect("dims"),
+            GpuSurfaceKind::DmaBuf,
+            0,
+            [
+                GpuPlane {
+                    offset: 0,
+                    stride: 64,
+                },
+                GpuPlane {
+                    offset: 64 * 64,
+                    stride: 64,
+                },
+            ],
+        )
+        .expect("surface");
+        desc.storage = StorageKind::Gpu(surface);
+        // Plain acquire refuses GPU storage: no fake zero-copy.
+        assert_eq!(
+            pool.acquire(desc.clone()).expect_err("needs handle"),
+            FrameError::GpuNeedsHandle
+        );
+        let released = Arc::new(AtomicBool::new(false));
+        let keepalive: GpuSurfaceKeepalive = Arc::new(Surface(released.clone()));
+        let frame = pool
+            .acquire_gpu(desc, GpuSurfaceHandle(9), keepalive)
+            .expect("acquire gpu");
+        assert!(frame.is_gpu() && !frame.is_protected());
+        assert!(frame.cpu_data().is_none());
+        assert_eq!(frame.gpu_surface(), Some((surface, GpuSurfaceHandle(9))));
+        let (submitted, signal) = frame.submit(request(0));
+        // Unsignaled fence: completion refused, surface still held.
+        let (submitted, err) = submitted
+            .complete(PresentFeedback::presented(Timestamp::from_millis(1), 1))
+            .expect_err("fence gates GPU surface release");
+        assert!(matches!(err, FrameError::FenceNotSignaled { .. }));
+        assert!(!released.load(Ordering::Acquire));
+        signal.signal();
+        let _receipt = submitted
+            .complete(PresentFeedback::presented(Timestamp::from_millis(1), 1))
+            .expect("complete")
+            .into_receipt();
+        assert!(
+            released.load(Ordering::Acquire),
+            "keepalive dropped at finish, surface returns to decoder"
+        );
+        assert_eq!(pool.stats().free_buffers, 0, "GPU surface never recycled");
+        assert_eq!(pool.in_flight(), 0);
     }
 
     #[test]

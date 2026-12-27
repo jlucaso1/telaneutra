@@ -461,15 +461,23 @@ impl Loaded {
     /// Try creating (and immediately releasing) a hardware device
     /// context: the runtime half of the hwaccel probe. Declared config
     /// alone does not mean a GPU/driver is actually usable.
-    pub fn probe_hw_device(&self, accel: HwAccel) -> Result<(), DecodeError> {
+    pub fn probe_hw_device(
+        &self,
+        accel: HwAccel,
+        device_name: Option<&str>,
+    ) -> Result<(), DecodeError> {
         let mut device: *mut c_void = std::ptr::null_mut();
-        // SAFETY: device is a valid out-pointer; null device string and
-        // options select defaults, per av_hwdevice_ctx_create docs.
+        let cname = device_name.and_then(|name| std::ffi::CString::new(name).ok());
+        // SAFETY: device is a valid out-pointer; the device string
+        // (or null for FFmpeg's default) and null options follow
+        // av_hwdevice_ctx_create docs.
         let rc = unsafe {
             (self.av_hwdevice_ctx_create)(
                 &mut device,
                 accel.device_type(),
-                std::ptr::null(),
+                cname
+                    .as_ref()
+                    .map_or(std::ptr::null(), |name| name.as_ptr()),
                 std::ptr::null_mut(),
                 0,
             )
@@ -946,6 +954,7 @@ impl Loaded {
         extradata: Option<&[u8]>,
         accel: HwAccel,
         surface_format: &str,
+        device_name: Option<&str>,
     ) -> Result<(*mut c_void, HwSession), HwOpenError> {
         let (Some(default_get_format), Some(buffer_ref)) =
             (self.default_get_format, self.av_buffer_ref)
@@ -998,10 +1007,16 @@ impl Loaded {
             };
 
             let mut device: *mut c_void = std::ptr::null_mut();
+            // Explicit device string (e.g. an integrated GPU's
+            // VAAPI render node) or null for FFmpeg's default.
+            // Only the named device is opened by the hwcontext.
+            let cname = device_name.and_then(|name| std::ffi::CString::new(name).ok());
             let rc = (self.av_hwdevice_ctx_create)(
                 &mut device,
                 accel.device_type(),
-                std::ptr::null(),
+                cname
+                    .as_ref()
+                    .map_or(std::ptr::null(), |name| name.as_ptr()),
                 std::ptr::null_mut(),
                 0,
             );

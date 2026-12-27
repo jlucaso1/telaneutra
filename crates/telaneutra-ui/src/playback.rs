@@ -1441,6 +1441,48 @@ fn next_track(current: Option<u64>, tracks: &[TrackSummary]) -> Option<u64> {
     }
 }
 
+/// HUD backend label: the actual decode device and present path,
+/// never a bare enum debug. Hardware names the device the decoder
+/// opened (`iGPU renderD128, download nv12`) and states the CPU
+/// conversion the risco presenter still requires (no external
+/// surface import at pin `094f58ae`, negotiated typed in
+/// telaneutra-video); software fallback names what it fell back
+/// from.
+pub fn backend_label(metrics: &Metrics) -> String {
+    use telaneutra_player::DecodeBackend;
+    use telaneutra_video::PixelFormat;
+    use telaneutra_video::gpu::{PresentPath, PresenterGpuCaps, negotiate_present_path};
+
+    match metrics.backend {
+        Some(DecodeBackend::Hardware(accel)) => {
+            let accel = match accel {
+                telaneutra_decode::HwAccel::Vaapi => "VAAPI".to_owned(),
+                telaneutra_decode::HwAccel::Vulkan => "Vulkan Video".to_owned(),
+                telaneutra_decode::HwAccel::D3d11Va => "D3D11VA".to_owned(),
+                other => format!("{other:?}"),
+            };
+            let device = metrics
+                .hw_device
+                .as_deref()
+                .map(|label| format!(" {label}"))
+                .unwrap_or_default();
+            let present =
+                match negotiate_present_path(PresenterGpuCaps::RISCO_094F58AE, PixelFormat::Nv12) {
+                    PresentPath::GpuZeroCopy => ", zero-copy present",
+                    PresentPath::CpuDownload { .. } => ", CPU RGBA present",
+                };
+            format!("{accel}{device}{present}")
+        }
+        Some(DecodeBackend::Software {
+            fallback_from: Some(accel),
+        }) => format!("CPU decode (fallback from {accel:?})"),
+        Some(DecodeBackend::Software {
+            fallback_from: None,
+        }) => "CPU decode".to_owned(),
+        None => "-".to_owned(),
+    }
+}
+
 /// Human-readable notice for events the HUD should surface. Routine
 /// events (opened, playing started) stay in metrics only.
 fn notice_for(event: &PlayerEvent) -> Option<String> {
@@ -1476,7 +1518,11 @@ fn convert_frame(
     frame: &FrameLease<Submitted>,
     spare: &mut Vec<u8>,
 ) -> Result<RgbaImage, ConvertError> {
-    let data = frame.cpu_data().ok_or(ConvertError::ProtectedFrame)?;
+    let data = frame.cpu_data().ok_or(if frame.is_gpu() {
+        ConvertError::GpuSurfaceFrame
+    } else {
+        ConvertError::ProtectedFrame
+    })?;
     let mut cicp = frame.color().cicp;
     if cicp.matrix == MatrixCoefficients::Unspecified {
         cicp = if frame.layout().dimensions().height() > 576 {
@@ -1605,6 +1651,28 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn backend_label_names_device_and_cpu_fallback() {
+        use telaneutra_player::DecodeBackend;
+        let mut metrics = Metrics::default();
+        assert_eq!(backend_label(&metrics), "-");
+        metrics.backend = Some(DecodeBackend::Hardware(telaneutra_decode::HwAccel::Vaapi));
+        metrics.hw_device = Some("iGPU renderD128, download nv12".to_owned());
+        assert_eq!(
+            backend_label(&metrics),
+            "VAAPI iGPU renderD128, download nv12, CPU RGBA present"
+        );
+        metrics.backend = Some(DecodeBackend::Software {
+            fallback_from: Some(telaneutra_decode::HwAccel::Vaapi),
+        });
+        metrics.hw_device = None;
+        assert_eq!(backend_label(&metrics), "CPU decode (fallback from Vaapi)");
+        metrics.backend = Some(DecodeBackend::Software {
+            fallback_from: None,
+        });
+        assert_eq!(backend_label(&metrics), "CPU decode");
     }
 
     #[test]

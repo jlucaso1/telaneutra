@@ -560,10 +560,20 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         if let Some(session) = &self.session {
             metrics.queued_frames = session.scheduler.queued();
             metrics.bytes_read = session.demuxer.reader().bytes_read();
-            metrics.backend = Some(session.backend);
+            // Live backend: a mid-stream hw->software fallback
+            // inside the decoder must show in metrics/HUD, not
+            // the backend cached at open.
+            let live = session.decoder.backend();
+            metrics.backend = Some(if session.backend.is_hardware() && !live.is_hardware() {
+                live
+            } else {
+                session.backend
+            });
+            metrics.hw_device = session.decoder.hw_device_label();
         } else {
             metrics.queued_frames = 0;
             metrics.backend = None;
+            metrics.hw_device = None;
         }
         metrics
     }
@@ -1261,6 +1271,33 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         match result {
             Ok(ReceiveStep::Frame(frame)) => {
                 self.metrics.frames_decoded += 1;
+                // Decoder fell back hw->software internally
+                // (Prefer): record it once, typed, so metrics,
+                // events and HUD stop claiming hardware.
+                let fell_back = match &self.session {
+                    Some(session)
+                        if session.backend.is_hardware()
+                            && !session.decoder.backend().is_hardware() =>
+                    {
+                        match session.backend {
+                            DecodeBackend::Hardware(accel) => {
+                                Some((accel, session.decoder.backend()))
+                            }
+                            DecodeBackend::Software { .. } => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((accel, live)) = fell_back {
+                    if let Some(session) = &mut self.session {
+                        session.backend = live;
+                    }
+                    self.record_fallback(
+                        accel,
+                        "decoder fell back to software mid-stream".into(),
+                        false,
+                    );
+                }
                 if let Some(session) = &mut self.session {
                     session.pending_frame = Some(PendingFrame::Decoded(frame));
                 }
