@@ -39,4 +39,4 @@ pub use resolver::{
 };
 pub use sha1::sha1;
 pub use sparse::{Clock, SparseConfig, SparseReader, SparseStats, monotonic_clock};
-pub use torrent::{TorrentEngine, TorrentFile, TorrentMetadata};
+pub use torrent::{TorrentEngine, TorrentFile, TorrentMetadata, is_legacy_padding_path};

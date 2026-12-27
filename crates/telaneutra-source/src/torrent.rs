@@ -31,10 +31,34 @@ pub struct TorrentFile {
     pub len: u64,
     /// Byte offset of this file inside the torrent's concatenated stream.
     pub offset: u64,
-    /// BEP 47 padding file: synthetic zero bytes aligning the next
-    /// file to a piece boundary. Never playable content, and addon
-    /// `fileIdx` numbering may or may not count it.
+    /// BEP 47 padding file (`attr=p`): synthetic zero bytes aligning
+    /// the next file to a piece boundary. Never playable content, and
+    /// addon `fileIdx` numbering may or may not count it. Legacy
+    /// padding without the attribute is recognised by name instead;
+    /// see [`TorrentFile::is_padding`].
     pub padding: bool,
+}
+
+/// Legacy (pre-BEP 47) padding file name, as written by old BitComet:
+/// `_____padding_file_0_if you see this file, ...____`. These entries
+/// carry no `attr=p`, so an engine that only honours the attribute
+/// reports them as real files and selection can land on zeros. The
+/// match is on the basename prefix only, so a real file merely
+/// containing the marker later in its name is not padding.
+pub fn is_legacy_padding_path(path: &str) -> bool {
+    let basename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    basename
+        .get(.."_____padding_file_".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_____padding_file_"))
+}
+
+impl TorrentFile {
+    /// Padding by attribute or by legacy name. Every consumer that
+    /// must never expose padding as content (selection, piece reads)
+    /// goes through here so the two spellings cannot drift apart.
+    pub fn is_padding(&self) -> bool {
+        self.padding || is_legacy_padding_path(&self.path)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +119,40 @@ pub trait TorrentEngine: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_padding_detected_by_basename_prefix_without_attr() {
+        for path in [
+            "_____padding_file_0_if you see this file, please update____",
+            "Movie/_____padding_file_1____",
+            "Movie\\_____PADDING_FILE_2____",
+        ] {
+            assert!(is_legacy_padding_path(path), "{path}");
+            let file = TorrentFile {
+                path: path.into(),
+                len: 1_048_576,
+                offset: 0,
+                padding: false, // no attr=p: the legacy case
+            };
+            assert!(file.is_padding(), "{path}");
+        }
+        for path in [
+            "Movie/movie.mkv",
+            "Movie/my_____padding_file_movie.mkv",
+            "_____padding_file.mkv",
+            ".pad/1048576",
+        ] {
+            assert!(!is_legacy_padding_path(path), "{path}");
+        }
+        // The attribute alone still counts, whatever the name.
+        let attributed = TorrentFile {
+            path: ".pad/1048576".into(),
+            len: 1_048_576,
+            offset: 0,
+            padding: true,
+        };
+        assert!(attributed.is_padding());
+    }
 
     #[test]
     fn piece_size_last_piece_short() {

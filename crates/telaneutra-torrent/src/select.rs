@@ -13,6 +13,10 @@ use crate::error::{Result, TorrentError};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum FileSelection {
     /// Exact index into the metadata file list (addon `fileIdx`).
+    /// An index landing on padding (BEP 47 or legacy
+    /// `_____padding_file_`) means the addon's numbering does not
+    /// count padding the way this list does, so it falls back to
+    /// the largest video instead of streaming zeros.
     Index(usize),
     /// Addon hint pair: `fileIdx` plus the expected file name
     /// (`behaviorHints.filename`). The name wins when it matches a
@@ -75,44 +79,73 @@ pub fn select_file(
             if let Some(name) = filename.as_deref().map(basename).filter(|n| !n.is_empty())
                 && let Some(found) = files
                     .iter()
-                    .position(|f| !f.padding && basename(&f.path).eq_ignore_ascii_case(name))
+                    .position(|f| !f.is_padding() && basename(&f.path).eq_ignore_ascii_case(name))
             {
                 return Ok(found);
             }
             if let Some(index) = index
                 && let Some(file) = files.get(*index)
-                && !file.padding
+                && !file.is_padding()
                 && is_video(&file.path)
             {
                 return Ok(*index);
             }
             largest(files, true)
         }
-        FileSelection::Index(index) => {
-            if *index < files.len() {
-                Ok(*index)
-            } else {
-                Err(TorrentError::NoFileSelected(format!(
-                    "file index {index} out of range ({} files)",
-                    files.len()
-                )))
-            }
-        }
+        FileSelection::Index(index) => match files.get(*index) {
+            Some(file) if !file.is_padding() => Ok(*index),
+            Some(_) => largest(files, true),
+            None => Err(TorrentError::NoFileSelected(format!(
+                "file index {index} out of range ({} files)",
+                files.len()
+            ))),
+        },
         FileSelection::NameContains(needle) => {
             let needle = needle.to_ascii_lowercase();
             files
                 .iter()
-                .position(|f| !f.padding && f.path.to_ascii_lowercase().contains(&needle))
+                .position(|f| !f.is_padding() && f.path.to_ascii_lowercase().contains(&needle))
                 .ok_or_else(|| {
                     TorrentError::NoFileSelected(format!("no file path contains {needle:?}"))
                 })
         }
         FileSelection::LargestVideo | FileSelection::Largest => {
-            if let Some(index) = hint.filter(|i| *i < files.len()) {
+            // A hint landing on padding is numbering drift, same as
+            // an explicit index: ignore it, never stream zeros.
+            if let Some(index) = hint.filter(|i| files.get(*i).is_some_and(|f| !f.is_padding())) {
                 return Ok(index);
             }
             largest(files, matches!(selection, FileSelection::LargestVideo))
         }
+    }
+}
+
+/// One-line description of a resolved selection for the session
+/// log: which file won, and how much padding (legacy included) the
+/// numbering had to step over. Pure so the log line is testable
+/// without a swarm; the caller adds info-hash and reopen context.
+pub(crate) fn selection_summary(files: &[TorrentFile], selected: usize) -> String {
+    let padding = files.iter().filter(|f| f.is_padding()).count();
+    // Counted by name alone: metadata conversion folds legacy
+    // padding into the flag, so gating on `!padding` would report
+    // zero on exactly the torrents this line exists to expose.
+    let legacy = files
+        .iter()
+        .filter(|f| telaneutra_source::is_legacy_padding_path(&f.path))
+        .count();
+    match files.get(selected) {
+        Some(file) => format!(
+            "file_index={selected} path={:?} len={} files={} padding_files={padding} \
+             legacy_padding_files={legacy}",
+            file.path,
+            file.len,
+            files.len()
+        ),
+        None => format!(
+            "file_index={selected} path=<out of range> files={} padding_files={padding} \
+             legacy_padding_files={legacy}",
+            files.len()
+        ),
     }
 }
 
@@ -128,7 +161,7 @@ fn largest(files: &[TorrentFile], video_only: bool) -> Result<usize> {
         if video_only && !is_video(&file.path) {
             continue;
         }
-        if file.padding {
+        if file.is_padding() {
             continue;
         }
         let candidate = (!looks_like_sample(&file.path), file.len, index);
@@ -301,6 +334,54 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn legacy_padding_without_attr_is_never_selected() {
+        // Old BitComet padding: no attr=p, so `padding` is false
+        // (the test helper only flags `.pad/`), and the entry is
+        // larger than the movie. Every selection path must step
+        // over it instead of streaming its zeros.
+        let list = files(&[
+            (
+                "Movie/_____padding_file_0_if you see this file____",
+                4_000_000_000,
+            ),
+            ("Movie/movie.mkv", 2_000_000_000),
+            (
+                "Movie/_____padding_file_1_if you see this file____",
+                1_048_576,
+            ),
+        ]);
+        assert!(!list[0].padding && list[0].is_padding());
+        for selection in [
+            FileSelection::LargestVideo,
+            FileSelection::Largest,
+            FileSelection::Index(0),
+            FileSelection::Index(2),
+            FileSelection::Preferred {
+                index: Some(0),
+                filename: None,
+            },
+            FileSelection::NameContains("padding_file".into()),
+        ] {
+            let picked = select_file(&list, &selection, None);
+            if matches!(selection, FileSelection::NameContains(_)) {
+                assert!(picked.is_err(), "{selection:?} matched only padding");
+            } else {
+                assert_eq!(picked.unwrap(), 1, "{selection:?}");
+            }
+        }
+        // A BEP 53 hint landing on legacy padding is ignored too.
+        assert_eq!(
+            select_file(&list, &FileSelection::LargestVideo, Some(0)).unwrap(),
+            1
+        );
+        let summary = selection_summary(&list, 1);
+        assert!(summary.contains("file_index=1"), "{summary}");
+        assert!(summary.contains("path=\"Movie/movie.mkv\""), "{summary}");
+        assert!(summary.contains("padding_files=2"), "{summary}");
+        assert!(summary.contains("legacy_padding_files=2"), "{summary}");
     }
 
     #[test]

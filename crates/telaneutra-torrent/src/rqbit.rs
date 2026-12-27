@@ -10,6 +10,14 @@
 //!    `output_folder = <cache>/<info-hash>`, `overwrite` (resume),
 //!    and the metadata peers as `initial_peers` so discovery is not
 //!    repeated;
+//!    Re-adding a torrent the session already manages (same
+//!    info-hash) skips both phases and librqbit ignores the new
+//!    add's options, so the selection is re-applied explicitly with
+//!    `update_only_files([selected])` — otherwise the previous
+//!    playback's narrowed `only_files = []` (or a different file
+//!    from the same pack) stays in force. Every resolved selection
+//!    is logged with its padding counts, legacy
+//!    `_____padding_file_` entries included;
 //! 4. on the first piece request, the selection is narrowed to
 //!    `only_files = []`: librqbit then queues *no* pieces by itself
 //!    (its selected set is empty) and only stream windows download.
@@ -59,7 +67,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::{Result, TorrentError};
 use crate::input::TorrentInput;
-use crate::select::{FileSelection, select_file};
+use crate::select::{FileSelection, select_file, selection_summary};
 use crate::session::{TorrentConfig, TorrentHandle, TorrentSession, TorrentState, TorrentStats};
 
 pub struct RqbitSession {
@@ -164,12 +172,13 @@ impl TorrentSession for RqbitSession {
             Ok(Err(err)) => return Err(TorrentError::engine(err)),
             Ok(Ok(AddTorrentResponse::ListOnly(listed))) => listed,
             Ok(Ok(other)) => {
-                // Already managed (same info-hash added before): reuse it
-                // and re-apply file selection below.
+                // Already managed (same info-hash added before): the
+                // add options were ignored, so finish_add re-applies
+                // the file selection explicitly.
                 let handle = other.into_handle().ok_or_else(|| {
                     TorrentError::engine("list_only add returned no handle and no listing")
                 })?;
-                return self.finish_add(input, selection, handle, None);
+                return self.finish_add(input, selection, handle, None, true);
             }
         };
 
@@ -197,10 +206,26 @@ impl TorrentSession for RqbitSession {
                 }),
             ))
             .map_err(TorrentError::engine)?;
-        let handle = added
-            .into_handle()
-            .ok_or_else(|| TorrentError::engine("add returned a listing instead of a torrent"))?;
-        self.finish_add(input, selection, handle, Some((metadata, selected)))
+        // A same-hash add racing phase 1 lands here as
+        // AlreadyManaged with our `only_files` ignored; a fresh add
+        // already carries it and must not wait for initialisation
+        // just to re-apply the same set.
+        let (handle, reopened) = match added {
+            AddTorrentResponse::Added(_, handle) => (handle, false),
+            AddTorrentResponse::AlreadyManaged(_, handle) => (handle, true),
+            AddTorrentResponse::ListOnly(_) => {
+                return Err(TorrentError::engine(
+                    "add returned a listing instead of a torrent",
+                ));
+            }
+        };
+        self.finish_add(
+            input,
+            selection,
+            handle,
+            Some((metadata, selected)),
+            reopened,
+        )
     }
 
     fn remove(&self, info_hash: InfoHash) -> Result<()> {
@@ -241,6 +266,7 @@ impl RqbitSession {
         selection: &FileSelection,
         managed: Arc<ManagedTorrent>,
         known: Option<(SourceMetadata, usize)>,
+        reopened: bool,
     ) -> Result<Arc<dyn TorrentHandle>> {
         let (metadata, selected) = match known {
             Some(pair) => pair,
@@ -249,12 +275,40 @@ impl RqbitSession {
                     .with_metadata(|m| convert_metadata(&m.info))
                     .map_err(TorrentError::engine)?;
                 let selected = select_file(&metadata.files, selection, input.file_index_hint)?;
-                // No re-selection here: the engine narrows the
-                // download set to stream-only on first request,
-                // whatever file was selected before.
                 (metadata, selected)
             }
         };
+        if reopened {
+            // The session already held this info-hash, so librqbit
+            // ignored the new add's options and the previous
+            // playback's selection is still in force: narrowed to
+            // stream-only (`only_files = []`, reads as finished and
+            // disconnects seeders) or pointing at another file from
+            // the same pack. Re-apply `[selected]` so the file is
+            // created/resumed and queued like a fresh add; the new
+            // engine narrows back to stream-only on first request.
+            // `update_only_files` is rejected while initialising,
+            // hence the wait — on a reopen the torrent is normally
+            // already live, so this does not gate the common path.
+            let session = self.session.clone();
+            let managed = managed.clone();
+            let only_files = HashSet::from([selected]);
+            self.runtime
+                .block_on(async move {
+                    managed.wait_until_initialized().await?;
+                    session.update_only_files(&managed, &only_files).await
+                })
+                .map_err(|err| {
+                    TorrentError::engine(format!(
+                        "re-applying only_files=[{selected}] on reopen: {err:#}"
+                    ))
+                })?;
+        }
+        eprintln!(
+            "telaneutra: torrent selection info_hash={} reopened={reopened} {}",
+            input.info_hash.to_hex(),
+            selection_summary(&metadata.files, selected)
+        );
         let engine = Arc::new(RqbitEngine::new(
             self.runtime.clone(),
             self.session.clone(),
@@ -278,11 +332,18 @@ fn convert_metadata<Buf: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<Buf>) ->
     let lengths = info.lengths();
     let files = info
         .iter_file_details_ext()
-        .map(|fd| TorrentFile {
-            path: fd.details.filename.to_string(),
-            len: fd.details.len,
-            offset: fd.offset,
-            padding: fd.details.attrs().padding,
+        .map(|fd| {
+            let path = fd.details.filename.to_string();
+            TorrentFile {
+                // Legacy padding carries no attr=p; fold the name
+                // check in here so the flag alone is truthful for
+                // every downstream consumer.
+                padding: fd.details.attrs().padding
+                    || telaneutra_source::is_legacy_padding_path(&path),
+                path,
+                len: fd.details.len,
+                offset: fd.offset,
+            }
         })
         .collect();
     let piece_hashes: Vec<[u8; 20]> = (0..lengths.total_pieces())
@@ -612,7 +673,7 @@ impl RqbitEngine {
         for (index, file) in metadata.files.iter().enumerate() {
             let overlap_start = piece_start.max(file.offset);
             let overlap_end = piece_end.min(file.offset + file.len);
-            if overlap_start >= overlap_end || file.padding {
+            if overlap_start >= overlap_end || file.is_padding() {
                 continue;
             }
             let mut stream = managed.clone().stream(index).await.ok()?;

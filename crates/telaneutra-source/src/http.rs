@@ -12,7 +12,15 @@
 //! - Servers that ignore `Range` (200) are handled by stream-skipping up
 //!   to a configured budget, beyond which reads fail with
 //!   [`SourceError::RangeUnsupported`] instead of re-downloading the file.
+//! - Small reads are served from a read-ahead window: a miss fetches
+//!   256 KiB, doubling on each sequential refill up to 1 MiB (both
+//!   bounds configurable), so a demuxer walking a cluster in small
+//!   steps costs one GET per window instead of one GET per step. A
+//!   few windows are retained so head/tail probing does not evict the
+//!   playback window; reads at least one window large bypass the
+//!   cache and fetch exactly what was asked for.
 
+use std::collections::VecDeque;
 use std::io::Read;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -56,6 +64,14 @@ pub struct HttpConfig {
     pub headers: Vec<(String, String)>,
     /// Max bytes to stream-discard when a server ignores `Range`.
     pub max_skip_bytes: u64,
+    /// First read-ahead window fetched on a small-read miss, and the
+    /// size a non-sequential miss resets to. `0` (or a zero max)
+    /// disables read-ahead: every read fetches exactly its bytes.
+    pub read_ahead_min_bytes: usize,
+    /// Read-ahead ceiling: the window doubles on each sequential
+    /// refill until it reaches this size. Retained windows are
+    /// bounded by a small multiple of it (see `MAX_WINDOWS`).
+    pub read_ahead_max_bytes: usize,
     pub sleeper: Sleeper,
 }
 
@@ -73,6 +89,8 @@ impl Default for HttpConfig {
             user_agent: "telaneutra/0.1".to_string(),
             headers: Vec::new(),
             max_skip_bytes: 64 * 1024 * 1024,
+            read_ahead_min_bytes: 256 * 1024,
+            read_ahead_max_bytes: 1024 * 1024,
             sleeper: Arc::new(std::thread::sleep),
         }
     }
@@ -86,7 +104,24 @@ impl std::fmt::Debug for HttpConfig {
             .field("backoff_base", &self.backoff_base)
             .field("backoff_max", &self.backoff_max)
             .field("max_skip_bytes", &self.max_skip_bytes)
+            .field("read_ahead_min_bytes", &self.read_ahead_min_bytes)
+            .field("read_ahead_max_bytes", &self.read_ahead_max_bytes)
             .finish_non_exhaustive()
+    }
+}
+
+impl HttpConfig {
+    /// Normalised read-ahead bounds, or `None` when disabled. A max
+    /// below the min is raised to the min rather than silently
+    /// disabling the window the caller asked for.
+    fn read_ahead_bounds(&self) -> Option<(usize, usize)> {
+        if self.read_ahead_min_bytes == 0 || self.read_ahead_max_bytes == 0 {
+            return None;
+        }
+        Some((
+            self.read_ahead_min_bytes,
+            self.read_ahead_max_bytes.max(self.read_ahead_min_bytes),
+        ))
     }
 }
 
@@ -148,12 +183,111 @@ struct State {
     ranges_supported: bool,
 }
 
+/// Retained read-ahead windows. Head, tail and the playback position
+/// are the live set in practice; four leaves one spare for a seek
+/// target without retaining unbounded history. Worst-case retention
+/// is `MAX_WINDOWS * read_ahead_max_bytes` (4 MiB by default).
+const MAX_WINDOWS: usize = 4;
+
+struct Window {
+    start: u64,
+    bytes: Arc<[u8]>,
+    /// Size asked for, before EOF/server capping shortened it:
+    /// the base the next sequential window doubles from.
+    requested: usize,
+}
+
+impl Window {
+    fn end(&self) -> u64 {
+        self.start + self.bytes.len() as u64
+    }
+
+    fn contains(&self, offset: u64) -> bool {
+        offset >= self.start && offset < self.end()
+    }
+}
+
+#[derive(Default)]
+struct ReadAhead {
+    /// Least-recently-used first.
+    windows: VecDeque<Window>,
+    /// End of the last window consumed to its boundary; a miss
+    /// exactly there is the sequential refill that grows the window.
+    sequential_end: Option<u64>,
+    /// Size of the window that ended at `sequential_end`.
+    last_window_bytes: usize,
+}
+
+impl ReadAhead {
+    /// Window size for a miss at `offset`: double the previous
+    /// window (capped) when the reader walked sequentially into
+    /// this miss, otherwise restart at the minimum so a seek or a
+    /// probe does not pull a megabyte it may never read.
+    fn window_bytes(&self, offset: u64, bounds: (usize, usize)) -> usize {
+        let (min, max) = bounds;
+        // A retained window ending exactly here is the strongest
+        // sequential signal and survives head/tail interleaving
+        // overwriting `sequential_end`; that field covers the
+        // evicted-window and large-read cases.
+        let previous = self
+            .windows
+            .iter()
+            .find(|w| w.end() == offset)
+            .map(|w| w.requested)
+            .or_else(|| {
+                (self.sequential_end == Some(offset) && self.last_window_bytes > 0)
+                    .then_some(self.last_window_bytes)
+            });
+        match previous {
+            Some(previous) => previous.saturating_mul(2).clamp(min, max),
+            None => min,
+        }
+    }
+
+    fn lookup(&mut self, offset: u64) -> Option<Window> {
+        let index = self.windows.iter().position(|w| w.contains(offset))?;
+        let window = self.windows.remove(index)?;
+        let hit = Window {
+            start: window.start,
+            bytes: window.bytes.clone(),
+            requested: window.requested,
+        };
+        self.windows.push_back(window);
+        Some(hit)
+    }
+
+    fn insert(&mut self, start: u64, bytes: Arc<[u8]>, requested: usize) {
+        self.sequential_end = Some(start + bytes.len() as u64);
+        self.last_window_bytes = requested;
+        // A refetch of the same range replaces the stale copy;
+        // merely overlapping windows (concurrent misses) are both
+        // kept, bounded by the LRU cap, so neither evicts the
+        // other's head region.
+        self.windows.retain(|w| w.start != start);
+        self.windows.push_back(Window {
+            start,
+            bytes,
+            requested,
+        });
+        while self.windows.len() > MAX_WINDOWS {
+            self.windows.pop_front();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.windows.clear();
+        self.sequential_end = None;
+        self.last_window_bytes = 0;
+    }
+}
+
 pub struct HttpRangeReader {
     agent: ureq::Agent,
     config: HttpConfig,
     hook: Option<Arc<dyn Reunrestrict>>,
     state: RwLock<State>,
     refresh_lock: Mutex<()>,
+    read_ahead: Mutex<ReadAhead>,
 }
 
 impl std::fmt::Debug for HttpRangeReader {
@@ -197,6 +331,7 @@ impl HttpRangeReader {
                 ranges_supported: true,
             }),
             refresh_lock: Mutex::new(()),
+            read_ahead: Mutex::new(ReadAhead::default()),
         };
         // Probe: one byte (or 416 for an empty file) reveals the total.
         let fetched = reader.fetch_range(0, 1)?;
@@ -248,8 +383,16 @@ impl HttpRangeReader {
             status,
             message: err.to_string(),
         })?;
-        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        st.url = fresh.clone();
+        {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            st.url = fresh.clone();
+        }
+        // The fresh URL is only validated by total length; cached
+        // windows came from the stale one and must not outlive it.
+        self.read_ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         Ok(fresh)
     }
 
@@ -490,18 +633,83 @@ impl RangeReader for HttpRangeReader {
             return Ok(0);
         }
         let want = buf.len().min((len - offset) as usize);
+        let bounds = self.config.read_ahead_bounds();
         let mut filled = 0usize;
         while filled < want {
-            let fetched = self.fetch_range(offset + filled as u64, want - filled)?;
+            let pos = offset + filled as u64;
+            let remaining = want - filled;
+            if let Some(bounds) = bounds {
+                // Cache hit: serve without a GET. The lock is only
+                // held for the lookup; the copy runs on the Arc.
+                let hit = self
+                    .read_ahead
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .lookup(pos);
+                if let Some(window) = hit {
+                    let from = (pos - window.start) as usize;
+                    let n = (window.bytes.len() - from).min(remaining);
+                    buf[filled..filled + n].copy_from_slice(&window.bytes[from..from + n]);
+                    filled += n;
+                    if from + n == window.bytes.len() {
+                        // Consumed to the window boundary: the miss
+                        // that follows is a sequential refill, so it
+                        // may grow. Record it here, where the
+                        // boundary was actually reached by reading.
+                        let mut ahead = self.read_ahead.lock().unwrap_or_else(|e| e.into_inner());
+                        ahead.sequential_end = Some(window.end());
+                        ahead.last_window_bytes = window.requested.clamp(bounds.0, bounds.1);
+                    }
+                    continue;
+                }
+            }
+            // Miss. A read at least one minimum window large already
+            // amortises its GET, so fetch it exactly and retain
+            // nothing; a small read fetches a whole window and
+            // retains the tail for the steps that follow. The fetch
+            // runs outside the cache lock, so a slow window never
+            // blocks hits on other windows; two threads missing the
+            // same range may both fetch it, which the next insert
+            // deduplicates.
+            let window_bytes = match bounds {
+                Some(bounds) if remaining < bounds.0 => Some(
+                    self.read_ahead
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .window_bytes(pos, bounds),
+                ),
+                _ => None,
+            };
+            let fetch_len = match window_bytes {
+                Some(window) => window.max(remaining).min((len - pos) as usize),
+                None => remaining,
+            };
+            let fetched = self.fetch_range(pos, fetch_len)?;
             if fetched.bytes.is_empty() {
                 break;
             }
-            let n = fetched.bytes.len().min(want - filled);
+            let n = fetched.bytes.len().min(remaining);
             buf[filled..filled + n].copy_from_slice(&fetched.bytes[..n]);
             filled += n;
             if !fetched.ranges_supported {
                 let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                 st.ranges_supported = false;
+            }
+            if let Some(window) = window_bytes {
+                // Retain even a server-capped short window: its
+                // bytes are already paid for, and the refill at its
+                // end still counts as sequential.
+                self.read_ahead
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(pos, Arc::from(fetched.bytes.into_boxed_slice()), window);
+            } else if let Some(bounds) = bounds {
+                // A large exact read proves sequential consumption
+                // just as a window does: the small read after it
+                // starts at the ceiling instead of the minimum.
+                let mut ahead = self.read_ahead.lock().unwrap_or_else(|e| e.into_inner());
+                ahead.sequential_end = Some(pos + fetched.bytes.len() as u64);
+                ahead.last_window_bytes = bounds.1;
             }
         }
         Ok(filled)
@@ -599,10 +807,25 @@ mod tests {
         (
             HttpConfig {
                 sleeper,
+                // Exact-range tests pin one GET per read; the
+                // read-ahead tests opt back into the default window.
+                read_ahead_min_bytes: 0,
                 ..HttpConfig::default()
             },
             delays,
         )
+    }
+
+    fn read_ahead_config() -> HttpConfig {
+        let (sleeper, _) = recording_sleeper();
+        HttpConfig {
+            sleeper,
+            ..HttpConfig::default()
+        }
+    }
+
+    fn big_data(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
     }
 
     fn data() -> Vec<u8> {
@@ -955,6 +1178,149 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn read_ahead_turns_small_sequential_reads_into_window_gets() {
+        // The demux-cluster shape: hundreds of small sequential
+        // reads. 700 x 512 B used to be 700 GETs; the window grows
+        // 256 KiB -> 512 KiB and covers it in two.
+        let data = big_data(2 * 1024 * 1024);
+        let (base, log) = serve(range_handler(data.clone()), 3);
+        let reader = HttpRangeReader::open(format!("{base}/f"), read_ahead_config(), None).unwrap();
+        let mut buf = [0u8; 512];
+        for step in 0..700usize {
+            let offset = step * 512;
+            assert_eq!(reader.read_at(offset as u64, &mut buf).unwrap(), 512);
+            assert_eq!(&buf[..], &data[offset..offset + 512], "step {step}");
+        }
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "/f range=bytes=0-0".to_string(),
+                "/f range=bytes=0-262143".to_string(),
+                "/f range=bytes=262144-786431".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_ahead_grows_to_ceiling_and_resets_on_seek() {
+        let data = big_data(3 * 1024 * 1024);
+        let (base, log) = serve(range_handler(data.clone()), 6);
+        let reader = HttpRangeReader::open(format!("{base}/f"), read_ahead_config(), None).unwrap();
+        let mut byte = [0u8; 1];
+        // Walk window boundary to boundary: 256 KiB, 512 KiB, then
+        // the 1 MiB ceiling twice.
+        for offset in [0u64, 262_144, 786_432, 1_835_008] {
+            assert_eq!(reader.read_at(offset, &mut byte).unwrap(), 1);
+            assert_eq!(byte[0], data[offset as usize]);
+        }
+        // A miss away from the sequential end restarts at 256 KiB
+        // (here clamped by EOF), it does not pull another megabyte.
+        assert_eq!(reader.read_at(3_000_000, &mut byte).unwrap(), 1);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "/f range=bytes=0-0".to_string(),
+                "/f range=bytes=0-262143".to_string(),
+                "/f range=bytes=262144-786431".to_string(),
+                "/f range=bytes=786432-1835007".to_string(),
+                "/f range=bytes=1835008-2883583".to_string(),
+                "/f range=bytes=3000000-3145727".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_ahead_retains_head_and_tail_windows() {
+        let data = big_data(2 * 1024 * 1024);
+        let (base, log) = serve(range_handler(data.clone()), 3);
+        let reader = HttpRangeReader::open(format!("{base}/f"), read_ahead_config(), None).unwrap();
+        let mut buf = [0u8; 100];
+        let tail = data.len() as u64 - 1_000;
+        for offset in [0u64, tail, 1_000, tail + 500, 2_000] {
+            assert_eq!(reader.read_at(offset, &mut buf).unwrap(), 100);
+            assert_eq!(
+                &buf[..],
+                &data[offset as usize..offset as usize + 100],
+                "offset {offset}"
+            );
+        }
+        assert_eq!(log.lock().unwrap().len(), 3, "probe + head + tail GETs");
+    }
+
+    #[test]
+    fn large_read_bypasses_window_and_seeds_ceiling() {
+        let data = big_data(2 * 1024 * 1024);
+        let (base, log) = serve(range_handler(data.clone()), 3);
+        let reader = HttpRangeReader::open(format!("{base}/f"), read_ahead_config(), None).unwrap();
+        let mut buf = vec![0u8; 300_000];
+        assert_eq!(reader.read_at(0, &mut buf).unwrap(), 300_000);
+        assert_eq!(&buf[..], &data[..300_000]);
+        // The small read right after it is sequential, so its
+        // window starts at the 1 MiB ceiling, not the minimum.
+        let mut byte = [0u8; 1];
+        assert_eq!(reader.read_at(300_000, &mut byte).unwrap(), 1);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "/f range=bytes=0-0".to_string(),
+                "/f range=bytes=0-299999".to_string(),
+                "/f range=bytes=300000-1348575".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn reunrestrict_clears_cached_windows() {
+        // Same length, different bytes per URL: a stale window
+        // would serve the old resource's bytes after the refresh.
+        let len = 2 * 1024 * 1024usize;
+        let old_calls = Arc::new(AtomicUsize::new(0));
+        let handler: Handler = {
+            let old_calls = old_calls.clone();
+            Arc::new(move |path, range| {
+                if path == "/old" && old_calls.fetch_add(1, Ordering::SeqCst) > 1 {
+                    return (410, vec![], vec![]);
+                }
+                let spec = range.strip_prefix("bytes=").unwrap_or("0-0");
+                let (start, end) = spec.split_once('-').unwrap();
+                let start: u64 = start.parse().unwrap();
+                let end: u64 = end.parse::<u64>().unwrap().min(len as u64 - 1);
+                let shift = if path == "/new" { 1usize } else { 0 };
+                let body = (start as usize..=end as usize)
+                    .map(|i| ((i + shift) % 251) as u8)
+                    .collect();
+                (
+                    206,
+                    vec![(
+                        "Content-Range".to_string(),
+                        format!("bytes {start}-{end}/{len}"),
+                    )],
+                    body,
+                )
+            })
+        };
+        // probe + far window on /old, expired /old, head window on
+        // /new, far window refetched on /new.
+        let (base, log) = serve(handler, 5);
+        let hook: Arc<dyn Reunrestrict> = {
+            let fresh = format!("{base}/new");
+            Arc::new(move |_: &str, _: u16| Ok(fresh.clone()))
+        };
+        let reader =
+            HttpRangeReader::open(format!("{base}/old"), read_ahead_config(), Some(hook)).unwrap();
+        let mut byte = [0u8; 1];
+        reader.read_at(1_500_000, &mut byte).unwrap();
+        assert_eq!(byte[0], (1_500_000usize % 251) as u8);
+        reader.read_at(0, &mut byte).unwrap();
+        assert_eq!(byte[0], 1, "fresh URL bytes");
+        // Inside the previously cached far window: must refetch
+        // from the fresh URL, not serve the stale window.
+        reader.read_at(1_500_100, &mut byte).unwrap();
+        assert_eq!(byte[0], ((1_500_100usize + 1) % 251) as u8);
+        assert_eq!(log.lock().unwrap().len(), 5);
     }
 
     #[test]

@@ -134,7 +134,9 @@ impl TorrentSession for FakeSession {
                 path: path.clone(),
                 len: bytes.len() as u64,
                 offset,
-                padding: path.starts_with(".pad/") || path.contains("/.pad/"),
+                padding: path.starts_with(".pad/")
+                    || path.contains("/.pad/")
+                    || telaneutra_source::is_legacy_padding_path(path),
             });
             offset += bytes.len() as u64;
             data.extend_from_slice(bytes);
