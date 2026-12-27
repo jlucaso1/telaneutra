@@ -53,6 +53,15 @@ impl Volume {
         };
     }
 
+    /// Set gain and mute with no ramp: stream start, where the
+    /// remembered volume must apply from the first frame instead
+    /// of ramping down from unity.
+    pub fn set_gain_immediate(&mut self, gain: f32, muted: bool) {
+        self.set_gain(gain);
+        self.muted = muted;
+        self.current = self.target_gain();
+    }
+
     /// Set user gain from decibels (`0 dB` = unity, `-inf` or below
     /// -60 dB = silence).
     pub fn set_gain_db(&mut self, db: f32) {

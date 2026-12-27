@@ -4,10 +4,14 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Playback pipeline glue: source range reader -> Matroska demux -> decoder -> vsync scheduler -> present feedback"
+description = "Playback pipeline glue: source range reader -> Matroska demux -> decoder -> vsync scheduler -> present feedback; selected audio track demuxed for the host audio path"
 
 
 [dependencies]
 telaneutra-source = { path = "../telaneutra-source", default-features = false }
 telaneutra-video = { path = "../telaneutra-video", default-features = false }
 telaneutra-decode = { path = "../telaneutra-decode", default-features = false }
+# Audio codec identity for track selection (which Matroska CodecIDs
+# the host audio path can decode). Same libloading-only weight the
+# decode crate already pulls; no new external package.
+telaneutra-audio = { path = "../telaneutra-audio", default-features = false }

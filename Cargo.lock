@@ -2800,6 +2800,7 @@ dependencies = [
 name = "telaneutra-player"
 version = "0.1.0"
 dependencies = [
+ "telaneutra-audio",
  "telaneutra-decode",
  "telaneutra-source",
  "telaneutra-video",
@@ -2831,6 +2832,7 @@ dependencies = [
  "serde_json",
  "telaneutra-account",
  "telaneutra-addon",
+ "telaneutra-audio",
  "telaneutra-core",
  "telaneutra-decode",
  "telaneutra-player",

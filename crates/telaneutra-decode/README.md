@@ -20,7 +20,7 @@ instead, e.g.:
   --disable-encoders --disable-muxers --disable-demuxers \
   --disable-parsers --disable-bsfs --disable-protocols \
   --disable-filters --disable-indevs --disable-outdevs \
-  --enable-decoder=h264,hevc,av1,vp9 \
+  --enable-decoder=h264,hevc,av1,vp9,aac,ac3,eac3,dca,opus,flac,mp3 \
   --enable-vaapi --enable-vulkan \
   --enable-hwaccel=h264_vaapi,hevc_vaapi,av1_vaapi,vp9_vaapi,\
 h264_vulkan,hevc_vulkan,av1_vulkan,vp9_vulkan
@@ -33,7 +33,10 @@ system sonames are tried newest first.
 
 ## Scope
 
-- Decoders: H.264, HEVC, AV1, VP9 (looked up by name).
+- Decoders: H.264, HEVC, AV1, VP9 (looked up by name). The same
+  build serves telaneutra-audio, whose decode set is AAC, AC-3,
+  E-AC-3, DTS (`dca`), Opus, FLAC and MP3 — all LGPL native
+  decoders, included in the configure line above.
 - Frames: NV12/P010 direct, `yuv420p` → I420, planar 10-bit → P010,
   copied into owned telaneutra-video `FrameLayout` allocations.
 - Hwaccel (VAAPI/Vulkan Video, any accel declared with a

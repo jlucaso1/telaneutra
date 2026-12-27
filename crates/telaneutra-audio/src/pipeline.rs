@@ -3,7 +3,8 @@
 //! ```text
 //! AudioDecoder (FFmpeg, dynamic LGPL)     or any PcmBuffer source
 //!   -> remix (channel count) -> resample (rate + drift slew)
-//!   -> volume/mute (ramped) -> SPSC ring buffer
+//!   -> SPSC ring buffer -> volume/mute (ramped, at pump time so
+//!      a mute lands within one device period, not one ring)
 //!   -> pump() -> AudioOutput (ALSA / null / declared backends)
 //!        ^ MasterClockFeed observes rendered position, estimates
 //!          drift ppm, and slews the resampler to compensate
@@ -181,7 +182,8 @@ impl<O: AudioOutput> AudioPipeline<O> {
         self.consumer.buffered_frames()
     }
 
-    /// Push one decoded PCM buffer: remix, resample, volume, ring.
+    /// Push one decoded PCM buffer: remix, resample, ring.
+    /// Volume is applied later, at pump time.
     /// Input format may differ from the output format and may change
     /// between pushes (stream switch); the resampler is rebuilt on
     /// change, keeping the drift slew.
@@ -217,25 +219,24 @@ impl<O: AudioOutput> AudioPipeline<O> {
             self.resampler = Some(resampler);
             self.resampler_input = Some(pcm.format);
         }
-        let mut converted = self
+        let converted = self
             .resampler
             .as_mut()
             .expect("resampler just built")
             .process(samples);
-        self.queue(&mut converted, frames_in)
+        self.queue(&converted, frames_in)
     }
 
     /// Flush the resampler tail into the ring (end of stream).
     pub fn flush_input(&mut self) -> PushReport {
-        let mut tail = match self.resampler.as_mut() {
+        let tail = match self.resampler.as_mut() {
             Some(resampler) => resampler.flush(),
             None => Vec::new(),
         };
-        self.queue(&mut tail, 0)
+        self.queue(&tail, 0)
     }
 
-    fn queue(&mut self, converted: &mut [f32], frames_in: usize) -> PushReport {
-        self.volume.apply(converted, self.output_format.channels());
+    fn queue(&mut self, converted: &[f32], frames_in: usize) -> PushReport {
         let offered = converted.len() / self.output_format.samples_per_frame();
         let queued = self.producer.write(converted);
         let dropped = offered - queued;
@@ -344,6 +345,13 @@ impl<O: AudioOutput> AudioPipeline<O> {
         let total = real_frames + silence_frames;
         let mut written = 0;
         if total > 0 {
+            // Gain at the last moment: ring contents stay
+            // unscaled, so volume/mute changes apply to the
+            // next period instead of after the ring drains.
+            self.volume.apply(
+                &mut self.scratch[..total * channels],
+                self.output_format.channels(),
+            );
             written = self.output.write(&self.scratch[..total * channels])?;
         }
         // The output accepting fewer frames than offered (partial
@@ -394,6 +402,28 @@ impl<O: AudioOutput> AudioPipeline<O> {
     /// Drain the output (wait for queued device frames to render).
     pub fn drain_output(&mut self) -> Result<(), AudioError> {
         self.output.drain()
+    }
+
+    /// Discard device-queued frames (seek / track switch). Pair
+    /// with [`AudioPipeline::reanchor`], which clears the ring;
+    /// this clears what already left it.
+    pub fn flush_output(&mut self) -> Result<(), AudioError> {
+        self.output.flush()
+    }
+
+    /// Resume after a pause: re-anchor the master clock at the
+    /// frozen rendered position (ring and counters kept), so the
+    /// pause gap is not read as drift. The host stops pumping
+    /// while paused; the device drains and underruns to silence.
+    pub fn resume(&mut self, now: MonotonicInstant) {
+        let latency = self.output.latency_frames();
+        self.clock.resume(latency, now);
+    }
+
+    /// Media timestamp rendered so far, device latency subtracted:
+    /// what the host feeds the player's `observe_audio`.
+    pub fn rendered_pts(&self) -> Timestamp {
+        self.clock.rendered_pts(self.output.latency_frames())
     }
 }
 

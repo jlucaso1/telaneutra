@@ -15,8 +15,10 @@
 
 use telaneutra_account::{Descriptor, LibraryItem as AccountItem, Password};
 use telaneutra_core::{
-    AddonRef, HardwareDecoding, LanguageCode, Library, Preferences, Theme, Title,
+    AddonRef, HardwareDecoding, LanguageCode, Library, Preferences, Theme, Title, Volume,
 };
+
+use crate::audio::AudioStatus;
 
 use crate::i18n::{Locale, Strings, fill};
 use telaneutra_video::time::TimeDelta;
@@ -161,6 +163,14 @@ pub enum Input {
     SeekForward,
     /// Playback: cycle subtitle track (C in the shell).
     CycleSubtitle,
+    /// Playback: cycle audio track (A in the shell).
+    CycleAudio,
+    /// Playback: mute/unmute (M in the shell).
+    ToggleMute,
+    /// Playback: volume up (+ in the shell).
+    VolumeUp,
+    /// Playback: volume down (- in the shell).
+    VolumeDown,
     /// Playback: stop and leave the player (S in the shell).
     StopPlayback,
 }
@@ -447,6 +457,10 @@ pub enum PlaybackAction {
     SeekForward,
     /// Cycle subtitle track.
     CycleSubtitle,
+    /// Cycle audio track.
+    CycleAudio,
+    /// Mute/unmute.
+    ToggleMute,
     /// Stop and return to the stream list.
     Stop,
 }
@@ -979,6 +993,8 @@ pub struct App {
     installing: bool,
     streams: Option<StreamsState>,
     playback: Option<PlaybackState>,
+    /// Session mute state (not persisted; volume is).
+    muted: bool,
     return_screen: Screen,
     email_field: TextField,
     password_field: TextField,
@@ -1011,6 +1027,7 @@ impl App {
             installing: false,
             streams: None,
             playback: None,
+            muted: false,
             return_screen: Screen::Home,
             email_field: TextField::default(),
             password_field: TextField::default(),
@@ -1713,6 +1730,36 @@ impl App {
             None if snap.subtitle_tracks.is_empty() => strings.no_subtitle_tracks.to_owned(),
             None => strings.off.to_owned(),
         });
+        let audio_detail = snapshot.map_or_else(String::new, |snap| match &snap.audio {
+            Some(AudioStatus::Playing {
+                track,
+                codec,
+                backend,
+            }) => {
+                let language = snap
+                    .audio_tracks
+                    .iter()
+                    .find(|t| t.number == *track)
+                    .and_then(|t| t.language.clone())
+                    .unwrap_or_default();
+                format!(
+                    "track {track} {language} {} via {}",
+                    codec.name(),
+                    backend.name()
+                )
+            }
+            Some(AudioStatus::Unavailable(notice)) => notice.to_string(),
+            None if snap.audio_tracks.is_empty() => strings.no_audio_tracks.to_owned(),
+            None => strings.off.to_owned(),
+        });
+        let volume_detail = if self.muted {
+            strings.off.to_owned()
+        } else {
+            format!(
+                "{}%",
+                (self.preferences.volume.get() * 100.0).round() as i32
+            )
+        };
         let stop_detail = snapshot
             .and_then(|snap| snap.notice.clone())
             .unwrap_or_default();
@@ -1736,6 +1783,20 @@ impl App {
                 label: strings.subtitles.to_owned(),
                 detail: subtitle_detail,
                 kind: RowKind::PlaybackAction(PlaybackAction::CycleSubtitle),
+            },
+            Row {
+                label: strings.audio.to_owned(),
+                detail: audio_detail,
+                kind: RowKind::PlaybackAction(PlaybackAction::CycleAudio),
+            },
+            Row {
+                label: if self.muted {
+                    strings.unmute.to_owned()
+                } else {
+                    strings.mute.to_owned()
+                },
+                detail: volume_detail,
+                kind: RowKind::PlaybackAction(PlaybackAction::ToggleMute),
             },
             Row {
                 label: strings.stop.to_owned(),
@@ -1894,8 +1955,36 @@ impl App {
             | Input::SeekBack
             | Input::SeekForward
             | Input::CycleSubtitle
+            | Input::CycleAudio
+            | Input::ToggleMute
+            | Input::VolumeUp
+            | Input::VolumeDown
             | Input::StopPlayback => Vec::new(),
         }
+    }
+
+    fn toggle_mute(&mut self) -> Vec<Command> {
+        self.muted = !self.muted;
+        vec![Command::Playback(PlaybackCommand::SetVolume {
+            volume: self.preferences.volume.get(),
+            muted: self.muted,
+        })]
+    }
+
+    fn adjust_volume(&mut self, delta: f32) -> Vec<Command> {
+        let volume = (self.preferences.volume.get() + delta).clamp(0.0, 1.0);
+        if let Ok(volume) = Volume::new(volume) {
+            self.preferences.volume = volume;
+        }
+        // Adjusting volume unmutes: the user asked to hear it.
+        self.muted = false;
+        vec![
+            Command::Playback(PlaybackCommand::SetVolume {
+                volume: self.preferences.volume.get(),
+                muted: false,
+            }),
+            Command::SavePreferences(self.preferences.clone()),
+        ]
     }
 
     fn handle_playback_input(&mut self, input: Input) -> Vec<Command> {
@@ -1920,6 +2009,12 @@ impl App {
             Input::CycleSubtitle => {
                 vec![Command::Playback(PlaybackCommand::CycleSubtitle)]
             }
+            Input::CycleAudio => {
+                vec![Command::Playback(PlaybackCommand::CycleAudio)]
+            }
+            Input::ToggleMute => self.toggle_mute(),
+            Input::VolumeUp => self.adjust_volume(0.05),
+            Input::VolumeDown => self.adjust_volume(-0.05),
             Input::StopPlayback | Input::Back => self.leave_playback(),
             // Chips are content rows; nav targets do not exist on
             // the playback surface and are ignored.
@@ -2218,8 +2313,15 @@ impl App {
                             .as_str()
                             .to_owned(),
                     ),
+                    // Audio follows the interface language
+                    // preference (dubbed track when the release
+                    // carries one); decodability still outranks it
+                    // in the player's selection.
+                    audio_language: Some(self.preferences.language.as_str().to_owned()),
+                    volume: self.preferences.volume.get(),
                     hardware: self.preferences.hardware_decoding,
                 };
+                self.muted = false;
                 self.last_choice = Some((choice.clone(), options.clone()));
                 self.playback = Some(PlaybackState {
                     title: choice.title.clone(),
@@ -2243,6 +2345,10 @@ impl App {
                 PlaybackAction::CycleSubtitle => {
                     vec![Command::Playback(PlaybackCommand::CycleSubtitle)]
                 }
+                PlaybackAction::CycleAudio => {
+                    vec![Command::Playback(PlaybackCommand::CycleAudio)]
+                }
+                PlaybackAction::ToggleMute => self.toggle_mute(),
                 PlaybackAction::Stop => self.leave_playback(),
             },
             RowKind::UrlField | RowKind::InstallButton => self.submit_install(),
@@ -3076,7 +3182,8 @@ mod tests {
             commands.as_slice(),
             [Command::Playback(PlaybackCommand::Open { .. })]
         ));
-        assert_eq!(app.content_rows().len(), 5);
+        // Pause, seek back/forward, subtitles, audio, mute, stop.
+        assert_eq!(app.content_rows().len(), 7);
 
         // Direct playback inputs map to engine commands.
         assert!(matches!(
@@ -3091,6 +3198,27 @@ mod tests {
             app.handle_input(Input::CycleSubtitle).as_slice(),
             [Command::Playback(PlaybackCommand::CycleSubtitle)]
         ));
+        assert!(matches!(
+            app.handle_input(Input::CycleAudio).as_slice(),
+            [Command::Playback(PlaybackCommand::CycleAudio)]
+        ));
+        assert!(matches!(
+            app.handle_input(Input::ToggleMute).as_slice(),
+            [Command::Playback(PlaybackCommand::SetVolume {
+                muted: true,
+                ..
+            })]
+        ));
+        // Volume adjust unmutes, persists, and reaches the engine.
+        let commands = app.handle_input(Input::VolumeDown);
+        assert!(matches!(
+            commands.as_slice(),
+            [
+                Command::Playback(PlaybackCommand::SetVolume { muted: false, .. }),
+                Command::SavePreferences(_)
+            ]
+        ));
+        assert!((app.preferences.volume.get() - 0.95).abs() < 0.001);
 
         // Stop returns to the stream list; Back returns to Library.
         let commands = app.handle_input(Input::StopPlayback);

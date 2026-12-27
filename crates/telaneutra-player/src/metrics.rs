@@ -122,6 +122,25 @@ pub enum PlayerEvent {
         /// Selected track number.
         track: Option<u64>,
     },
+    /// Audio selection changed (`None` = off / no audio track).
+    /// `codec` is `None` when the selected track's CodecID is
+    /// outside the host decode set: the host surfaces that
+    /// instead of playing silence without a word.
+    AudioSelected {
+        /// Selected track number.
+        track: Option<u64>,
+        /// Decodable codec, when the decode set covers the track.
+        codec: Option<telaneutra_audio::AudioCodec>,
+    },
+    /// The selected audio track could not be prepared (its
+    /// CodecPrivate could not be read) or its packets could not
+    /// be read from the source. Video playback continues; this
+    /// event is the host's cue for a typed HUD notice. Emitted
+    /// once per selection/seek, not per packet.
+    AudioUnavailable {
+        /// What failed, human-readable.
+        reason: String,
+    },
     /// Audio clock observation disagreed beyond the snap threshold;
     /// the scheduler was re-anchored rather than slewed.
     ClockSnapped {
@@ -176,7 +195,13 @@ pub struct Metrics {
     pub packets_decoded: u64,
     /// Frames received from the decoder.
     pub frames_decoded: u64,
-    /// Audio packets demuxed and skipped (host audio path's domain).
+    /// Selected-track audio packets demuxed into the host queue.
+    pub audio_packets_demuxed: u64,
+    /// Selected-track audio packets dropped (host queue full,
+    /// payload unreadable, or entirely before a seek target).
+    /// Counted, never silent.
+    pub audio_packets_dropped: u64,
+    /// Non-selected audio packets demuxed and skipped unread.
     pub audio_packets_skipped: u64,
     /// Subtitle cues received from the selected track.
     pub subtitle_cues_received: u64,
@@ -224,6 +249,8 @@ impl Default for Metrics {
             packets_demuxed: 0,
             packets_decoded: 0,
             frames_decoded: 0,
+            audio_packets_demuxed: 0,
+            audio_packets_dropped: 0,
             audio_packets_skipped: 0,
             subtitle_cues_received: 0,
             subtitle_cues_dropped: 0,

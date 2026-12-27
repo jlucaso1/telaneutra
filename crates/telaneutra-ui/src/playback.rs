@@ -6,11 +6,19 @@
 //!   torrent session (librqbit / fake) ─► TorrentReader ─┐              │
 //!   HTTP range reader (URL streams) ────────────────────┼─► AnyPlayer ─┤ pump/vsync
 //!   injected reader (local/test) ───────────────────────┘              │
+//!        selected audio packets ─► audio thread (decode/output)       │
+//!        rendered pts ◄──────────── observe_audio (master clock)      │
 //!                                                                      ▼
 //! shell ◄── PlaybackEvent::Frame { seq, pts, RGBA } ◄── frame_to_rgba(ticket)
 //! shell ──► PlaybackCommand::PresentAck { seq } ──► complete_present (loop closed)
-//! shell ◄── PlaybackEvent::Snapshot (state/position/buffered/TTFF/stalls/cue)
+//! shell ◄── PlaybackEvent::Snapshot (state/position/buffered/TTFF/stalls/cue/audio)
 //! ```
+//!
+//! Audio runs on its own thread ([`crate::audio`]) because device
+//! writes block for a period; this thread only drains demuxed
+//! packets into it, forwards pause/seek/volume, and feeds its
+//! rendered position back as the master clock. Audio failure is a
+//! typed snapshot status, never a playback failure.
 //!
 //! Why a thread of its own, not the worker: the worker blocks on addon
 //! and account HTTP; the player must pump and answer vsync on a cadence
@@ -35,9 +43,12 @@ use std::time::{Duration, Instant};
 
 use telaneutra_core::HardwareDecoding;
 use telaneutra_player::{
-    AnyPlayer, BufferPolicy, DecoderFactory, FfmpegDecoderFactory, HwPolicy, Metrics, PlayerConfig,
-    PlayerEvent, PresentTicket, PumpOutcome, StateKind, SubtitlePolicy, TrackSummary, VsyncOutcome,
+    AnyPlayer, AudioPolicy, BufferPolicy, DecoderFactory, FfmpegDecoderFactory, HwPolicy, Metrics,
+    PlayerConfig, PlayerEvent, PresentTicket, PumpOutcome, StateKind, SubtitlePolicy, TrackSummary,
+    VsyncOutcome,
 };
+
+use crate::audio::{AudioConfig, AudioHandle, AudioNotice, AudioStatus};
 use telaneutra_source::{HttpConfig, HttpRangeReader, InfoHash, RangeReader};
 use telaneutra_torrent::{
     FileSelection, TorrentHandle, TorrentInput, TorrentSession, TorrentStats,
@@ -296,12 +307,18 @@ pub fn preview_detail() -> crate::app::WorkDetail {
 
 /// Playback preferences snapshot taken when a stream is opened, so a
 /// settings change mid-stream never reconfigures a live player.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OpenOptions {
     /// Show subtitles by default.
     pub subtitles_enabled: bool,
     /// Preferred subtitle language tag, when known.
     pub subtitle_language: Option<String>,
+    /// Preferred audio language tag, when known. A decodable
+    /// track in this language beats the container default; an
+    /// undecodable one does not (audible beats silent).
+    pub audio_language: Option<String>,
+    /// Output volume, 0.0..=1.0, from preferences.
+    pub volume: f32,
     /// Hardware decoding preference.
     pub hardware: HardwareDecoding,
 }
@@ -311,6 +328,8 @@ impl Default for OpenOptions {
         Self {
             subtitles_enabled: true,
             subtitle_language: None,
+            audio_language: None,
+            volume: 1.0,
             hardware: HardwareDecoding::Auto,
         }
     }
@@ -345,6 +364,15 @@ pub enum PlaybackCommand {
     },
     /// Cycle subtitle selection: off -> each track -> off.
     CycleSubtitle,
+    /// Cycle audio selection: each track -> off -> first track.
+    CycleAudio,
+    /// Set output volume/mute for the live session.
+    SetVolume {
+        /// User gain, 0.0..=1.0.
+        volume: f32,
+        /// Mute engaged.
+        muted: bool,
+    },
     /// Stop and close the session. No event follows; the app already
     /// knows it asked.
     Stop,
@@ -377,6 +405,12 @@ impl fmt::Debug for PlaybackCommand {
                 .field("position", position)
                 .finish(),
             Self::CycleSubtitle => f.write_str("CycleSubtitle"),
+            Self::CycleAudio => f.write_str("CycleAudio"),
+            Self::SetVolume { volume, muted } => f
+                .debug_struct("SetVolume")
+                .field("volume", volume)
+                .field("muted", muted)
+                .finish(),
             Self::Stop => f.write_str("Stop"),
             Self::PresentAck {
                 seq,
@@ -425,6 +459,13 @@ pub struct Snapshot {
     pub cue: Option<String>,
     /// Selected subtitle track number, when any.
     pub subtitle_track: Option<u64>,
+    /// Audio state: playing (track/codec/backend) or the typed
+    /// reason it is not. `None` = no audio track / audio off.
+    pub audio: Option<AudioStatus>,
+    /// Selected audio track number, when any.
+    pub audio_track: Option<u64>,
+    /// Audio tracks the container offers (shared like subtitles).
+    pub audio_tracks: Arc<[TrackSummary]>,
     /// Subtitle tracks the container offers. Shared, not cloned per
     /// snapshot: the list never changes within a session.
     pub subtitle_tracks: Arc<[TrackSummary]>,
@@ -478,6 +519,10 @@ pub struct EngineDeps<F: DecoderFactory> {
     /// Builds the decoder factory on first open (FFmpeg load in
     /// production). Called again on the next open after a failure.
     pub make_decoder: Box<dyn FnMut() -> Result<F, String> + Send>,
+    /// Spawns the audio thread for a selected, decodable track.
+    /// Production opens the real device; tests inject a null
+    /// output. Never called for streams without decodable audio.
+    pub make_audio: Box<dyn FnMut(AudioConfig, Instant) -> AudioHandle + Send>,
 }
 
 /// Spawn the production engine: librqbit torrent session (feature
@@ -496,6 +541,7 @@ pub fn spawn(
             make_decoder: Box::new(|| {
                 FfmpegDecoderFactory::load().map_err(|e| format!("FFmpeg unavailable: {e}"))
             }),
+            make_audio: Box::new(AudioHandle::spawn),
         },
     )
 }
@@ -542,6 +588,19 @@ struct Session<F: DecoderFactory> {
     title: String,
     duration: Option<Timestamp>,
     subtitle_tracks: Arc<[TrackSummary]>,
+    audio_tracks: Arc<[TrackSummary]>,
+    /// Audio thread, when a decodable track is selected. `None`
+    /// for no-audio streams (zero cost) and undecodable selections
+    /// (status override below carries the typed reason).
+    audio: Option<AudioHandle>,
+    /// Typed audio status when there is no thread to ask.
+    audio_status: Option<AudioStatus>,
+    /// Volume/mute in effect, kept for track switches/respawns.
+    volume: f32,
+    muted: bool,
+    /// Last audio notice shown, so a persistent failure notifies
+    /// once instead of overwriting every later notice.
+    last_audio_notice: Option<String>,
     pending: Option<Pending>,
     notice: Option<String>,
     convert_errors: u64,
@@ -672,7 +731,7 @@ impl<F: DecoderFactory> Engine<F> {
             PlaybackCommand::CycleSubtitle => {
                 if let Some(session) = &mut self.session {
                     let next =
-                        next_subtitle(session.player.selected_subtitle(), &session.subtitle_tracks);
+                        next_track(session.player.selected_subtitle(), &session.subtitle_tracks);
                     match session.player.select_subtitle(next) {
                         Ok(()) => {
                             session.notice = Some(match next {
@@ -682,6 +741,26 @@ impl<F: DecoderFactory> Engine<F> {
                         }
                         Err(error) => session.notice = Some(format!("Subtitles: {error}")),
                     }
+                }
+                self.snapshot(true);
+            }
+            PlaybackCommand::CycleAudio => {
+                let now = self.now();
+                self.cycle_audio(now);
+                self.snapshot(true);
+            }
+            PlaybackCommand::SetVolume { volume, muted } => {
+                if let Some(session) = &mut self.session {
+                    session.volume = volume.clamp(0.0, 1.0);
+                    session.muted = muted;
+                    if let Some(audio) = &session.audio {
+                        audio.set_volume(session.volume, muted);
+                    }
+                    session.notice = Some(if muted {
+                        "Muted".to_owned()
+                    } else {
+                        format!("Volume {}%", (session.volume * 100.0).round() as i32)
+                    });
                 }
                 self.snapshot(true);
             }
@@ -728,7 +807,96 @@ impl<F: DecoderFactory> Engine<F> {
         }
         if let Err(error) = session.player.seek(target, now) {
             session.notice = Some(format!("Seek failed: {error}"));
+        } else if let Some(audio) = &session.audio {
+            // Discard queued/ring/device audio of the old
+            // position; post-seek packets re-anchor the clock.
+            // Channel order puts Flush before the packets the
+            // next tick drains.
+            audio.flush();
         }
+    }
+
+    /// Cycle audio track selection and rewire the audio thread
+    /// to match: switch in place when a thread exists, spawn
+    /// when the new track is the first decodable one, stop when
+    /// audio turns off. An undecodable track keeps the thread
+    /// (it publishes the typed notice) or, without one, records
+    /// the status override.
+    fn cycle_audio(&mut self, now: MonotonicInstant) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if session.audio_tracks.is_empty() {
+            session.notice = Some("No audio tracks".to_owned());
+            return;
+        }
+        let current = session.player.selected_audio().map(|a| a.track.number);
+        let next = next_track(current, &session.audio_tracks);
+        if let Err(error) = session.player.select_audio(next, now) {
+            session.notice = Some(format!("Audio: {error}"));
+            return;
+        }
+        let selected = session.player.selected_audio().cloned();
+        match selected {
+            Some(selected) if selected.codec.is_some() => {
+                let config = AudioConfig {
+                    selected: selected.clone(),
+                    volume: session.volume,
+                    muted: session.muted,
+                };
+                match &session.audio {
+                    Some(audio) => audio.switch(config),
+                    None => {
+                        session.audio = Some((self.deps.make_audio)(config, self.epoch));
+                    }
+                }
+                session.audio_status = None;
+                // If playback is already running, the switched
+                // thread must render immediately, not wait for
+                // the next state transition.
+                if session.player.state() == StateKind::Playing
+                    && let Some(audio) = &session.audio
+                {
+                    audio.resume();
+                }
+                session.notice = Some(format!(
+                    "Audio: track {} ({}{})",
+                    selected.track.number,
+                    selected.codec.map(|codec| codec.name()).unwrap_or_default(),
+                    selected
+                        .track
+                        .language
+                        .as_deref()
+                        .map(|language| format!(", {language}"))
+                        .unwrap_or_default()
+                ));
+            }
+            Some(selected) => {
+                let notice = AudioNotice::UnsupportedCodec {
+                    codec_id: selected.track.codec_id.clone(),
+                };
+                match &session.audio {
+                    Some(audio) => audio.switch(AudioConfig {
+                        selected,
+                        volume: session.volume,
+                        muted: session.muted,
+                    }),
+                    None => {
+                        session.audio_status = Some(AudioStatus::Unavailable(notice.clone()));
+                    }
+                }
+                session.notice = Some(notice.to_string());
+            }
+            None => {
+                if let Some(audio) = &mut session.audio {
+                    audio.stop();
+                }
+                session.audio = None;
+                session.audio_status = None;
+                session.notice = Some("Audio off".to_owned());
+            }
+        }
+        session.last_audio_notice = None;
     }
 
     /// Close the live session, returning its torrent hash (if any)
@@ -742,6 +910,9 @@ impl<F: DecoderFactory> Engine<F> {
                 session
                     .player
                     .complete_present(pending.ticket, PresentFeedback::dropped(), now);
+        }
+        if let Some(audio) = &mut session.audio {
+            audio.stop();
         }
         session.player.stop();
         let hash = session.handle.as_ref().map(|handle| handle.info_hash());
@@ -837,9 +1008,34 @@ impl<F: DecoderFactory> Engine<F> {
             }
             return Err(format!("open failed: {error}"));
         }
-        let (duration, subtitle_tracks) = match player.media() {
-            Some(media) => (media.duration, Arc::from(media.subtitle_tracks.clone())),
-            None => (None, Arc::from([])),
+        let (duration, subtitle_tracks, audio_tracks) = match player.media() {
+            Some(media) => (
+                media.duration,
+                Arc::from(media.subtitle_tracks.clone()),
+                Arc::from(media.audio_tracks.clone()),
+            ),
+            None => (None, Arc::from([]), Arc::from([])),
+        };
+        // Spawn the audio thread only for a selected, decodable
+        // track. An undecodable selection is a typed status with
+        // no thread and no device held; no audio track is silence
+        // by container design, also with no thread.
+        let (audio, audio_status) = match player.selected_audio() {
+            Some(selected) if selected.codec.is_some() => {
+                let config = AudioConfig {
+                    selected: selected.clone(),
+                    volume: options.volume,
+                    muted: false,
+                };
+                (Some((self.deps.make_audio)(config, self.epoch)), None)
+            }
+            Some(selected) => (
+                None,
+                Some(AudioStatus::Unavailable(AudioNotice::UnsupportedCodec {
+                    codec_id: selected.track.codec_id.clone(),
+                })),
+            ),
+            None => (None, None),
         };
         Ok(Session {
             player,
@@ -847,6 +1043,12 @@ impl<F: DecoderFactory> Engine<F> {
             title: choice.title.clone(),
             duration,
             subtitle_tracks,
+            audio_tracks,
+            audio,
+            audio_status,
+            volume: options.volume,
+            muted: false,
+            last_audio_notice: None,
             pending: None,
             notice: None,
             convert_errors: 0,
@@ -980,6 +1182,48 @@ impl<F: DecoderFactory> Engine<F> {
                     close = true;
                 }
             }
+            if !close {
+                // Audio wiring, every tick: hand demuxed packets
+                // to the audio thread, follow player state
+                // transitions (render only while Playing), and
+                // feed rendered position back as the master clock
+                // before the vsync decision below.
+                let packets = session.player.take_audio_packets();
+                if let Some(audio) = &session.audio {
+                    audio.send_packets(packets);
+                    let state = session.player.state();
+                    if state == StateKind::Playing && session.last_state != StateKind::Playing {
+                        audio.resume();
+                    } else if state != StateKind::Playing
+                        && session.last_state == StateKind::Playing
+                    {
+                        audio.pause();
+                    }
+                    if state == StateKind::Playing
+                        && let Some(rendered) = audio.rendered_pts()
+                    {
+                        session.player.observe_audio(now, rendered);
+                    }
+                    // Typed audio failure surfaces once per
+                    // distinct notice; recovery announces itself.
+                    match audio.status() {
+                        Some(AudioStatus::Unavailable(notice)) => {
+                            let text = notice.to_string();
+                            if session.last_audio_notice.as_deref() != Some(&text) {
+                                session.last_audio_notice = Some(text.clone());
+                                session.notice = Some(text);
+                            }
+                        }
+                        Some(AudioStatus::Playing { codec, backend, .. }) => {
+                            if session.last_audio_notice.take().is_some() {
+                                session.notice =
+                                    Some(format!("Audio: {} via {}", codec.name(), backend.name()));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
             // Present at most one unacked frame. Only ask the
             // scheduler when a present is possible: while a frame
             // is unacked, or not playing, on_vsync can only say
@@ -1078,6 +1322,13 @@ impl<F: DecoderFactory> Engine<F> {
             metrics: session.player.metrics(now),
             cue: session.player.active_cue(now).map(|cue| cue.text),
             subtitle_track: session.player.selected_subtitle(),
+            audio: session
+                .audio
+                .as_ref()
+                .and_then(|audio| audio.status())
+                .or_else(|| session.audio_status.clone()),
+            audio_track: session.player.selected_audio().map(|a| a.track.number),
+            audio_tracks: Arc::clone(&session.audio_tracks),
             subtitle_tracks: Arc::clone(&session.subtitle_tracks),
             torrent: session.handle.as_ref().map(|handle| handle.stats()),
             notice: session.notice.clone(),
@@ -1149,6 +1400,9 @@ fn player_config(options: &OpenOptions) -> PlayerConfig {
         },
         _ => config.hw,
     };
+    config.audio = AudioPolicy::Auto {
+        preferred_languages: options.audio_language.iter().cloned().collect(),
+    };
     config.subtitles = if options.subtitles_enabled {
         SubtitlePolicy::Auto {
             preferred_languages: options.subtitle_language.iter().cloned().collect(),
@@ -1171,7 +1425,7 @@ fn clamp_seek(target: Timestamp, duration: Option<Timestamp>) -> Timestamp {
     }
 }
 
-fn next_subtitle(current: Option<u64>, tracks: &[TrackSummary]) -> Option<u64> {
+fn next_track(current: Option<u64>, tracks: &[TrackSummary]) -> Option<u64> {
     if tracks.is_empty() {
         return None;
     }
@@ -1207,6 +1461,7 @@ fn notice_for(event: &PlayerEvent) -> Option<String> {
             Some(format!("First frame in {}ms", ttff.as_nanos() / 1_000_000))
         }
         PlayerEvent::ClockSnapped { .. } => Some("Audio clock snapped".to_owned()),
+        PlayerEvent::AudioUnavailable { reason } => Some(format!("Audio unavailable: {reason}")),
         _ => None,
     }
 }
@@ -1473,11 +1728,13 @@ mod tests {
             enabled: true,
             default: false,
             forced: false,
+            sample_rate: None,
+            channels: None,
         };
         let tracks = vec![track(3), track(4)];
-        assert_eq!(next_subtitle(None, &tracks), Some(3));
-        assert_eq!(next_subtitle(Some(3), &tracks), Some(4));
-        assert_eq!(next_subtitle(Some(4), &tracks), None);
-        assert_eq!(next_subtitle(None, &[]), None);
+        assert_eq!(next_track(None, &tracks), Some(3));
+        assert_eq!(next_track(Some(3), &tracks), Some(4));
+        assert_eq!(next_track(Some(4), &tracks), None);
+        assert_eq!(next_track(None, &[]), None);
     }
 }

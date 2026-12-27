@@ -172,6 +172,14 @@ pub struct Strings {
     pub theme_dark: &'static str,
     /// `Subtitles`
     pub subtitles: &'static str,
+    /// `Audio`
+    pub audio: &'static str,
+    /// `no audio tracks`
+    pub no_audio_tracks: &'static str,
+    /// `Mute`
+    pub mute: &'static str,
+    /// `Unmute`
+    pub unmute: &'static str,
     /// `Autoplay next episode`
     pub autoplay_next: &'static str,
     /// `Hardware decoding`
@@ -361,6 +369,10 @@ pub static EN: Strings = Strings {
     theme_light: "light",
     theme_dark: "dark",
     subtitles: "Subtitles",
+    audio: "Audio",
+    no_audio_tracks: "no audio tracks",
+    mute: "Mute",
+    unmute: "Unmute",
     autoplay_next: "Autoplay next episode",
     hardware_decoding: "Hardware decoding",
     telemetry: "Telemetry",
@@ -431,7 +443,7 @@ pub static EN: Strings = Strings {
     esc_back: "Esc back",
     buffering: "Buffering...",
     seeking: "Seeking...",
-    playback_hint: "Space play/pause  Left/Right seek  C subtitles  S stop  Esc back",
+    playback_hint: "Space play/pause  Left/Right seek  C subtitles  A audio  M mute  +/- volume  S stop  Esc back",
     hud_metrics: "ttff {ttff}  stalls {stalls} ({seconds}s)  frames {frames} dropped {dropped}  {backend}",
     hud_torrent: "peers {peers}  down {rate} MB/s  {pct}%  pieces {have}/{total}",
     ffmpeg_download: "Download LGPL FFmpeg ({mb} MB) to enable playback",
@@ -472,6 +484,10 @@ pub static PT: Strings = Strings {
     theme_light: "claro",
     theme_dark: "escuro",
     subtitles: "Legendas",
+    audio: "Áudio",
+    no_audio_tracks: "sem faixas de áudio",
+    mute: "Silenciar",
+    unmute: "Reativar som",
     autoplay_next: "Reproduzir próximo episódio",
     hardware_decoding: "Decodificação por hardware",
     telemetry: "Telemetria",
@@ -542,7 +558,7 @@ pub static PT: Strings = Strings {
     esc_back: "Esc voltar",
     buffering: "Carregando...",
     seeking: "Buscando...",
-    playback_hint: "Espaço reproduz/pausa  Esq/Dir busca  C legendas  S para  Esc volta",
+    playback_hint: "Espaço reproduz/pausa  Esq/Dir busca  C legendas  A áudio  M silencia  +/- volume  S para  Esc volta",
     hud_metrics: "ttff {ttff}  travadas {stalls} ({seconds}s)  quadros {frames} descartados {dropped}  {backend}",
     hud_torrent: "peers {peers}  down {rate} MB/s  {pct}%  peças {have}/{total}",
     ffmpeg_download: "Baixar FFmpeg LGPL ({mb} MB) para reproduzir",

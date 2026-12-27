@@ -29,6 +29,7 @@ use telaneutra_core::HardwareDecoding;
 use telaneutra_player::{FfmpegDecoderFactory, StateKind};
 use telaneutra_source::{InfoHash, MemoryReader, RangeReader, Result as SourceResult, SourceError};
 use telaneutra_torrent::{CacheConfig, FakeSession, FakeTorrent, TorrentConfig};
+use telaneutra_ui::audio::{AudioDeps, AudioHandle, AudioStatus};
 use telaneutra_ui::playback::{
     ChoiceSource, EngineDeps, OpenOptions, PlaybackCommand, PlaybackConfig, PlaybackEvent,
     Snapshot, StreamChoice, spawn_with,
@@ -279,6 +280,25 @@ fn spawn_engine(
             make_decoder: Box::new(|| {
                 FfmpegDecoderFactory::load().map_err(|e| format!("FFmpeg unavailable: {e}"))
             }),
+            // Real AAC decode through the provisioned FFmpeg,
+            // rendered into the null sink: no device needed, and
+            // the snapshot must report Playing.
+            make_audio: Box::new(|config, epoch| {
+                let production = AudioDeps::production();
+                AudioHandle::spawn_with(
+                    config,
+                    epoch,
+                    AudioDeps {
+                        make_decoder: production.make_decoder,
+                        open_output: Box::new(|| {
+                            Ok(Box::new(telaneutra_audio::NullOutput::new(
+                                telaneutra_audio::StreamFormat::stereo_48k(),
+                            ))
+                                as Box<dyn telaneutra_audio::AudioOutput>)
+                        }),
+                    },
+                )
+            }),
         },
     )
 }
@@ -287,6 +307,8 @@ fn options() -> OpenOptions {
     OpenOptions {
         subtitles_enabled: true,
         subtitle_language: Some("por".to_owned()),
+        audio_language: Some("por".to_owned()),
+        volume: 1.0,
         hardware: HardwareDecoding::Off,
     }
 }
@@ -355,6 +377,12 @@ fn torrent_mkv_plays_pauses_seeks_and_stops_headless() {
         snapshot.torrent,
     );
     assert!(snapshot.metrics.ttff.is_some(), "TTFF must be measured");
+    // Audio is wired end to end: the AAC track was selected,
+    // demuxed, decoded and is rendering into the null sink.
+    harness.until("audio playing", Duration::from_secs(10), |h| {
+        matches!(h.last_snapshot().audio, Some(AudioStatus::Playing { .. }))
+            && h.last_snapshot().metrics.audio_packets_demuxed > 0
+    });
     assert!(snapshot.subtitle_track.is_some(), "por subtitle selected");
     assert!(snapshot.torrent.is_some(), "torrent stats in snapshot");
     assert!(harness.last_center.is_some());

@@ -1,6 +1,6 @@
 //! Player configuration: buffer thresholds in seconds of media,
-//! subtitle policy, hardware policy, and the bounds that keep every
-//! pump terminating.
+//! subtitle/audio policy, hardware policy, and the bounds that keep
+//! every pump terminating.
 
 use telaneutra_video::color::{Cicp, OutputColorState};
 use telaneutra_video::scheduler::SchedulerConfig;
@@ -120,6 +120,37 @@ impl Default for SubtitlePolicy {
     }
 }
 
+/// Which audio track to demux for the host audio path when a
+/// stream opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioPolicy {
+    /// No audio: packets are counted and skipped unread, exactly
+    /// like an unselected track. Zero audio cost.
+    Off,
+    /// Pick by decodability first (an audible track beats a silent
+    /// preferred-language one), then preferred language tags (as
+    /// stored in the container, e.g. `por`, `eng`; matching is
+    /// case-insensitive and accepts a prefix in either direction,
+    /// so `pt` matches `pt-BR`), then the container default, then
+    /// the first enabled audio track. See
+    /// [`crate::select_audio_track`].
+    Auto {
+        /// Preferred language tags, most preferred first.
+        preferred_languages: Vec<String>,
+    },
+    /// Select exactly this track number; opening fails typed when
+    /// the container has no such audio track.
+    Track(u64),
+}
+
+impl Default for AudioPolicy {
+    fn default() -> Self {
+        Self::Auto {
+            preferred_languages: Vec::new(),
+        }
+    }
+}
+
 /// Everything the player needs decided up front.
 #[derive(Debug, Clone)]
 pub struct PlayerConfig {
@@ -140,6 +171,8 @@ pub struct PlayerConfig {
     pub hw: HwPolicy,
     /// Subtitle selection at open.
     pub subtitles: SubtitlePolicy,
+    /// Audio track selection at open.
+    pub audio: AudioPolicy,
     /// Hard bound on demux/decode steps in one pump call, so a
     /// hostile stream or a misbehaving decoder cannot spin the host
     /// loop forever. Exhaustion is reported, not hidden.
@@ -161,6 +194,7 @@ impl Default for PlayerConfig {
             },
             hw: HwPolicy::default(),
             subtitles: SubtitlePolicy::default(),
+            audio: AudioPolicy::default(),
             max_pump_steps: 512,
         }
     }

@@ -27,6 +27,7 @@ struct Loaded {
     delay: DelayFn,
     prepare: PcmFn,
     drain: PcmFn,
+    drop_frames: PcmFn,
     close: PcmFn,
     recover: RecoverFn,
     strerror: StrerrorFn,
@@ -44,6 +45,7 @@ fn load() -> Result<(Arc<Loaded>, String), AudioError> {
         delay: sym!(lib, "libasound", "snd_pcm_delay", DelayFn),
         prepare: sym!(lib, "libasound", "snd_pcm_prepare", PcmFn),
         drain: sym!(lib, "libasound", "snd_pcm_drain", PcmFn),
+        drop_frames: sym!(lib, "libasound", "snd_pcm_drop", PcmFn),
         close: sym!(lib, "libasound", "snd_pcm_close", PcmFn),
         recover: sym!(lib, "libasound", "snd_pcm_recover", RecoverFn),
         strerror: sym!(lib, "libasound", "snd_strerror", StrerrorFn),
@@ -255,6 +257,31 @@ impl AudioOutput for AlsaOutput {
 
     fn written_frames(&self) -> u64 {
         self.written
+    }
+
+    fn flush(&mut self) -> Result<(), AudioError> {
+        // snd_pcm_drop stops playback and discards queued frames
+        // immediately; prepare re-arms the device for the next
+        // write. Either failing is typed, never silent.
+        // SAFETY: live handle from snd_pcm_open.
+        let rc = unsafe { (self.loaded.drop_frames)(self.pcm) };
+        if rc < 0 {
+            return Err(AudioError::OutputFailed {
+                backend: Backend::Alsa,
+                code: rc,
+                message: self.loaded.error_text(rc),
+            });
+        }
+        // SAFETY: live handle, just dropped.
+        let rc = unsafe { (self.loaded.prepare)(self.pcm) };
+        if rc < 0 {
+            return Err(AudioError::OutputFailed {
+                backend: Backend::Alsa,
+                code: rc,
+                message: self.loaded.error_text(rc),
+            });
+        }
+        Ok(())
     }
 
     fn drain(&mut self) -> Result<(), AudioError> {

@@ -33,6 +33,9 @@ telaneutra-account = { path = "../telaneutra-account", default-features = false 
 # telaneutra-addon/telaneutra-account already pull: libloading only (FFmpeg is
 # dlopen'ed, never linked). telaneutra-video itself has zero dependencies.
 telaneutra-player = { path = "../telaneutra-player", default-features = false }
+# Audio decode/output for the selected track (dlopen'ed FFmpeg +
+# PipeWire/ALSA/WASAPI, same libloading-only weight as decode).
+telaneutra-audio = { path = "../telaneutra-audio", default-features = false }
 telaneutra-video = { path = "../telaneutra-video", default-features = false }
 # RangeReader trait + HTTP range reader for URL streams. ureq/serde
 # are already in the tree via telaneutra-addon/telaneutra-account.

@@ -374,6 +374,17 @@ impl AudioOutput for PipeWireOutput {
         }
     }
 
+    fn flush(&mut self) -> Result<(), AudioError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.flush()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match self._never {}
+        }
+    }
+
     fn drain(&mut self) -> Result<(), AudioError> {
         #[cfg(target_os = "linux")]
         {

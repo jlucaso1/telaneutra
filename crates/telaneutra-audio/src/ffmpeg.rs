@@ -1,6 +1,7 @@
 //! Decode-only FFmpeg binding for audio, loaded dynamically.
 //!
-//! Same rules as telaneutra-decode, applied to AAC/Opus/FLAC/MP3:
+//! Same rules as telaneutra-decode, applied to the torrent audio set
+//! (AAC/AC-3/E-AC-3/DTS/Opus/FLAC/MP3):
 //!
 //! * **No link-time FFmpeg.** `libavcodec`/`libavutil` are dlopen'ed
 //!   at runtime; the crate builds and tests with no FFmpeg present,
@@ -11,20 +12,24 @@
 //!   The classification rule is identical to telaneutra-decode's; it is
 //!   duplicated (30 lines, unit-tested) rather than making audio
 //!   depend on the video decoder crate.
-//! * **Decoders by name** (`aac`/`opus`/`flac`/`mp3`), never by
-//!   numeric codec id. All four are LGPL native decoders, so a
+//! * **Decoders by name** (`aac`/`ac3`/`eac3`/`dca`/`opus`/`flac`/`mp3`), never by
+//!   numeric codec id. All are LGPL native decoders, so a
 //!   selective LGPL build can carry exactly this set.
 //! * **Frames land as interleaved `f32`.** Sample format is read by
 //!   name (`av_get_sample_fmt_name`); `u8`/`s16`/`s32`/`flt`/`dbl`,
 //!   packed or planar, convert; anything else (e.g. `s64p`) is
 //!   [`AudioError::UnsupportedSampleFormat`] naming the format.
-//! * **Rate/channels are container-declared.** Only the stable
-//!   `AVFrame` prefix (data, linesize, `nb_samples`, format, pts —
-//!   the same prefix telaneutra-decode relies on, ABI-gated to FFmpeg
-//!   4.4–9.x) is read directly; sample rate and channel count sit
-//!   outside it, so the caller declares them from the container
-//!   (Matroska track header) and planar plane count is cross-checked
-//!   against the declaration.
+//! * **Rate is container-declared, channels are decoder-truth.**
+//!   Only the stable `AVFrame` prefix (data, linesize, `nb_samples`,
+//!   format, pts — the same prefix telaneutra-decode relies on,
+//!   ABI-gated to FFmpeg 4.4–9.x) is read directly; sample rate sits
+//!   outside it, so the caller declares it from the container
+//!   (Matroska track header). For planar frames the plane count
+//!   *is* in the prefix and wins over the declared channel count:
+//!   containers routinely declare the wrong count (DTS-HD MA
+//!   signalled 8, core decoded 6; HE-AAC PS), and refusing the
+//!   frame would silence a playable track. Packed frames carry no
+//!   plane count, so they use the declaration.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -205,8 +210,9 @@ pub struct AudioDecoderConfig {
     /// AudioSpecificConfig, OpusHead, FLAC STREAMINFO), if the
     /// stream carries one.
     pub extradata: Option<Vec<u8>>,
-    /// Container-declared stream format. Decoded frames are checked
-    /// against the channel count and labelled with this rate.
+    /// Container-declared stream format. Decoded frames are
+    /// labelled with this rate; planar frames report their actual
+    /// plane count as channels when it differs (see module docs).
     pub format: StreamFormat,
     /// Stream timebase as `(numerator, denominator)` seconds per
     /// tick, when the caller wants packet pts converted to
@@ -412,19 +418,22 @@ impl AudioDecoder {
                 name: name.clone(),
                 raw: raw.format,
             })?;
+        let mut format = format;
         let samples = if planar {
-            // Cross-check plane count against the declared channels:
-            // a mismatch means the container lied or the stream
-            // changed shape mid-flight; refuse instead of guessing.
+            // Plane count is decoder truth and wins over the
+            // container declaration (see module docs); the pipeline
+            // remixes whatever arrives. Only an absurd count is
+            // refused, via the same format validation as any stream.
             let planes = raw.plane_count();
-            if planes != channels {
-                return Err(AudioError::ReceiveFailed {
-                    code: 0,
-                    message: format!(
-                        "planar frame has {planes} planes, container declared {channels} channels"
-                    ),
-                });
-            }
+            format = StreamFormat::new(
+                format.sample_rate(),
+                u16::try_from(planes).unwrap_or(u16::MAX),
+            )
+            .map_err(|_| AudioError::ReceiveFailed {
+                code: 0,
+                message: format!("planar frame has {planes} planes"),
+            })?;
+            let channels = planes;
             let mut planes_bytes = Vec::with_capacity(channels);
             for channel in 0..channels {
                 let ptr = raw.plane_ptr(channel);
@@ -1326,7 +1335,7 @@ mod tests {
         // with the verdict.
         match probe_system() {
             Ok(report) => {
-                assert_eq!(report.decoders.len(), 4);
+                assert_eq!(report.decoders.len(), AudioCodec::ALL.len());
                 match Ffmpeg::load() {
                     Ok(_) => {
                         assert!(report.verdict.is_accepted());

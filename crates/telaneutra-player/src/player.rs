@@ -30,8 +30,12 @@
 //!
 //! Audio is the master clock ([`telaneutra_video::AudioMasterClock`]): the
 //! host audio path reports rendered position through
-//! `observe_audio`, and video scheduling follows it. Audio packets
-//! are demuxed and counted here; decoding them is the host's domain.
+//! `observe_audio`, and video scheduling follows it. The selected
+//! audio track (see [`crate::AudioPolicy`]) is demuxed here into a
+//! bounded packet queue the host drains with `take_audio_packets`;
+//! decoding and output are the host's domain, and an audio failure
+//! never stops video — it is counted and evented
+//! ([`PlayerEvent::AudioUnavailable`]).
 
 use std::collections::VecDeque;
 use std::marker::PhantomData;
@@ -50,8 +54,8 @@ use telaneutra_video::reader::RangeReader as DemuxRangeReader;
 use telaneutra_video::scheduler::VsyncAction;
 use telaneutra_video::time::{MonotonicInstant, TimeDelta, Timestamp};
 
-use crate::config::PlayerConfig;
-use crate::config::SubtitlePolicy;
+use crate::audio::{AudioPacket, SelectedAudio, select_audio_track};
+use crate::config::{AudioPolicy, PlayerConfig, SubtitlePolicy};
 use crate::decoder::{
     DecodeBackend, DecodeFailure, DecodedFrame, DecoderFactory, DecoderRequest, EncodedPacket,
     HwPolicy, HwRequest, ReceiveStep, SendStep, VideoDecoder,
@@ -343,12 +347,94 @@ enum NextPacket {
     Packet(EncodedPacket),
     Eos,
     WouldBlock,
+    /// One cluster of audio catch-up demuxed (track switch);
+    /// no video packet was produced.
+    AudioCatchup,
 }
 
 enum QueueResult {
     Queued,
     Dropped,
     Backpressure,
+}
+
+/// Build the selected-audio record for `summary`, reading its
+/// CodecPrivate from the source. Failure is a reason string, not
+/// a player error: audio preparation must not stop video.
+fn selected_audio_for<R: SourceRangeReader>(
+    demuxer: &MatroskaDemuxer<SourceReader<R>>,
+    summary: TrackSummary,
+) -> Result<SelectedAudio, String> {
+    let codec = telaneutra_audio::AudioCodec::from_matroska_id(&summary.codec_id);
+    let range = demuxer
+        .tracks()
+        .iter()
+        .find(|track| track.number == summary.number)
+        .and_then(|track| track.codec_private);
+    // CodecPrivate for audio is a config record (tens of bytes);
+    // 64 KiB is generous headroom, not a payload channel.
+    let codec_private = match range {
+        Some(range) => Some(
+            demuxer
+                .reader()
+                .read_range(range, 64 * 1024)
+                .map_err(|err| format!("audio CodecPrivate unreadable: {err}"))?,
+        ),
+        None => None,
+    };
+    Ok(SelectedAudio {
+        track: summary,
+        codec,
+        codec_private,
+    })
+}
+
+/// A track's declared default frame duration, when sane.
+fn track_frame_duration<R: SourceRangeReader>(
+    demuxer: &MatroskaDemuxer<SourceReader<R>>,
+    number: u64,
+) -> Option<TimeDelta> {
+    demuxer
+        .tracks()
+        .iter()
+        .find(|track| track.number == number)
+        .and_then(|track| track.default_duration_ns)
+        .filter(|&ns| ns > 0 && ns <= i64::MAX as u64)
+        .map(|ns| TimeDelta::from_nanos(ns as i64))
+}
+
+/// Bound on compressed audio queued for the host. The pump only
+/// demuxes as far ahead as the video buffer target (seconds), so
+/// a host draining every tick never approaches this; the cap is
+/// what keeps a host that never drains (or a hostile stream)
+/// from growing the queue without bound. Overflow drops packets
+/// counted, never blocks video.
+const MAX_AUDIO_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Audio catch-up after a runtime track switch.
+///
+/// The demux cursor runs seconds ahead of the playhead (the
+/// video buffer target), so a newly selected track's packets
+/// would otherwise start that far in the future and render
+/// ahead of the video. Instead the cursor rewinds to the
+/// cluster containing the playhead and demuxes only the new
+/// track's packets, skipping everything else unread, until it
+/// reaches the saved demux point — which is then restored
+/// exactly (cluster, block/frame indices, cursor), so video
+/// and subtitle demux never re-reads or duplicates a block.
+struct AudioCatchup {
+    /// Playhead at switch time; packets entirely before it are
+    /// preroll-dropped.
+    from: Timestamp,
+    /// Cluster offset of the saved demux point.
+    stop_offset: u64,
+    /// Block/frame index within that cluster where normal
+    /// demux resumes; catch-up stops before re-reading them.
+    stop_block: usize,
+    stop_frame: usize,
+    resume_cursor: Option<u64>,
+    resume_cluster: Option<Cluster>,
+    resume_eos_demux: bool,
 }
 
 struct Session<R: SourceRangeReader, D> {
@@ -362,6 +448,14 @@ struct Session<R: SourceRangeReader, D> {
     color: ColorDescription,
     frame_duration: Option<TimeDelta>,
     selected_subtitle: Option<u64>,
+    selected_audio: Option<SelectedAudio>,
+    audio_frame_duration: Option<TimeDelta>,
+    audio_queue: VecDeque<AudioPacket>,
+    audio_queue_bytes: usize,
+    /// `AudioUnavailable` already emitted for this selection/seek;
+    /// packet read failures after the first are only counted.
+    audio_error_reported: bool,
+    audio_catchup: Option<AudioCatchup>,
     scheduler: VsyncScheduler,
     pool: FramePool,
     clock: AudioMasterClock,
@@ -604,6 +698,12 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
             enabled: track.enabled,
             default: track.default,
             forced: track.forced,
+            sample_rate: track
+                .audio
+                .and_then(|a| a.sampling_frequency)
+                .filter(|rate| *rate > 0.0 && *rate <= u32::MAX as f64)
+                .map(|rate| rate.round() as u32),
+            channels: track.audio.and_then(|a| a.channels),
         };
         let media = MediaInfo {
             duration: demuxer.duration(),
@@ -632,6 +732,37 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         }
         let selected_subtitle =
             select_subtitle_track(&media.subtitle_tracks, &self.config.subtitles);
+        if let AudioPolicy::Track(number) = self.config.audio
+            && !media.audio_tracks.iter().any(|t| t.number == number)
+        {
+            return Err(PlayerError::UnknownAudioTrack(number));
+        }
+        // Audio preparation failure (unreadable CodecPrivate) does
+        // not fail the open: video plays, the host gets
+        // AudioUnavailable and shows a notice.
+        let mut audio_unavailable: Option<String> = None;
+        let (selected_audio, audio_frame_duration) =
+            match select_audio_track(&media.audio_tracks, &self.config.audio) {
+                Some(number) => {
+                    let summary = media
+                        .audio_tracks
+                        .iter()
+                        .find(|t| t.number == number)
+                        .cloned();
+                    match summary.map(|summary| selected_audio_for(&demuxer, summary)) {
+                        Some(Ok(selected)) => {
+                            let duration = track_frame_duration(&demuxer, number);
+                            (Some(selected), duration)
+                        }
+                        Some(Err(reason)) => {
+                            audio_unavailable = Some(reason);
+                            (None, None)
+                        }
+                        None => (None, None),
+                    }
+                }
+                None => (None, None),
+            };
         let color = video_track
             .video
             .and_then(|v| v.colour)
@@ -677,6 +808,12 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
             color,
             frame_duration,
             selected_subtitle,
+            selected_audio,
+            audio_frame_duration,
+            audio_queue: VecDeque::new(),
+            audio_queue_bytes: 0,
+            audio_error_reported: false,
+            audio_catchup: None,
             scheduler: VsyncScheduler::new(self.config.scheduler),
             pool: FramePool::new(self.config.frame_pool_capacity),
             clock: AudioMasterClock::new(self.config.sample_rate, Timestamp::ZERO, now),
@@ -716,6 +853,20 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                 track: selected_subtitle,
             });
         }
+        if let Some(session) = &self.session
+            && !session.media.audio_tracks.is_empty()
+        {
+            self.events.push(PlayerEvent::AudioSelected {
+                track: session.selected_audio.as_ref().map(|a| a.track.number),
+                codec: session.selected_audio.as_ref().and_then(|a| a.codec),
+            });
+        }
+        if let Some(reason) = audio_unavailable {
+            self.events.push(PlayerEvent::AudioUnavailable { reason });
+            if let Some(session) = &mut self.session {
+                session.audio_error_reported = true;
+            }
+        }
         self.events.push(PlayerEvent::BufferingStarted {
             reason: BufferReason::Initial,
             buffered: TimeDelta::ZERO,
@@ -742,6 +893,12 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         session.pending_frame = None;
         session.sent_meta.clear();
         session.cues.clear();
+        session.audio_queue.clear();
+        session.audio_queue_bytes = 0;
+        session.audio_error_reported = false;
+        // A seek supersedes any switch catch-up; its saved
+        // demux point belongs to the pre-seek position.
+        session.audio_catchup = None;
         session.buffered_until = None;
         session.last_queued_pts = None;
         session.current_cluster = None;
@@ -940,17 +1097,24 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                 outcome.budget_exhausted = true;
                 break;
             }
-            let (has_pending_frame, decoder_eos, draining, has_pending_input, queued) =
-                match &self.session {
-                    Some(session) => (
-                        session.pending_frame.is_some(),
-                        session.decoder_eos,
-                        session.draining,
-                        session.pending_input.is_some(),
-                        session.scheduler.queued(),
-                    ),
-                    None => break,
-                };
+            let (
+                has_pending_frame,
+                decoder_eos,
+                draining,
+                has_pending_input,
+                queued,
+                audio_catchup,
+            ) = match &self.session {
+                Some(session) => (
+                    session.pending_frame.is_some(),
+                    session.decoder_eos,
+                    session.draining,
+                    session.pending_input.is_some(),
+                    session.scheduler.queued(),
+                    session.audio_catchup.is_some(),
+                ),
+                None => break,
+            };
             if has_pending_frame {
                 steps += 1;
                 match self.queue_pending_frame()? {
@@ -963,6 +1127,22 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                         outcome.backpressure = true;
                         break;
                     }
+                }
+            }
+            if audio_catchup {
+                // Track-switch catch-up outranks the buffer-full
+                // and decoder-EOS exits: the video buffer being
+                // full is exactly why the cursor is ahead. One
+                // cluster per step keeps the pump budget honest.
+                steps += 1;
+                match self.demux_next_packet()? {
+                    NextPacket::AudioCatchup => continue,
+                    NextPacket::WouldBlock => {
+                        outcome.would_block = true;
+                        break;
+                    }
+                    // Catch-up demux produces no video packet.
+                    NextPacket::Packet(_) | NextPacket::Eos => continue,
                 }
             }
             if decoder_eos {
@@ -994,6 +1174,7 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                         outcome.would_block = true;
                         break;
                     }
+                    NextPacket::AudioCatchup => {}
                 }
                 continue;
             }
@@ -1103,12 +1284,68 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         }
     }
 
+    /// End audio catch-up, restoring the saved demux point
+    /// exactly. No-op when no catch-up is active.
+    fn finish_audio_catchup(session: &mut Session<R, F::Decoder>) {
+        if let Some(catchup) = session.audio_catchup.take() {
+            session.cursor = catchup.resume_cursor;
+            session.current_cluster = catchup.resume_cluster;
+            session.block_index = catchup.stop_block;
+            session.frame_index = catchup.stop_frame;
+            session.eos_demux = catchup.resume_eos_demux;
+        }
+    }
+
     fn demux_next_packet(&mut self) -> Result<NextPacket, PlayerError> {
         loop {
             let Some(session) = &mut self.session else {
                 return Ok(NextPacket::Eos);
             };
             if session.current_cluster.is_none() {
+                if session.audio_catchup.is_some() {
+                    // Catch-up cluster load: reaching the saved
+                    // demux point (or the tail) restores it; a
+                    // demux failure abandons catch-up typed and
+                    // never stops video.
+                    let stop = session
+                        .audio_catchup
+                        .as_ref()
+                        .map(|c| (c.stop_offset, c.stop_block, c.stop_frame));
+                    match (session.eos_demux, session.cursor, stop) {
+                        (true, _, _) | (_, None, _) => {
+                            Self::finish_audio_catchup(session);
+                            return Ok(NextPacket::AudioCatchup);
+                        }
+                        (_, Some(cursor), Some((stop_offset, 0, 0))) if cursor >= stop_offset => {
+                            Self::finish_audio_catchup(session);
+                            return Ok(NextPacket::AudioCatchup);
+                        }
+                        (_, Some(cursor), _) => match session.demuxer.cluster_at(cursor) {
+                            Ok(cluster) => {
+                                session.cursor = cluster.next_offset;
+                                session.current_cluster = Some(cluster);
+                                session.block_index = 0;
+                                session.frame_index = 0;
+                            }
+                            Err(err) => {
+                                if let Some(fault) = session.demuxer.reader().take_fault()
+                                    && fault.is_transient()
+                                {
+                                    return Ok(NextPacket::WouldBlock);
+                                }
+                                Self::finish_audio_catchup(session);
+                                if !session.audio_error_reported {
+                                    session.audio_error_reported = true;
+                                    self.events.push(PlayerEvent::AudioUnavailable {
+                                        reason: format!("audio catch-up demux failed: {err}"),
+                                    });
+                                }
+                                return Ok(NextPacket::AudioCatchup);
+                            }
+                        },
+                    }
+                    continue;
+                }
                 if session.eos_demux {
                     return Ok(NextPacket::Eos);
                 }
@@ -1153,6 +1390,10 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
             };
             if session.block_index >= cluster.blocks.len() {
                 session.current_cluster = None;
+                if session.audio_catchup.is_some() {
+                    // One cluster per pump step.
+                    return Ok(NextPacket::AudioCatchup);
+                }
                 continue;
             }
             // Copy the block's scalar fields and frame range out:
@@ -1165,25 +1406,129 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
                 continue;
             }
             let frame_index = session.frame_index;
-            let (block_track, block_keyframe, block_frames, frame_range) = (
+            let (block_track, block_keyframe, block_frames, frame_range, cluster_offset) = (
                 block.track,
                 block.keyframe,
                 block.frames.len(),
                 block.frames[frame_index],
+                cluster.range.offset,
             );
             let frame_duration = block
                 .duration
                 .map(|d| TimeDelta::from_nanos(d.as_nanos() / block_frames.max(1) as i64))
-                .or(session.frame_duration);
+                .or_else(|| {
+                    // Laced-frame pts offsets use the block track's
+                    // own default duration, never the video track's.
+                    if block_track == session.video_track {
+                        session.frame_duration
+                    } else if session
+                        .selected_audio
+                        .as_ref()
+                        .is_some_and(|a| a.track.number == block_track)
+                    {
+                        session.audio_frame_duration
+                    } else {
+                        None
+                    }
+                });
             let pts = block.pts
                 + TimeDelta::from_nanos(
                     frame_duration.map(|d| d.as_nanos()).unwrap_or(0) * frame_index as i64,
                 );
 
+            if let Some(catchup) = &session.audio_catchup {
+                // Catch-up demuxes only the newly selected
+                // track; reaching the saved demux point restores
+                // it before anything is re-read.
+                let at_stop = cluster_offset > catchup.stop_offset
+                    || (cluster_offset == catchup.stop_offset
+                        && (session.block_index > catchup.stop_block
+                            || (session.block_index == catchup.stop_block
+                                && frame_index >= catchup.stop_frame)));
+                if at_stop {
+                    Self::finish_audio_catchup(session);
+                    return Ok(NextPacket::AudioCatchup);
+                }
+                let selected = session
+                    .selected_audio
+                    .as_ref()
+                    .map(|audio| audio.track.number);
+                if selected != Some(block_track) {
+                    session.block_index += 1;
+                    session.frame_index = 0;
+                    continue;
+                }
+            }
+
             if block_track != session.video_track {
-                // Non-video: audio is counted and skipped without
-                // reading payloads; the selected subtitle track is
-                // read into cues; everything else is skipped.
+                // Non-video: the selected audio track is demuxed
+                // into the host queue; other audio is counted and
+                // skipped without reading payloads; the selected
+                // subtitle track is read into cues; everything
+                // else is skipped.
+                let is_selected_audio = session
+                    .selected_audio
+                    .as_ref()
+                    .is_some_and(|a| a.track.number == block_track);
+                if is_selected_audio {
+                    // Preroll: packets entirely before the seek
+                    // target are dropped unread (audio frames need
+                    // no prediction warm-up, unlike video).
+                    let before_target = [
+                        session.preroll_until,
+                        session.audio_catchup.as_ref().map(|c| c.from),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|target| match frame_duration {
+                        Some(duration) => pts + duration <= target,
+                        // Unknown duration: a packet starting at
+                        // the target is the first audible one.
+                        None => pts < target,
+                    });
+                    let queue_full = session.audio_queue_bytes
+                        + usize::try_from(frame_range.len).unwrap_or(usize::MAX)
+                        > MAX_AUDIO_QUEUE_BYTES;
+                    if before_target || queue_full {
+                        self.metrics.audio_packets_dropped += 1;
+                        session.frame_index += 1;
+                        continue;
+                    }
+                    match session.demuxer.read_frame_range(frame_range) {
+                        Ok(data) => {
+                            session.frame_index += 1;
+                            self.metrics.audio_packets_demuxed += 1;
+                            session.audio_queue_bytes += data.len();
+                            session.audio_queue.push_back(AudioPacket {
+                                track: block_track,
+                                pts,
+                                duration: frame_duration,
+                                generation: self.generation,
+                                data,
+                            });
+                            continue;
+                        }
+                        Err(err) => {
+                            if let Some(fault) = session.demuxer.reader().take_fault()
+                                && fault.is_transient()
+                            {
+                                return Ok(NextPacket::WouldBlock);
+                            }
+                            // An unreadable audio packet drops
+                            // counted and evented once; video
+                            // playback continues.
+                            session.frame_index += 1;
+                            self.metrics.audio_packets_dropped += 1;
+                            if !session.audio_error_reported {
+                                session.audio_error_reported = true;
+                                self.events.push(PlayerEvent::AudioUnavailable {
+                                    reason: format!("audio packet unreadable: {err}"),
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let is_audio = session
                     .media
                     .audio_tracks
@@ -1513,6 +1858,140 @@ impl<F: DecoderFactory, R: SourceRangeReader> Core<F, R> {
         Ok(())
     }
 
+    fn select_audio(
+        &mut self,
+        track: Option<u64>,
+        now: MonotonicInstant,
+    ) -> Result<(), PlayerError> {
+        let position = self.position_at(now);
+        let Some(session) = &mut self.session else {
+            return Err(PlayerError::WrongState {
+                operation: "select audio",
+                state: self.state.name(),
+            });
+        };
+        if let Some(number) = track
+            && !session
+                .media
+                .audio_tracks
+                .iter()
+                .any(|t| t.number == number)
+        {
+            return Err(PlayerError::UnknownAudioTrack(number));
+        }
+        let current = session.selected_audio.as_ref().map(|a| a.track.number);
+        if current == track {
+            return Ok(());
+        }
+        // Queued packets belong to the old track. The generation
+        // is not bumped: present tickets stay valid, and packets
+        // carry their track number for the host. Catch-up below
+        // rewinds demux to the playhead for the new track.
+        session.audio_queue.clear();
+        session.audio_queue_bytes = 0;
+        session.audio_error_reported = false;
+        let (selected, duration, unavailable) = match track {
+            Some(number) => {
+                let summary = session
+                    .media
+                    .audio_tracks
+                    .iter()
+                    .find(|t| t.number == number)
+                    .cloned();
+                match summary.map(|summary| selected_audio_for(&session.demuxer, summary)) {
+                    Some(Ok(selected)) => {
+                        let duration = track_frame_duration(&session.demuxer, number);
+                        (Some(selected), duration, None)
+                    }
+                    Some(Err(reason)) => (None, None, Some(reason)),
+                    None => (None, None, None),
+                }
+            }
+            None => (None, None, None),
+        };
+        session.selected_audio = selected;
+        session.audio_frame_duration = duration;
+        // Rewind demux to the playhead cluster for the new
+        // track (see AudioCatchup). Without this its first
+        // packets would start at the demux cursor, seconds
+        // ahead of the video. Undecodable/off selections need
+        // no packets, so any catch-up in flight just restores.
+        let decodable = session
+            .selected_audio
+            .as_ref()
+            .is_some_and(|audio| audio.codec.is_some());
+        if decodable {
+            let rewind = session
+                .demuxer
+                .seek(position, Some(session.video_track))
+                .map(|target| target.cluster_offset)
+                .or_else(|| session.demuxer.first_cluster_offset());
+            if let Some(rewind) = rewind {
+                if let Some(catchup) = &mut session.audio_catchup {
+                    // Switch during catch-up: keep the original
+                    // saved demux point, restart from the
+                    // current playhead.
+                    catchup.from = position;
+                    session.cursor = Some(rewind);
+                    session.current_cluster = None;
+                    session.block_index = 0;
+                    session.frame_index = 0;
+                    session.eos_demux = false;
+                } else {
+                    let (stop_offset, stop_block, stop_frame) = match &session.current_cluster {
+                        Some(cluster) => (
+                            cluster.range.offset,
+                            session.block_index,
+                            session.frame_index,
+                        ),
+                        None => (session.cursor.unwrap_or(u64::MAX), 0, 0),
+                    };
+                    if rewind < stop_offset
+                        || (rewind == stop_offset && (stop_block > 0 || stop_frame > 0))
+                    {
+                        session.audio_catchup = Some(AudioCatchup {
+                            from: position,
+                            stop_offset,
+                            stop_block,
+                            stop_frame,
+                            resume_cursor: session.cursor,
+                            resume_cluster: session.current_cluster.take(),
+                            resume_eos_demux: session.eos_demux,
+                        });
+                        session.cursor = Some(rewind);
+                        session.block_index = 0;
+                        session.frame_index = 0;
+                        session.eos_demux = false;
+                    }
+                }
+            }
+        } else {
+            Self::finish_audio_catchup(session);
+        }
+        let event = PlayerEvent::AudioSelected {
+            track: session.selected_audio.as_ref().map(|a| a.track.number),
+            codec: session.selected_audio.as_ref().and_then(|a| a.codec),
+        };
+        self.events.push(event);
+        if let Some(reason) = unavailable {
+            if let Some(session) = &mut self.session {
+                session.audio_error_reported = true;
+            }
+            self.events.push(PlayerEvent::AudioUnavailable { reason });
+        }
+        Ok(())
+    }
+
+    fn take_audio_packets(&mut self) -> Vec<AudioPacket> {
+        match &mut self.session {
+            Some(session) => {
+                session.audio_queue_bytes = 0;
+                session.audio_queue.drain(..).collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
     /// Drop cues that can never be active again. Without this the
     /// queue retained every cue of the stream and `active_cue`
     /// scanned all of them per snapshot. Position only moves
@@ -1635,6 +2114,22 @@ impl<S, F: DecoderFactory, R: SourceRangeReader> Player<S, F, R> {
         self.core.session.as_ref().and_then(|s| s.selected_subtitle)
     }
 
+    /// Selected audio track with decoder-opening data, if any.
+    pub fn selected_audio(&self) -> Option<&SelectedAudio> {
+        self.core
+            .session
+            .as_ref()
+            .and_then(|s| s.selected_audio.as_ref())
+    }
+
+    /// Drain demuxed packets of the selected audio track, in
+    /// demux order. The host calls this every tick; the queue is
+    /// bounded and overflow drops counted (see
+    /// [`Metrics::audio_packets_dropped`]).
+    pub fn take_audio_packets(&mut self) -> Vec<AudioPacket> {
+        self.core.take_audio_packets()
+    }
+
     /// Playhead position as of `now`.
     pub fn position_at(&self, now: MonotonicInstant) -> Timestamp {
         self.core.position_at(now)
@@ -1729,6 +2224,23 @@ macro_rules! seek_and_subtitles {
             /// against the container's subtitle tracks.
             pub fn select_subtitle(&mut self, track: Option<u64>) -> Result<(), PlayerError> {
                 self.core.select_subtitle(track)
+            }
+
+            /// Select an audio track (`None` = off) as of `now`.
+            /// Validated against the container's audio tracks;
+            /// queued packets of the old track are discarded and
+            /// demux rewinds to the playhead for the new track
+            /// (catch-up), so its packets start at the current
+            /// position, not at the demux cursor seconds ahead.
+            /// A track whose CodecPrivate cannot be read selects
+            /// nothing and events `AudioUnavailable` instead of
+            /// failing: video never stops for audio.
+            pub fn select_audio(
+                &mut self,
+                track: Option<u64>,
+                now: MonotonicInstant,
+            ) -> Result<(), PlayerError> {
+                self.core.select_audio(track, now)
             }
         }
     };
@@ -2023,6 +2535,30 @@ impl<F: DecoderFactory, R: SourceRangeReader> AnyPlayer<F, R> {
         }
     }
 
+    /// Selected audio track with decoder-opening data, if any.
+    pub fn selected_audio(&self) -> Option<&SelectedAudio> {
+        match &self.inner {
+            Some(AnyInner::Idle(p)) => p.selected_audio(),
+            Some(AnyInner::Buffering(p)) => p.selected_audio(),
+            Some(AnyInner::Playing(p)) => p.selected_audio(),
+            Some(AnyInner::Paused(p)) => p.selected_audio(),
+            Some(AnyInner::Seeking(p)) => p.selected_audio(),
+            None => None,
+        }
+    }
+
+    /// Drain demuxed packets of the selected audio track.
+    pub fn take_audio_packets(&mut self) -> Vec<AudioPacket> {
+        match &mut self.inner {
+            Some(AnyInner::Idle(p)) => p.take_audio_packets(),
+            Some(AnyInner::Buffering(p)) => p.take_audio_packets(),
+            Some(AnyInner::Playing(p)) => p.take_audio_packets(),
+            Some(AnyInner::Paused(p)) => p.take_audio_packets(),
+            Some(AnyInner::Seeking(p)) => p.take_audio_packets(),
+            None => Vec::new(),
+        }
+    }
+
     /// Playhead position as of `now`.
     pub fn position_at(&self, now: MonotonicInstant) -> Timestamp {
         match &self.inner {
@@ -2264,6 +2800,25 @@ impl<F: DecoderFactory, R: SourceRangeReader> AnyPlayer<F, R> {
             Some(AnyInner::Seeking(p)) => p.select_subtitle(track),
             _ => Err(PlayerError::WrongState {
                 operation: "select subtitles",
+                state: self.state().name(),
+            }),
+        }
+    }
+
+    /// Select an audio track (`None` = off) as of `now`; see
+    /// the typestate `select_audio` for catch-up semantics.
+    pub fn select_audio(
+        &mut self,
+        track: Option<u64>,
+        now: MonotonicInstant,
+    ) -> Result<(), PlayerError> {
+        match &mut self.inner {
+            Some(AnyInner::Buffering(p)) => p.select_audio(track, now),
+            Some(AnyInner::Playing(p)) => p.select_audio(track, now),
+            Some(AnyInner::Paused(p)) => p.select_audio(track, now),
+            Some(AnyInner::Seeking(p)) => p.select_audio(track, now),
+            _ => Err(PlayerError::WrongState {
+                operation: "select audio",
                 state: self.state().name(),
             }),
         }

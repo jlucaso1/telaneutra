@@ -112,6 +112,9 @@ fn spawn(
         EngineDeps {
             torrent: Some(Arc::clone(fake) as Arc<dyn telaneutra_torrent::TorrentSession>),
             make_decoder,
+            // Never reached: these streams fail before a session
+            // (and therefore an audio thread) exists.
+            make_audio: Box::new(telaneutra_ui::audio::AudioHandle::spawn),
         },
     );
     Engine {

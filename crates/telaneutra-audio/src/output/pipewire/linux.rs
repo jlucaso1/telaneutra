@@ -1001,6 +1001,21 @@ impl Inner {
         })
     }
 
+    pub fn flush(&mut self) -> Result<(), AudioError> {
+        // Discard everything not yet handed to the graph; frames
+        // already in PipeWire buffers (at most one quantum) still
+        // play out. Discarded frames count as consumed so a later
+        // drain does not wait for audio that will never render.
+        let shared = self.shared();
+        let mut guard = shared.lock_state();
+        guard.pcm_queue.clear();
+        guard.burst_queue.clear();
+        guard.consumed_frames = guard.consumed_frames.max(self.written);
+        drop(guard);
+        shared.space.notify_all();
+        Ok(())
+    }
+
     pub fn drain(&mut self) -> Result<(), AudioError> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {

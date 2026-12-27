@@ -165,6 +165,20 @@ impl MasterClockFeed {
         self.clock.media_time_at(now)
     }
 
+    /// Resume after a pause (user pause, stall): the rendered
+    /// position froze while host time kept running, so the clock
+    /// re-anchors at the frozen rendered pts and the device
+    /// estimator restarts — without this, the first observation
+    /// after a long pause reads as a huge drift/snap. Frame
+    /// counters and ring contents are untouched: this is not a
+    /// seek.
+    pub fn resume(&mut self, latency_frames: u64, now: MonotonicInstant) {
+        let rendered = self.rendered_pts(latency_frames);
+        self.device_anchor = None;
+        self.estimator.reset();
+        self.clock.reanchor(rendered, now);
+    }
+
     /// Re-anchor at a seek or stream switch: counters reset, drift
     /// estimate kept (the hardware did not change).
     pub fn reanchor(&mut self, stream_start_pts: Timestamp, now: MonotonicInstant) {
@@ -233,6 +247,31 @@ mod tests {
         assert_eq!(feed.frames_written(), 0);
         assert_eq!(feed.rendered_pts(0), Timestamp::from_secs(60));
     }
+    #[test]
+    fn resume_after_pause_does_not_read_as_drift() {
+        let mut feed =
+            MasterClockFeed::new(StreamFormat::stereo_48k(), Timestamp::ZERO, mono_ms(0));
+        feed.on_written(48_000);
+        feed.observe(mono_ms(1_000), 0);
+        // Ten seconds paused: nothing written, then resume and
+        // render another second. Media time must be ~2 s, not
+        // snapped by the 10 s host gap.
+        feed.resume(0, mono_ms(11_000));
+        feed.on_written(48_000);
+        let report = feed.observe(mono_ms(12_000), 0);
+        assert_eq!(feed.rendered_pts(0), Timestamp::from_secs(2));
+        assert!(
+            report.error.as_nanos().abs() < 50_000_000,
+            "error {:?} after resume",
+            report.error
+        );
+        let media = feed.media_time_at(mono_ms(12_000));
+        assert!(
+            (media.as_nanos() - 2_000_000_000).abs() < 50_000_000,
+            "media {media:?}"
+        );
+    }
+
     #[test]
     fn device_samples_drive_drift_and_pts() {
         // Device counter starts at an arbitrary origin and runs

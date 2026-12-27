@@ -220,6 +220,13 @@ impl AudioOutput for LoopbackOutput {
         }
     }
 
+    fn flush(&mut self) -> Result<(), AudioError> {
+        // Queued-but-unrendered frames are discarded, like a real
+        // device reset; captured history stays for inspection.
+        self.queue.clear();
+        Ok(())
+    }
+
     fn negotiation(&self) -> Option<&Negotiation> {
         Some(&self.negotiation)
     }

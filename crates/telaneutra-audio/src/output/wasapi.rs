@@ -307,6 +307,17 @@ impl AudioOutput for WasapiOutput {
         }
     }
 
+    fn flush(&mut self) -> Result<(), AudioError> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.flush()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            match self._never {}
+        }
+    }
+
     fn drain(&mut self) -> Result<(), AudioError> {
         #[cfg(target_os = "windows")]
         {

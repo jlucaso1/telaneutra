@@ -27,6 +27,11 @@ pub struct TrackSummary {
     pub default: bool,
     /// Forced flag (forced narrative subtitles).
     pub forced: bool,
+    /// Declared sampling frequency in Hz (audio tracks only;
+    /// `None` for subtitles and when the container omits it).
+    pub sample_rate: Option<u32>,
+    /// Declared channel count (audio tracks only).
+    pub channels: Option<u32>,
 }
 
 /// The selected video track.
@@ -51,8 +56,9 @@ pub struct MediaInfo {
     pub duration: Option<Timestamp>,
     /// The video track being decoded.
     pub video: VideoTrackSummary,
-    /// Audio tracks (selection/decoding is the host audio path's;
-    /// the player counts their packets and takes clock observations).
+    /// Audio tracks. The selected one (see
+    /// [`crate::Player::selected_audio`]) is demuxed into packets
+    /// for the host audio path; the rest are skipped unread.
     pub audio_tracks: Vec<TrackSummary>,
     /// Subtitle tracks available for selection.
     pub subtitle_tracks: Vec<TrackSummary>,
@@ -141,6 +147,8 @@ mod tests {
             enabled: true,
             default,
             forced,
+            sample_rate: None,
+            channels: None,
         }
     }
 

@@ -50,6 +50,9 @@ pub enum PlayerError {
     /// Subtitle selection named a track that is not a subtitle track
     /// in this container.
     UnknownSubtitleTrack(u64),
+    /// Audio selection named a track that is not an audio track in
+    /// this container.
+    UnknownAudioTrack(u64),
     /// Frame pool / lease failure.
     Frame(FrameError),
     /// Present feedback was structurally invalid (presented with no
@@ -92,6 +95,9 @@ impl fmt::Display for PlayerError {
             },
             Self::UnknownSubtitleTrack(track) => {
                 write!(f, "track {track} is not a subtitle track")
+            }
+            Self::UnknownAudioTrack(track) => {
+                write!(f, "track {track} is not an audio track")
             }
             Self::Frame(err) => write!(f, "frame error: {err}"),
             Self::InvalidFeedback => write!(f, "invalid present feedback"),

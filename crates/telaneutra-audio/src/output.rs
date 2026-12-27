@@ -237,6 +237,15 @@ pub trait AudioOutput: Send {
     fn drain(&mut self) -> Result<(), AudioError> {
         Ok(())
     }
+
+    /// Discard frames queued in the device but not yet rendered
+    /// (seek / track switch: the old position must not keep
+    /// sounding). Frames already handed to the hardware graph may
+    /// still play out — at most one device period. The default is
+    /// a no-op for sinks with no queue of their own.
+    fn flush(&mut self) -> Result<(), AudioError> {
+        Ok(())
+    }
 }
 
 /// Boxed outputs are outputs, so `open_output`'s return value can
@@ -284,6 +293,10 @@ impl AudioOutput for Box<dyn AudioOutput> {
 
     fn drain(&mut self) -> Result<(), AudioError> {
         (**self).drain()
+    }
+
+    fn flush(&mut self) -> Result<(), AudioError> {
+        (**self).flush()
     }
 }
 
@@ -394,6 +407,52 @@ pub fn open_output(
     config: OutputConfig,
 ) -> Result<Box<dyn AudioOutput>, AudioError> {
     Ok(open_output_negotiated(backend, config)?.output)
+}
+
+/// Backends to try, in order, on this platform: PipeWire then
+/// ALSA on Linux (the session server first, the raw device as
+/// fallback), WASAPI on Windows, none elsewhere — an empty list
+/// is the typed "no output on this platform" answer, not a
+/// silent sink.
+pub const fn preferred_backends() -> &'static [Backend] {
+    #[cfg(target_os = "linux")]
+    {
+        &[Backend::PipeWire, Backend::Alsa]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &[Backend::Wasapi]
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        &[]
+    }
+}
+
+/// Open the first preferred backend that accepts the config.
+/// Every refusal is collected: on total failure the error names
+/// each backend tried and why, so the caller can show one honest
+/// notice instead of the last backend's complaint.
+pub fn open_output_preferred(config: OutputConfig) -> Result<NegotiatedOutput, AudioError> {
+    let backends = preferred_backends();
+    let mut failures: Vec<String> = Vec::new();
+    for backend in backends {
+        match open_output_negotiated(*backend, config.clone()) {
+            Ok(opened) => return Ok(opened),
+            Err(error) => failures.push(format!("{}: {error}", backend.name())),
+        }
+    }
+    Err(AudioError::OutputUnavailable {
+        // The first preference names the platform's expected
+        // backend; with none, Null stands for "no backend here"
+        // (it is never actually opened by this function).
+        backend: backends.first().copied().unwrap_or(Backend::Null),
+        message: if failures.is_empty() {
+            "no audio output backend on this platform".to_string()
+        } else {
+            failures.join("; ")
+        },
+    })
 }
 
 /// Discarding sink with exact frame accounting. In capturing mode it
@@ -612,6 +671,25 @@ mod tests {
         let opened = open_output_negotiated(Backend::Null, config).unwrap();
         assert!(!opened.negotiation.format.is_passthrough());
         assert!(opened.negotiation.reason.contains("AC-3"));
+    }
+
+    #[test]
+    fn preferred_backends_match_the_platform() {
+        let preferred = preferred_backends();
+        if cfg!(target_os = "linux") {
+            assert_eq!(preferred, [Backend::PipeWire, Backend::Alsa]);
+        } else if cfg!(target_os = "windows") {
+            assert_eq!(preferred, [Backend::Wasapi]);
+        } else {
+            assert!(preferred.is_empty());
+            // No backend here is a typed refusal, never a sink.
+            assert!(matches!(
+                open_output_preferred(OutputConfig::default()),
+                Err(AudioError::OutputUnavailable { .. })
+            ));
+        }
+        // Null is a test sink, never a production preference.
+        assert!(!preferred.contains(&Backend::Null));
     }
 
     #[test]

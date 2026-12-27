@@ -549,6 +549,8 @@ fn translate(
                     Key::UP => Some(Input::Up),
                     Key::DOWN => Some(Input::Down),
                     Key::C => Some(Input::CycleSubtitle),
+                    Key::A => Some(Input::CycleAudio),
+                    Key::M => Some(Input::ToggleMute),
                     Key::S => Some(Input::StopPlayback),
                     Key::ENTER => Some(Input::Confirm),
                     Key::ESCAPE => Some(Input::Back),
@@ -587,6 +589,13 @@ fn translate(
             };
             action.into_iter().collect()
         }
+        // Volume keys arrive as text: '+'/'-' are layout
+        // characters, not stable key identities.
+        InputEvent::Text(ch) if app.screen() == Screen::Playback => match ch {
+            '+' | '=' => vec![Input::VolumeUp],
+            '-' | '_' => vec![Input::VolumeDown],
+            _ => Vec::new(),
+        },
         InputEvent::Text(ch)
             if !ch.is_control()
                 && !modifiers.ctrl

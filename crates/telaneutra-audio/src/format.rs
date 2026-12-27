@@ -11,15 +11,23 @@ use crate::error::AudioError;
 /// Audio codecs this crate decodes, by FFmpeg decoder name.
 ///
 /// Lookup is by name, not numeric `AVCodecID`: names are the stable
-/// contract, ids have been renumbered between major versions. All
-/// four decoders are LGPL code in FFmpeg (the native `aac`, `opus`,
-/// `flac`, and `mp3` decoders); a selective LGPL build can carry
-/// exactly this set.
+/// contract, ids have been renumbered between major versions. Every
+/// decoder in the set is LGPL code in FFmpeg (the native `aac`,
+/// `ac3`, `eac3`, `dca`, `opus`, `flac`, and `mp3` decoders — the
+/// codecs real torrent releases carry); a selective LGPL build can
+/// carry exactly this set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AudioCodec {
     /// AAC (native FFmpeg decoder `aac`).
     Aac,
+    /// Dolby Digital (native FFmpeg decoder `ac3`).
+    Ac3,
+    /// Dolby Digital Plus (native FFmpeg decoder `eac3`).
+    Eac3,
+    /// DTS, including the DTS-HD core/extensions the native FFmpeg
+    /// decoder `dca` handles.
+    Dts,
     /// Opus (native FFmpeg decoder `opus`).
     Opus,
     /// FLAC (native FFmpeg decoder `flac`).
@@ -30,12 +38,25 @@ pub enum AudioCodec {
 
 impl AudioCodec {
     /// Every codec in the decode set.
-    pub const ALL: [Self; 4] = [Self::Aac, Self::Opus, Self::Flac, Self::Mp3];
+    pub const ALL: [Self; 7] = [
+        Self::Aac,
+        Self::Ac3,
+        Self::Eac3,
+        Self::Dts,
+        Self::Opus,
+        Self::Flac,
+        Self::Mp3,
+    ];
 
     /// FFmpeg decoder name for this codec.
     pub const fn decoder_name(self) -> &'static str {
         match self {
             Self::Aac => "aac",
+            Self::Ac3 => "ac3",
+            Self::Eac3 => "eac3",
+            // FFmpeg names the DTS decoder `dca` (DTS Coherent
+            // Acoustics); there is no decoder literally named `dts`.
+            Self::Dts => "dca",
             Self::Opus => "opus",
             Self::Flac => "flac",
             Self::Mp3 => "mp3",
@@ -46,9 +67,31 @@ impl AudioCodec {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Aac => "AAC",
+            Self::Ac3 => "AC-3",
+            Self::Eac3 => "E-AC-3",
+            Self::Dts => "DTS",
             Self::Opus => "Opus",
             Self::Flac => "FLAC",
             Self::Mp3 => "MP3",
+        }
+    }
+
+    /// Map a Matroska `CodecID` to a decodable codec, when this
+    /// crate decodes it. `None` is a declared gap (TrueHD, Vorbis,
+    /// PCM, ...), never a guess: the caller surfaces it instead of
+    /// silently playing silence. The `A_AAC/...` and `A_DTS/...`
+    /// profile suffixes are the same bitstream family to the
+    /// decoder, so they map by prefix.
+    pub fn from_matroska_id(codec_id: &str) -> Option<Self> {
+        match codec_id {
+            "A_AC3" => Some(Self::Ac3),
+            "A_EAC3" => Some(Self::Eac3),
+            "A_OPUS" => Some(Self::Opus),
+            "A_FLAC" => Some(Self::Flac),
+            "A_MPEG/L3" => Some(Self::Mp3),
+            _ if codec_id == "A_AAC" || codec_id.starts_with("A_AAC/") => Some(Self::Aac),
+            _ if codec_id == "A_DTS" || codec_id.starts_with("A_DTS/") => Some(Self::Dts),
+            _ => None,
         }
     }
 }
@@ -268,6 +311,46 @@ pub fn pcm_hash(samples: &[f32]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matroska_codec_ids_map_to_the_decode_set() {
+        // The codecs real releases carry, incl. profile suffixes.
+        assert_eq!(AudioCodec::from_matroska_id("A_AAC"), Some(AudioCodec::Aac));
+        assert_eq!(
+            AudioCodec::from_matroska_id("A_AAC/MPEG4/LC/SBR"),
+            Some(AudioCodec::Aac)
+        );
+        assert_eq!(AudioCodec::from_matroska_id("A_AC3"), Some(AudioCodec::Ac3));
+        assert_eq!(
+            AudioCodec::from_matroska_id("A_EAC3"),
+            Some(AudioCodec::Eac3)
+        );
+        assert_eq!(AudioCodec::from_matroska_id("A_DTS"), Some(AudioCodec::Dts));
+        assert_eq!(
+            AudioCodec::from_matroska_id("A_DTS/LOSSLESS"),
+            Some(AudioCodec::Dts)
+        );
+        assert_eq!(
+            AudioCodec::from_matroska_id("A_OPUS"),
+            Some(AudioCodec::Opus)
+        );
+        assert_eq!(
+            AudioCodec::from_matroska_id("A_FLAC"),
+            Some(AudioCodec::Flac)
+        );
+        assert_eq!(
+            AudioCodec::from_matroska_id("A_MPEG/L3"),
+            Some(AudioCodec::Mp3)
+        );
+        // Declared gaps, not guesses.
+        assert_eq!(AudioCodec::from_matroska_id("A_TRUEHD"), None);
+        assert_eq!(AudioCodec::from_matroska_id("A_VORBIS"), None);
+        assert_eq!(AudioCodec::from_matroska_id("A_PCM/INT/LIT"), None);
+        assert_eq!(AudioCodec::from_matroska_id(""), None);
+        // Decoder names are FFmpeg's, DTS included.
+        assert_eq!(AudioCodec::Dts.decoder_name(), "dca");
+        assert_eq!(AudioCodec::ALL.len(), 7);
+    }
 
     #[test]
     fn format_validation() {

@@ -81,7 +81,7 @@ pub enum AudioError {
     DecoderNotFound {
         /// Codec asked for.
         codec: AudioCodec,
-        /// Decoder name looked up (`aac`, `opus`, `flac`, `mp3`).
+        /// Decoder name looked up (`aac`, `ac3`, `dca`, ...).
         decoder_name: &'static str,
     },
     /// `avcodec_open2` (or context allocation) failed.

@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use telaneutra_decode::HwAccel;
 use telaneutra_player::{
-    AnyPlayer, BufferPolicy, BufferingPump, DecodeBackend, DecodeFailure, DecodedFrame,
-    DecoderFactory, DecoderRequest, EncodedPacket, HwPolicy, HwRequest, Player, PlayerConfig,
-    PlayerError, PlayerEvent, PlayingPump, PresentCompletion, PresentNextOutcome, ReceiveStep,
-    SendStep, StateKind, SubtitlePolicy, VideoDecoder,
+    AnyPlayer, AudioCodec, AudioPolicy, BufferPolicy, BufferingPump, DecodeBackend, DecodeFailure,
+    DecodedFrame, DecoderFactory, DecoderRequest, EncodedPacket, HwPolicy, HwRequest, Player,
+    PlayerConfig, PlayerError, PlayerEvent, PlayingPump, PresentCompletion, PresentNextOutcome,
+    ReceiveStep, SendStep, StateKind, SubtitlePolicy, VideoDecoder,
 };
 use telaneutra_source::{MemoryReader, RangeReader as SourceRangeReader, SourceError};
 use telaneutra_video::format::{Dimensions, FrameLayout, PixelFormat};
@@ -85,6 +85,16 @@ const FRAMES_PER_CLUSTER: u64 = 25; // 1 second per cluster
 /// One cluster per second, cue per cluster, subtitle cue per cluster
 /// per language. Video payload: pts_ms u32 BE + non-reference flag.
 fn build_mkv(clusters: u64, non_reference_pts_ms: &[u64]) -> Vec<u8> {
+    build_mkv_with_audio(clusters, non_reference_pts_ms, &[(2, "A_AAC", "por", true)])
+}
+
+/// As `build_mkv`, with explicit audio tracks:
+/// (number, CodecID, language, default flag).
+fn build_mkv_with_audio(
+    clusters: u64,
+    non_reference_pts_ms: &[u64],
+    audio_tracks: &[(u8, &str, &str, bool)],
+) -> Vec<u8> {
     let video = el(0xE0, &[uint_el(0xB0, 64), uint_el(0xBA, 64)].concat());
     let track1 = el(
         0xAE,
@@ -98,17 +108,23 @@ fn build_mkv(clusters: u64, non_reference_pts_ms: &[u64]) -> Vec<u8> {
         ]
         .concat(),
     );
-    let track2 = el(
-        0xAE,
-        &[
-            uint_el(0xD7, 2),
-            uint_el(0x83, 2),
-            str_el(0x86, "A_AAC"),
-            str_el(0x0022_B59C, "por"),
-            el(0xE1, &[f64_el(0xB5, 48_000.0), uint_el(0x9F, 2)].concat()),
-        ]
-        .concat(),
-    );
+    let audio_track_els: Vec<Vec<u8>> = audio_tracks
+        .iter()
+        .map(|(number, codec_id, language, default)| {
+            el(
+                0xAE,
+                &[
+                    uint_el(0xD7, u64::from(*number)),
+                    uint_el(0x83, 2),
+                    str_el(0x86, codec_id),
+                    str_el(0x0022_B59C, language),
+                    uint_el(0x88, u64::from(*default)),
+                    el(0xE1, &[f64_el(0xB5, 48_000.0), uint_el(0x9F, 2)].concat()),
+                ]
+                .concat(),
+            )
+        })
+        .collect();
     let subtitle_track = |number: u64, language: &str, default: bool, forced: bool| {
         el(
             0xAE,
@@ -123,16 +139,11 @@ fn build_mkv(clusters: u64, non_reference_pts_ms: &[u64]) -> Vec<u8> {
             .concat(),
         )
     };
-    let tracks = el(
-        0x1654_AE6B,
-        &[
-            track1,
-            track2,
-            subtitle_track(3, "por", true, false),
-            subtitle_track(4, "eng", false, true),
-        ]
-        .concat(),
-    );
+    let mut track_els = vec![track1];
+    track_els.extend(audio_track_els);
+    track_els.push(subtitle_track(3, "por", true, false));
+    track_els.push(subtitle_track(4, "eng", false, true));
+    let tracks = el(0x1654_AE6B, &track_els.concat());
     let info = el(
         0x1549_A966,
         &[
@@ -146,7 +157,9 @@ fn build_mkv(clusters: u64, non_reference_pts_ms: &[u64]) -> Vec<u8> {
     for cluster in 0..clusters {
         let cluster_ts = cluster * 1000;
         let mut payload = uint_el(0xE7, cluster_ts);
-        payload.extend(simple_block(2, 0, 0, b"audio"));
+        for (number, ..) in audio_tracks {
+            payload.extend(simple_block(*number, 0, 0, b"audio"));
+        }
         for (track, text) in [
             (3u8, format!("legenda {cluster_ts}")),
             (4u8, format!("subtitle {cluster_ts}")),
@@ -453,7 +466,10 @@ fn ttff_present_feedback_and_subtitle_autoselect() {
         metrics.frame_bytes_copied, 0,
         "decoder buffer adopted, not copied"
     );
-    assert!(metrics.audio_packets_skipped >= 1);
+    // The single AAC track is selected by default and demuxed
+    // for the host, not skipped.
+    assert!(metrics.audio_packets_demuxed >= 1);
+    assert_eq!(metrics.audio_packets_skipped, 0);
 
     // English cue is on screen; Portuguese cue was never demuxed.
     let cue = player.active_cue(mono_ms(30)).expect("cue");
@@ -920,4 +936,180 @@ fn full_queue_satisfies_buffering_when_threshold_exceeds_queue_span() {
     assert_eq!(player.state(), StateKind::Playing);
     assert_eq!(outcome.queued_frames, 12);
     assert!(outcome.buffered < TimeDelta::from_millis(750));
+}
+
+// ---------- audio selection / demux ----------
+
+fn two_audio_tracks() -> Vec<u8> {
+    build_mkv_with_audio(
+        6,
+        &[],
+        &[(5, "A_EAC3", "eng", true), (6, "A_AC3", "por", false)],
+    )
+}
+
+#[test]
+fn audio_preferred_language_selected_and_demuxed() {
+    let mut config = test_config();
+    config.audio = AudioPolicy::Auto {
+        preferred_languages: vec!["por".into()],
+    };
+    let mut player = AnyPlayer::new(config, FakeFactory::new(HwMode::Works)).expect("player");
+    player
+        .open(MemoryReader::from(two_audio_tracks()), mono_ms(0))
+        .expect("open");
+    // Preferred language beats the container default.
+    let selected = player.selected_audio().expect("audio selected");
+    assert_eq!(selected.track.number, 6);
+    assert_eq!(selected.codec, Some(AudioCodec::Ac3));
+    assert_eq!(selected.track.sample_rate, Some(48_000));
+    assert_eq!(selected.track.channels, Some(2));
+    assert!(
+        player.take_events().iter().any(|e| matches!(
+            e,
+            PlayerEvent::AudioSelected {
+                track: Some(6),
+                codec: Some(AudioCodec::Ac3)
+            }
+        )),
+        "AudioSelected event"
+    );
+    player.pump(mono_ms(0)).expect("pump");
+    let packets = player.take_audio_packets();
+    assert!(!packets.is_empty(), "selected track packets demuxed");
+    assert!(packets.iter().all(|p| p.track == 6 && p.data == b"audio"));
+    assert_eq!(packets[0].pts, Timestamp::ZERO);
+    // Queue drains: a second take is empty until more demux.
+    assert!(player.take_audio_packets().is_empty());
+    let metrics = player.metrics(mono_ms(0));
+    assert!(metrics.audio_packets_demuxed >= 1);
+    // The non-selected track was skipped unread.
+    assert!(metrics.audio_packets_skipped >= 1);
+    assert_eq!(metrics.audio_packets_dropped, 0);
+}
+
+#[test]
+fn audio_off_and_undecodable_are_declared_not_silent() {
+    // Off: nothing selected, nothing read, packets counted skipped.
+    let mut config = test_config();
+    config.audio = AudioPolicy::Off;
+    let mut player = AnyPlayer::new(config, FakeFactory::new(HwMode::Works)).expect("player");
+    player
+        .open(MemoryReader::from(two_audio_tracks()), mono_ms(0))
+        .expect("open");
+    assert!(player.selected_audio().is_none());
+    player.pump(mono_ms(0)).expect("pump");
+    assert!(player.take_audio_packets().is_empty());
+    let metrics = player.metrics(mono_ms(0));
+    assert_eq!(metrics.audio_packets_demuxed, 0);
+    assert!(metrics.audio_packets_skipped >= 1);
+
+    // Undecodable-only container: the track is still selected
+    // with codec None so the host can say why there is no sound.
+    let bytes = build_mkv_with_audio(3, &[], &[(5, "A_TRUEHD", "eng", true)]);
+    let mut player =
+        AnyPlayer::new(test_config(), FakeFactory::new(HwMode::Works)).expect("player");
+    player
+        .open(MemoryReader::from(bytes), mono_ms(0))
+        .expect("open");
+    let selected = player.selected_audio().expect("selected despite gap");
+    assert_eq!(selected.track.number, 5);
+    assert_eq!(selected.codec, None);
+    assert!(player.take_events().iter().any(|e| matches!(
+        e,
+        PlayerEvent::AudioSelected {
+            track: Some(5),
+            codec: None
+        }
+    )));
+}
+
+#[test]
+fn audio_seek_clears_queue_and_drops_preroll() {
+    let mut config = test_config();
+    config.audio = AudioPolicy::Auto {
+        preferred_languages: vec!["por".into()],
+    };
+    let mut player = AnyPlayer::new(config, FakeFactory::new(HwMode::Works)).expect("player");
+    player
+        .open(MemoryReader::from(two_audio_tracks()), mono_ms(0))
+        .expect("open");
+    player.pump(mono_ms(0)).expect("pump");
+    let generation_before = player.generation();
+    // Seek without draining: pre-seek packets must not survive.
+    player
+        .seek(Timestamp::from_secs(3), mono_ms(10))
+        .expect("seek");
+    assert!(player.generation() > generation_before);
+    player.pump(mono_ms(10)).expect("pump after seek");
+    let packets = player.take_audio_packets();
+    assert!(!packets.is_empty(), "audio resumes after seek");
+    assert!(
+        packets
+            .iter()
+            .all(|p| p.pts >= Timestamp::from_secs(3) && p.generation == player.generation()),
+        "only post-target packets of the new generation: {packets:?}"
+    );
+}
+
+#[test]
+fn audio_runtime_switch_and_off() {
+    let mut config = test_config();
+    config.audio = AudioPolicy::Auto {
+        preferred_languages: vec!["por".into()],
+    };
+    let mut player = AnyPlayer::new(config, FakeFactory::new(HwMode::Works)).expect("player");
+    player
+        .open(MemoryReader::from(two_audio_tracks()), mono_ms(0))
+        .expect("open");
+    player.pump(mono_ms(0)).expect("pump");
+    let _ = player.take_audio_packets();
+    // Advance to 1 s; demux runs ahead to the buffer target.
+    player.pump(mono_ms(1_000)).expect("pump");
+    let _ = player.take_audio_packets();
+
+    // Switch to the English track with demux already ahead of
+    // the playhead: queued por packets are gone and catch-up
+    // rewinds demux so the new track's packets start at the
+    // playhead, not at the demux cursor.
+    let playhead = player.position_at(mono_ms(1_000));
+    player
+        .select_audio(Some(5), mono_ms(1_000))
+        .expect("switch");
+    assert_eq!(player.selected_audio().map(|a| a.track.number), Some(5));
+    assert_eq!(
+        player.selected_audio().and_then(|a| a.codec),
+        Some(AudioCodec::Eac3)
+    );
+    player.pump(mono_ms(1_000)).expect("pump");
+    let packets = player.take_audio_packets();
+    assert!(!packets.is_empty(), "catch-up demuxed the new track");
+    assert!(
+        packets.iter().all(|p| p.track == 5),
+        "only switched-track packets: {packets:?}"
+    );
+    assert_eq!(
+        packets[0].pts, playhead,
+        "first packet at the playhead, not the demux cursor: {packets:?}"
+    );
+
+    // Unknown track is typed; off stops demuxing audio entirely.
+    assert!(matches!(
+        player.select_audio(Some(99), mono_ms(1_000)),
+        Err(PlayerError::UnknownAudioTrack(99))
+    ));
+    player.select_audio(None, mono_ms(1_000)).expect("off");
+    assert!(player.selected_audio().is_none());
+    let demuxed_before = player.metrics(mono_ms(1_000)).audio_packets_demuxed;
+    player.pump(mono_ms(2_000)).expect("pump");
+    assert!(player.take_audio_packets().is_empty());
+    assert_eq!(
+        player.metrics(mono_ms(2_000)).audio_packets_demuxed,
+        demuxed_before
+    );
+    // Stop returns to idle with no packets left behind.
+    player.stop();
+    assert_eq!(player.state(), StateKind::Idle);
+    assert!(player.take_audio_packets().is_empty());
+    assert!(player.selected_audio().is_none());
 }

@@ -2,7 +2,7 @@
 //! and the master-clock feed.
 //!
 //! ```text
-//! AAC/Opus/FLAC/MP3 packets
+//! AAC/AC-3/E-AC-3/DTS/Opus/FLAC/MP3 packets
 //!   -> Ffmpeg/AudioDecoder (dynamic LGPL FFmpeg, dlopen)
 //!   -> remix + Resampler (windowed sinc, drift slew in ppm)
 //!   -> Volume (ramped gain/mute) -> SPSC ring buffer
@@ -23,7 +23,7 @@
 //!   them present, and absence is a typed error, not a loader
 //!   failure.
 //! * **LGPL only, enforced.** GPL/nonfree FFmpeg builds are refused
-//!   before any decoder opens. The decode set (AAC/Opus/FLAC/MP3)
+//!   before any decoder opens. The decode set (AAC/AC-3/E-AC-3/DTS/Opus/FLAC/MP3)
 //!   is LGPL native decoders, looked up by name.
 //! * **Negotiated, not assumed.** PipeWire offers IEC 958
 //!   passthrough first and raw PCM second; the fixated format is
@@ -98,7 +98,7 @@ pub use negotiate::{
 pub use output::{
     AlsaOutput, AudioOutput, Backend, BackendProbe, NegotiatedOutput, NullOutput, OutputConfig,
     PassthroughFormat, PassthroughSupport, PipeWireOutput, WasapiOutput, open_output,
-    open_output_negotiated, probe_backend,
+    open_output_negotiated, open_output_preferred, preferred_backends, probe_backend,
 };
 pub use pipeline::{AudioPipeline, PipelineConfig, PipelineStats, PumpReport, PushReport};
 pub use resample::Resampler;

@@ -158,10 +158,11 @@ unsafe impl Send for Inner {}
 impl Drop for Inner {
     fn drop(&mut self) {
         // SAFETY: live interface pointers owned by self;
-        // Stop (slot 10) before Release, each exactly once.
+        // Stop (slot 11; Start is slot 10) before Release, each
+        // exactly once.
         unsafe {
             if !self.client.is_null() {
-                let stop: unsafe extern "system" fn(ComPtr) -> HResult = method(self.client, 10);
+                let stop: unsafe extern "system" fn(ComPtr) -> HResult = method(self.client, 11);
                 stop(self.client);
             }
             release(self.clock);
@@ -804,6 +805,29 @@ impl Inner {
             latency_frames: self.latency_frames(),
             sample_rate: self.format.sample_rate(),
         })
+    }
+
+    pub fn flush(&mut self) -> Result<(), AudioError> {
+        // The documented reset dance: Stop (slot 11) halts the
+        // stream, Reset (slot 12) discards the queued buffer,
+        // Start (slot 10) resumes rendering silence until the
+        // next write. Any step failing is typed.
+        self.burst_queue.clear();
+        for (slot, what) in [
+            (11, "IAudioClient::Stop"),
+            (12, "IAudioClient::Reset"),
+            (10, "IAudioClient::Start"),
+        ] {
+            // SAFETY: IAudioClient method on the live client.
+            let call: unsafe extern "system" fn(ComPtr) -> HResult =
+                unsafe { method(self.client, slot) };
+            // SAFETY: client owned by self, alive for the call.
+            let hr = unsafe { call(self.client) };
+            if hr < 0 {
+                return Err(failed(Backend::Wasapi, hr, what));
+            }
+        }
+        Ok(())
     }
 
     pub fn drain(&mut self) -> Result<(), AudioError> {

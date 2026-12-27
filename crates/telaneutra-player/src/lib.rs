@@ -49,14 +49,20 @@
 //!   picks by preferred language, then forced, then container
 //!   default; runtime selection validates against the container and
 //!   clears the old track's cues.
-//!
-//! Audio packets are demuxed and counted; audio decoding and output
-//! belong to the host, which feeds rendered position back through
-//! `observe_audio` so video follows the audio-master clock.
+//! * **Audio is selected, demuxed, and handed over.**
+//!   [`AudioPolicy`] picks one track (decodable first, then
+//!   preferred language, then container default); its packets
+//!   queue bounded for the host (`take_audio_packets`), other
+//!   audio tracks are skipped unread, and audio failures are
+//!   counted/evented without ever stopping video. Decoding and
+//!   output belong to the host, which feeds rendered position
+//!   back through `observe_audio` so video follows the
+//!   audio-master clock.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod audio;
 pub mod config;
 pub mod decoder;
 pub mod error;
@@ -65,7 +71,8 @@ pub mod player;
 pub mod source;
 pub mod subtitle;
 
-pub use config::{BufferPolicy, PlayerConfig, SubtitlePolicy};
+pub use audio::{AudioPacket, SelectedAudio, select_audio_track};
+pub use config::{AudioPolicy, BufferPolicy, PlayerConfig, SubtitlePolicy};
 pub use decoder::{
     DecodeBackend, DecodeFailure, DecodedFrame, DecoderFactory, DecoderRequest, EncodedPacket,
     FfmpegDecoderFactory, FfmpegVideoDecoder, HwPolicy, HwRequest, ReceiveStep, SendStep,
@@ -82,3 +89,6 @@ pub use source::{NoReader, SourceFault, SourceReader};
 pub use subtitle::{
     MediaInfo, SubtitleCue, TrackSummary, VideoTrackSummary, select_subtitle_track,
 };
+/// Audio codec identity, re-exported so hosts need one import
+/// for selection results.
+pub use telaneutra_audio::AudioCodec;
